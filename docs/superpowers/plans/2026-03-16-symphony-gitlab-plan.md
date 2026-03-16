@@ -1476,7 +1476,7 @@ class TestFetchByIds:
                 _make_gitlab_issue(2, ["In Progress"]),
             ])
         )
-        issues = await client.fetch_issue_states_by_ids(["1001", "1002"], iids=[1, 2])
+        issues = await client.fetch_issue_states_by_ids(["1001", "1002"])
         assert len(issues) == 2
 
 
@@ -1535,10 +1535,11 @@ class TrackerClient(ABC):
         """Return issues in configured active states."""
 
     @abstractmethod
-    async def fetch_issue_states_by_ids(
-        self, issue_ids: list[str], *, iids: list[int] | None = None
-    ) -> list[Issue]:
-        """Fetch current state for specific issues."""
+    async def fetch_issue_states_by_ids(self, issue_ids: list[str]) -> list[Issue]:
+        """Fetch current state for specific issues.
+
+        Implementations map issue_ids to their native ID scheme internally.
+        """
 
     @abstractmethod
     async def fetch_issues_by_states(self, state_names: list[str]) -> list[Issue]:
@@ -1578,6 +1579,7 @@ class GitLabClient(TrackerClient):
         self._encoded_slug = quote(config.project_slug, safe="")
         self._base_url = f"{config.endpoint.rstrip('/')}/api/v4/projects/{self._encoded_slug}"
         self._headers = {"Private-Token": config.api_key}
+        self._id_to_iid: dict[str, int] = {}  # global ID → project IID cache
 
     async def fetch_candidate_issues(self) -> list[Issue]:
         """Fetch issues with any active_state label that are opened."""
@@ -1589,14 +1591,16 @@ class GitLabClient(TrackerClient):
                     seen[issue.iid] = issue
         return list(seen.values())
 
-    async def fetch_issue_states_by_ids(
-        self, issue_ids: list[str], *, iids: list[int] | None = None
-    ) -> list[Issue]:
-        """Batch fetch issues by iids using iids[] parameter."""
-        if not iids and not issue_ids:
+    async def fetch_issue_states_by_ids(self, issue_ids: list[str]) -> list[Issue]:
+        """Batch fetch issues by iids using iids[] parameter.
+
+        Maps global IDs to IIDs using internal lookup from _id_to_iid cache.
+        """
+        if not issue_ids:
             return []
 
-        target_iids = iids or []
+        # Map global IDs to IIDs for GitLab API query
+        target_iids = [self._id_to_iid[gid] for gid in issue_ids if gid in self._id_to_iid]
         if not target_iids:
             return []
 
@@ -1673,6 +1677,8 @@ class GitLabClient(TrackerClient):
     def _normalize(self, raw: dict) -> Issue:
         """Normalize GitLab API response to Issue model."""
         iid = raw["iid"]
+        global_id = str(raw["id"])
+        self._id_to_iid[global_id] = iid  # cache for fetch_issue_states_by_ids
         project_short = self._config.project_slug.split("/")[-1]
         identifier = f"{project_short}-#{iid}"
 
@@ -2444,6 +2450,44 @@ class Orchestrator:
             "rate_limits": self._state.codex_rate_limits,
         }
 
+    def get_issue_detail(self, issue_identifier: str) -> dict | None:
+        """Return detail for a specific issue, or None if not found."""
+        for issue_id, entry in self._state.running.items():
+            if entry.identifier == issue_identifier:
+                return {
+                    "issue_identifier": entry.identifier,
+                    "issue_id": issue_id,
+                    "status": "running",
+                    "workspace": {"path": str(self._workspace_mgr._root / self._workspace_mgr.sanitize_key(entry.identifier))},
+                    "attempts": {"current_retry_attempt": entry.retry_attempt},
+                    "running": {
+                        "session_id": entry.session_id,
+                        "turn_count": entry.turn_count,
+                        "state": entry.issue.state,
+                        "started_at": entry.started_at.isoformat(),
+                        "last_event": entry.last_codex_event,
+                        "last_message": entry.last_codex_message,
+                    },
+                    "retry": None,
+                    "last_error": None,
+                }
+        for issue_id, retry in self._state.retry_attempts.items():
+            if retry.identifier == issue_identifier:
+                return {
+                    "issue_identifier": retry.identifier,
+                    "issue_id": issue_id,
+                    "status": "retrying",
+                    "workspace": {"path": str(self._workspace_mgr._root / self._workspace_mgr.sanitize_key(retry.identifier))},
+                    "attempts": {"current_retry_attempt": retry.attempt},
+                    "running": None,
+                    "retry": {
+                        "attempt": retry.attempt,
+                        "error": retry.error,
+                    },
+                    "last_error": retry.error,
+                }
+        return None
+
     # === Tick ===
 
     async def _tick(self) -> None:
@@ -2594,7 +2638,7 @@ class Orchestrator:
                 # Re-check issue state
                 try:
                     refreshed = await self._tracker.fetch_issue_states_by_ids(
-                        [issue.id], iids=[issue.iid]
+                        [issue.id]
                     )
                     if refreshed:
                         current_issue = refreshed[0]
@@ -2615,30 +2659,35 @@ class Orchestrator:
             duration = (datetime.now(timezone.utc) - entry.started_at).total_seconds()
             self._state.codex_totals.seconds_running += duration
 
-        exc = task.exception() if not task.cancelled() else None
+        identifier = entry.identifier if entry else issue_id
+        prev_attempt = entry.retry_attempt if entry else None
 
-        if exc is None and not task.cancelled():
+        if task.cancelled():
+            # Cancelled (by reconciliation or shutdown) → exponential backoff
+            log.warning("worker.cancelled", issue_id=issue_id)
+            next_attempt = (prev_attempt or 0) + 1
+            self._schedule_retry(
+                issue_id, attempt=next_attempt, identifier=identifier,
+                error="cancelled", continuation=False,
+            )
+            return
+
+        exc = task.exception()
+        if exc is None:
             # Normal exit → continuation retry
             log.info("worker.completed", issue_id=issue_id)
             self._state.completed.add(issue_id)
             self._schedule_retry(
-                issue_id,
-                attempt=1,
-                identifier=entry.identifier if entry else issue_id,
-                continuation=True,
+                issue_id, attempt=1, identifier=identifier, continuation=True,
             )
         else:
             # Abnormal exit → exponential backoff
-            error_msg = str(exc) if exc else "cancelled"
+            error_msg = str(exc)
             log.error("worker.failed", issue_id=issue_id, error=error_msg)
-            prev_attempt = entry.retry_attempt if entry else None
             next_attempt = (prev_attempt or 0) + 1
             self._schedule_retry(
-                issue_id,
-                attempt=next_attempt,
-                identifier=entry.identifier if entry else issue_id,
-                error=error_msg,
-                continuation=False,
+                issue_id, attempt=next_attempt, identifier=identifier,
+                error=error_msg, continuation=False,
             )
 
     # === Retry ===
@@ -2735,10 +2784,8 @@ class Orchestrator:
 
         # Part B: Tracker state refresh
         running_ids = list(self._state.running.keys())
-        running_iids = [e.issue.iid for e in self._state.running.values()]
-
         try:
-            refreshed = await self._tracker.fetch_issue_states_by_ids(running_ids, iids=running_iids)
+            refreshed = await self._tracker.fetch_issue_states_by_ids(running_ids)
         except TrackerError:
             log.debug("reconciliation.state_refresh_failed")
             return
@@ -3148,6 +3195,7 @@ async def run_all(
     workflow_loader: WorkflowLoader,
     config: ServiceConfig,
     port: int | None,
+    http_client: "httpx.AsyncClient | None" = None,
 ) -> None:
     """Run orchestrator, HTTP server, and file watcher concurrently."""
     tasks: list[asyncio.Task] = []
@@ -3196,6 +3244,9 @@ async def run_all(
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+    # Close httpx client
+    if http_client:
+        await http_client.aclose()
     log.info("shutdown.completed")
 
 
@@ -3226,7 +3277,7 @@ def main(argv: list[str] | None = None) -> None:
             prompt_template=wf.prompt_template,
         )
 
-        asyncio.run(run_all(orchestrator, loader, config, args.port))
+        asyncio.run(run_all(orchestrator, loader, config, args.port, http_client=http_client))
     except (WorkflowError, ConfigError) as e:
         print(f"Startup error: {e}", file=sys.stderr)
         sys.exit(1)
