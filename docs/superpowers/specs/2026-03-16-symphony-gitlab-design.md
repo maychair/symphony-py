@@ -47,11 +47,12 @@ Pydantic 모델로 스펙 Section 4의 엔터티를 정의한다.
 ```python
 class Issue(BaseModel):
     id: str                           # GitLab 이슈 글로벌 ID
+    iid: int                          # GitLab 프로젝트 내 이슈 번호 (API 호출용)
     identifier: str                   # "{project_short}-#{iid}" (예: "myproject-#42")
     title: str
     description: str | None = None
     priority: int | None = None       # weight 또는 priority 라벨에서 추출
-    state: str                        # active_states/terminal_states 라벨 중 매칭
+    state: str                        # 라벨 기반 상태 (아래 라벨 우선순위 규칙 참조)
     branch_name: str | None = None
     url: str | None = None
     labels: list[str] = []            # 소문자 정규화
@@ -60,22 +61,71 @@ class Issue(BaseModel):
     updated_at: datetime | None = None
 ```
 
+### RunStatus (실행 시도 단계)
+
+스펙 Section 7.2의 11개 단계를 enum으로 정의:
+
+```python
+class RunStatus(str, Enum):
+    PREPARING_WORKSPACE = "preparing_workspace"
+    BUILDING_PROMPT = "building_prompt"
+    LAUNCHING_AGENT = "launching_agent"
+    INITIALIZING_SESSION = "initializing_session"
+    STREAMING_TURN = "streaming_turn"
+    FINISHING = "finishing"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    STALLED = "stalled"
+    CANCELED_BY_RECONCILIATION = "canceled_by_reconciliation"
+```
+
+### LiveSession (전체 필드)
+
+```python
+class LiveSession(BaseModel):
+    session_id: str                   # "<thread_id>-<turn_id>"
+    thread_id: str
+    turn_id: str
+    codex_app_server_pid: str | None = None
+    last_codex_event: str | None = None
+    last_codex_timestamp: datetime | None = None
+    last_codex_message: str | None = None
+    codex_input_tokens: int = 0
+    codex_output_tokens: int = 0
+    codex_total_tokens: int = 0
+    last_reported_input_tokens: int = 0
+    last_reported_output_tokens: int = 0
+    last_reported_total_tokens: int = 0
+    turn_count: int = 0               # 현재 worker 수명 내 시작된 턴 수
+```
+
 ### 기타 모델
 
 - **BlockerRef**: id, identifier, state (모두 optional)
 - **WorkflowDefinition**: config (dict), prompt_template (str)
 - **Workspace**: path, workspace_key, created_now
-- **RunAttempt**: issue_id, identifier, attempt, workspace_path, started_at, status, error
-- **LiveSession**: session_id (`<thread_id>-<turn_id>`), 토큰 카운터, 이벤트 추적
+- **RunAttempt**: issue_id, identifier, attempt (`int | None`, 첫 실행 시 `None`), workspace_path, started_at, status (RunStatus), error
 - **RetryEntry**: issue_id, identifier, attempt (1-based), due_at_ms, timer_handle, error
 - **OrchestratorState**: mutable 클래스 (Pydantic 아님) — poll_interval_ms, max_concurrent_agents, running, claimed, retry_attempts, completed, codex_totals, codex_rate_limits
 
 ### GitLab 특화 정규화
 
 - `Issue.id`: `str(글로벌 ID)` — 내부 맵 키 및 트래커 조회용
+- `Issue.iid`: 프로젝트 내 이슈 번호 — GitLab REST API 호출 시 사용 (`GET /projects/:id/issues/:iid`)
 - `Issue.identifier`: `"{project_short}-#{iid}"` — 로그, 워크스페이스 이름
-- `Issue.state`: active_states/terminal_states 라벨 중 첫 매칭. closed 이슈는 라벨 무관하게 terminal
 - `Workspace Key`: identifier에서 `[A-Za-z0-9._-]` 외 문자를 `_`로 치환
+
+### 라벨 기반 상태 결정 규칙
+
+`Issue.state` 결정 시 다음 우선순위를 적용:
+
+1. GitLab 이슈가 `closed` 상태이면 → 라벨 무관하게 `"Closed"` (terminal)
+2. 이슈 라벨 중 `terminal_states`에 매칭되는 라벨이 있으면 → 해당 라벨 (terminal이 active보다 우선)
+3. 이슈 라벨 중 `active_states`에 매칭되는 라벨이 있으면 → 해당 라벨
+4. 위 어디에도 해당 않으면 → `"Unknown"` (dispatch 불가)
+
+**라벨 비교:** `active_states`/`terminal_states` 설정값은 GitLab API 쿼리 시 원래 대소문자 그대로 사용 (GitLab API는 대소문자 구분). 내부 상태 비교(dispatch 판단, per-state 동시성 등)는 양쪽 모두 lowercase 정규화 후 비교.
 
 ## 2. Workflow Loader (`workflow.py`)
 
@@ -179,14 +229,21 @@ class TrackerClient(ABC):
 4. 페이지네이션으로 전체 수집
 
 **이슈 상태 조회 (`fetch_issue_states_by_ids`):**
-- 각 이슈별 `GET /projects/:id/issues/:iid`
-- `asyncio.gather`로 병렬 요청
+- `GET /projects/:id/issues?iids[]=1&iids[]=2&...` 배치 조회 (N+1 방지)
+- 한 번의 요청으로 여러 이슈 상태를 효율적으로 조회
 
 **정규화 규칙:**
 - `labels` → 소문자
 - `priority` → weight 필드 또는 priority 라벨에서 추출 (없으면 None)
-- `blocked_by` → `/issues/:iid/links`에서 `is_blocked_by` 관계 조회
+- `blocked_by` → Todo 상태 이슈에 한해 `/issues/:iid/links`에서 `is_blocked_by` 관계 조회 (lazy fetch)
 - `created_at`/`updated_at` → ISO-8601 파싱
+
+**페이지네이션 실패 처리:**
+- 페이지네이션 도중 네트워크 에러 시 부분 결과 폐기, 전체 fetch 실패로 처리
+- 오케스트레이터가 다음 tick에서 재시도
+
+**GitLab API Rate Limit:**
+- 인증 사용자 기본 300 req/min. poll interval 30초, active_state 2개 기준 충분하나, active_states가 많아지면 요청량 선형 증가에 주의
 
 ### Linear vs GitLab 매핑
 
@@ -267,41 +324,147 @@ class TrackerClient(ABC):
 
 `snapshot()` 메서드로 running, retrying, codex_totals, rate_limits 반환 — HTTP API에서 사용.
 
+## 5a. Workspace Manager (`workspace.py`)
+
+스펙 Section 9의 워크스페이스 수명주기를 관리한다.
+
+### 워크스페이스 생성/재사용 알고리즘
+
+1. `sanitize_key(identifier)` → workspace_key (`[A-Za-z0-9._-]` 외 `_`로 치환)
+2. `workspace_root / workspace_key` → workspace_path 계산
+3. 경로 안전 검증: 양쪽 절대 경로로 정규화 후 `workspace_path`가 `workspace_root` prefix를 가지는지 확인. 위반 시 `ValueError`.
+4. 디렉토리 존재 여부:
+   - 새로 생성 → `created_now=True`
+   - 이미 존재 → `created_now=False`
+   - 경로에 파일이 존재 (디렉토리 아님) → 삭제 후 생성, `created_now=True`
+5. `created_now=True`이고 `after_create` 훅이 설정됨 → 훅 실행. 실패 시 디렉토리 삭제 후 에러 반환.
+6. `Workspace(path, workspace_key, created_now)` 반환
+
+### 훅 실행 엔진
+
+모든 훅은 다음 계약으로 실행:
+- `asyncio.create_subprocess_exec("bash", "-lc", script, cwd=workspace_path)`
+- `hooks.timeout_ms` (기본 60000ms) 내 완료 대기
+- 타임아웃 시 SIGTERM → 5초 후 SIGKILL
+- 시작, 완료, 실패, 타임아웃 모두 구조화 로깅
+- 훅 stdout/stderr는 로그에 truncate하여 기록 (최대 4KB)
+
+### 훅 실행 시맨틱
+
+| 훅 | 실행 시점 | 실패 시 |
+|---|---------|--------|
+| `after_create` | 새 워크스페이스 생성 직후 (`created_now=True`일 때만) | fatal — 생성 중단, 디렉토리 삭제 |
+| `before_run` | 매 에이전트 시도 전 | fatal — 현재 시도 중단 |
+| `after_run` | 매 에이전트 시도 후 (성공/실패/타임아웃/취소 무관) | 로그 후 무시 |
+| `before_remove` | 워크스페이스 삭제 전 (디렉토리 존재 시) | 로그 후 무시, 삭제 진행 |
+
+### 정리 (cleanup)
+
+1. `sanitize_key` → workspace_path 계산
+2. 디렉토리 존재 시 `before_remove` 훅 실행 (실패 무시)
+3. `shutil.rmtree`로 삭제
+
 ## 6. Agent Runner (`agent.py`)
+
+### 서브프로세스 실행
+
+Codex app-server는 다음과 같이 실행:
+```python
+asyncio.create_subprocess_exec(
+    "bash", "-lc", config.codex.command,
+    stdin=asyncio.subprocess.PIPE,
+    stdout=asyncio.subprocess.PIPE,
+    stderr=asyncio.subprocess.PIPE,
+    cwd=str(workspace_path)
+)
+```
+- `bash -lc`로 로그인 셸 프로파일을 소싱하여 PATH 설정 보장
+- stdin/stdout/stderr 모두 파이프로 연결
+- cwd는 per-issue workspace path (안전 검증 통과 후)
 
 ### Worker 시도 흐름
 
 1. before_run 훅 실행 → 실패 시 중단
-2. Codex app-server 세션 시작 (핸드셰이크)
-3. max_turns까지 turn 루프:
+2. Codex app-server 서브프로세스 시작
+3. 세션 핸드셰이크
+4. max_turns까지 turn 루프:
    - 첫 턴: 전체 렌더링된 프롬프트
-   - 이후: continuation guidance
+   - 이후: continuation guidance (동일 `thread_id` 재사용, 프로세스 유지)
    - 턴 스트리밍 + 이벤트 콜백
    - 턴 실패 → 세션 종료 + after_run 훅 + 에러 반환
    - 트래커에서 이슈 상태 재확인 → active 아니면 루프 종료
-4. 세션 종료 + after_run 훅 (best-effort)
+5. 세션 종료 (프로세스 SIGTERM → 5초 후 SIGKILL) + after_run 훅 (best-effort)
 
-### Codex Session 핸드셰이크
+**중요:** 한 worker 실행 내의 모든 continuation turn은 동일한 `thread_id`를 재사용하며 app-server 프로세스는 worker 실행이 끝날 때까지 살아있다. 프로세스가 핸드셰이크 도중 종료되면 즉시 에러로 처리.
 
-순서:
-1. `initialize` → read_timeout_ms 내 응답 대기
-2. `initialized` 알림
-3. `thread/start` → thread_id 추출
-4. `turn/start` → turn_id 추출
+### Codex Session 핸드셰이크 (JSON-RPC 메시지)
+
+순서대로 stdin에 전송 (각 메시지는 JSON + newline):
+
+```json
+{"id":1,"method":"initialize","params":{"clientInfo":{"name":"symphony","version":"1.0"},"capabilities":{}}}
+```
+→ `read_timeout_ms` 내 응답 대기. 응답 없거나 프로세스 종료 → `response_timeout` 에러.
+
+```json
+{"method":"initialized","params":{}}
+```
+
+```json
+{"id":2,"method":"thread/start","params":{"approvalPolicy":"<codex.approval_policy>","sandbox":"<codex.thread_sandbox>","cwd":"<absolute_workspace_path>"}}
+```
+→ `result.thread.id`에서 `thread_id` 추출.
+
+```json
+{"id":3,"method":"turn/start","params":{"threadId":"<thread_id>","input":[{"type":"text","text":"<rendered_prompt>"}],"cwd":"<absolute_workspace_path>","title":"<identifier>: <title>","approvalPolicy":"<codex.approval_policy>","sandboxPolicy":{"type":"<codex.turn_sandbox_policy>"}}}
+```
+→ `result.turn.id`에서 `turn_id` 추출. `session_id = "<thread_id>-<turn_id>"`
+
+### 런타임 이벤트 (오케스트레이터로 전달)
+
+app-server 클라이언트가 오케스트레이터 콜백으로 전달하는 구조화 이벤트:
+
+| 이벤트 | 설명 |
+|--------|------|
+| `session_started` | 핸드셰이크 완료, session_id 확정 |
+| `startup_failed` | 핸드셰이크 실패 |
+| `turn_completed` | 턴 정상 완료 |
+| `turn_failed` | 턴 실패 |
+| `turn_cancelled` | 턴 취소 |
+| `turn_ended_with_error` | 턴 에러로 종료 |
+| `turn_input_required` | 사용자 입력 요청 (hard fail) |
+| `approval_auto_approved` | 자동 승인 처리 |
+| `unsupported_tool_call` | 미지원 도구 호출 (실패 응답 후 계속) |
+| `notification` | 에이전트 알림 메시지 |
+| `other_message` | 기타 프로토콜 메시지 |
+| `malformed` | JSON 파싱 실패 (로그 후 스킵) |
+
+각 이벤트에 포함: `event`, `timestamp` (UTC), `codex_app_server_pid`, optional `usage` (토큰).
 
 ### 스트리밍 턴 처리
 
-- stdout에서 라인별 JSON 파싱 (stderr는 진단 로깅만)
-- 부분 라인 버퍼링, 최대 라인 10MB
-- 종료 조건: turn/completed, turn/failed, turn/cancelled, 타임아웃, 프로세스 종료
-- 승인 요청 → 자동 승인
+- stdout에서 라인별 JSON 파싱 (stderr는 진단 로깅만, 프로토콜 파싱 시도 안 함)
+- 부분 라인 버퍼링 (줄바꿈까지), 최대 라인 10MB
+- JSON 파싱 실패 → `malformed` 이벤트 발행, 해당 라인 스킵 (턴 실패 아님)
+- 종료 조건: `turn/completed` → 성공, `turn/failed`/`turn/cancelled` → 실패, `turn_timeout_ms` 초과 → 타임아웃, 프로세스 종료 → 실패
+- 승인 요청 → `{"id":"<approval-id>","result":{"approved":true}}` 자동 응답
 - user input 요청 → 즉시 실패 (hard fail)
-- 미지원 tool call → 실패 응답 후 세션 계속
+- 미지원 tool call → `{"id":"<tool-call-id>","result":{"success":false,"error":"unsupported_tool_call"}}` 후 세션 계속
+
+### 토큰 계정 (Token Accounting)
+
+오케스트레이터의 토큰 집계 규칙:
+- `thread/tokenUsage/updated` 등 **절대 누적값** 우선 사용 (`total_token_usage` 필드)
+- `last_token_usage` 같은 **델타 값**은 무시
+- 절대값 수신 시: `delta = received - last_reported` 계산, 음수이면 무시 (double-counting 방지)
+- 집계: `codex_totals.input_tokens += delta_input`, 등
+- `seconds_running`: 종료 세션 런타임 누적 합 + 활성 세션 `now - started_at` (스냅샷 시점에 계산)
+- rate-limit: 가장 최근 수신된 rate-limit 페이로드를 `codex_rate_limits`에 저장
 
 ### 프롬프트 구성
 
 - turn 1: Jinja2 strict mode로 `prompt_template` 렌더링 (변수: `issue`, `attempt`)
-- turn > 1: `"Continue working on {issue.identifier}. Turn {turn}/{max_turns}."`
+- turn > 1: continuation guidance만 전송 (원본 프롬프트 재전송 안 함): `"Continue working on {issue.identifier}. Turn {turn}/{max_turns}."`
 
 ### 에러 매핑
 
@@ -363,6 +526,18 @@ usage: symphony [WORKFLOW_PATH] [--port PORT]
 2. ServiceConfig, GitLabClient, WorkspaceManager, Orchestrator 초기화
 3. `asyncio.run()` — 오케스트레이터 + 서버 + 파일 감시 동시 실행
 4. SIGINT/SIGTERM → graceful shutdown
+
+**Graceful Shutdown 절차:**
+1. SIGINT 또는 SIGTERM 수신
+2. 새 dispatch 중단 (폴 루프 정지)
+3. 모든 재시도 타이머 취소
+4. 실행 중인 worker에 취소 요청 → 각 worker의 Codex 프로세스에 SIGTERM
+5. 최대 30초 대기 (worker들의 정리 완료 대기)
+6. 타임아웃 시 남은 프로세스에 SIGKILL
+7. HTTP 서버 연결 drain (uvicorn graceful shutdown)
+8. httpx 클라이언트 종료
+9. 워크스페이스는 삭제하지 않음 (재시작 후 재사용 가능)
+10. 로그 플러시 후 종료
 
 **종료 코드:** 0 (정상), 1 (스타트업 실패 또는 비정상 종료)
 
