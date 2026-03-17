@@ -1,11 +1,8 @@
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
 [project]
 name = "symphony"
 version = "0.1.0"
 requires-python = ">=3.12"
+description = "GitLab-based coding agent orchestrator (Symphony spec implementation)"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.34",
@@ -20,10 +17,14 @@ dependencies = [
 [project.scripts]
 symphony = "symphony.cli:main"
 
-[project.optional-dependencies]
+[dependency-groups]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-httpx>=0.35",
     "respx>=0.22",
 ]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -6,14 +6,16 @@ GitLab 이슈를 자동으로 코딩 에이전트(Codex app-server)에 할당하
 
 ## 설치
 
+[uv](https://docs.astral.sh/uv/)를 사용합니다:
+
 ```bash
-pip install -e .
+uv sync
 ```
 
-개발 의존성 포함:
+또는 pip으로도 설치 가능합니다:
 
 ```bash
-pip install -e '.[dev]'
+pip install -e .
 ```
 
 ## 빠른 시작
@@ -245,11 +247,14 @@ Symphony는 GitLab 이슈 라벨을 워크플로우 상태로 사용합니다.
 ## 개발
 
 ```bash
+# 의존성 설치 (dev 그룹 포함)
+uv sync
+
 # 테스트 실행
-python3 -m pytest tests/ -v
+uv run pytest tests/ -v
 
 # 특정 모듈 테스트
-python3 -m pytest tests/test_orchestrator.py -v
+uv run pytest tests/test_orchestrator.py -v
 ```
 
 ## 라이선스
