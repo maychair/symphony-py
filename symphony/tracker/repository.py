@@ -48,7 +48,17 @@ class NativeAPI:
     async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None, *, include_status=False):
         if suffix and not suffix.startswith(("/", "?")) or ".." in suffix or "#" in suffix:
             raise ValueError("Invalid repository API route")
-        route = self.root + suffix
+        return await self._request(self.root + suffix, method, data, include_status=include_status)
+
+    async def github_query(self, query: str, variables: dict) -> dict:
+        if self.protected:
+            raise ValueError("GitHub GraphQL requires the GitHub transport")
+        result = await self._request("graphql", "POST", {"query": query, "variables": variables})
+        if result.get("errors") or not isinstance(result.get("data"), dict):
+            raise ValueError("GitHub returned no verified Issue edit metadata")
+        return result["data"]
+
+    async def _request(self, route: str, method: str, data: dict | None, *, include_status=False):
         if self.identity_error:
             raise self.identity_error
         if self.rate_available_at > now_ms():
@@ -143,6 +153,9 @@ class RepositoryPlatform(TaskPlatform):
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
+        self.ready_since = timestamp_us(provider.get("ready_since"))
+        if "ready_since" in provider and (not isinstance(provider["ready_since"], str) or not self.ready_since):
+            raise ValueError("ready_since requires a timestamp with timezone")
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
         self.health = {}
         self.legacy_states = provider.get("active_states", [])
@@ -257,6 +270,10 @@ class RepositoryPlatform(TaskPlatform):
 
     @abstractmethod
     async def labels(self, ref: SourceRef) -> list[dict]: ...
+
+    async def issue_body_since(self, ref: SourceRef, issue: dict, notes: list[dict]) -> int:
+        """First possible ready time for the native Issue body's current revision."""
+        return 0
 
     @abstractmethod
     async def add_note(self, ref: SourceRef, body: str, discussion: bool) -> None: ...
@@ -384,7 +401,11 @@ class RepositoryPlatform(TaskPlatform):
         self.check_scope(ref)
         if not self.included(ref):
             raise ValueError("Object outside configured observation scope")
-        obj, notes = await asyncio.gather(self.object(ref), self.notes(ref))
+        if ref.kind == "issue":
+            obj = await self.object(ref)
+            notes = await self.notes(ref)
+        else:
+            obj, notes = await asyncio.gather(self.object(ref), self.notes(ref))
         common = dict(source=ref, title=obj["title"], description=obj["description"], url=obj["url"],
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
@@ -414,6 +435,16 @@ class RepositoryPlatform(TaskPlatform):
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
+        contract = draft_contract(common["description"], labels, owner)
+        ready_body_since = 0
+        if (history and contract and "<!-- symphony-" not in common["description"]
+                and ("symphony:ready" in labels or retained_agreement) and self.policy.issue_enabled
+                and any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
+                        and str((label.get("user") or {}).get("id")) == owner
+                        and timestamp_us(label.get("created_at")) >= self.ready_since for label in history)):
+            body_since = await self.issue_body_since(ref, obj, notes)
+            if body_since:
+                ready_body_since = max(body_since, self.ready_since)
         legacy_notice = None
         matching_legacy_notice = (question and question.get("legacy_notice_digest")
                                   and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
@@ -443,12 +474,11 @@ class RepositoryPlatform(TaskPlatform):
         agreement, decisions, removal, signed = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
-            self.delivery_publisher)
+            self.delivery_publisher, ready_body_since=ready_body_since)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
-        contract = draft_contract(common["description"], labels, owner)
         if contract and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
             candidate = {"action": "authorize", "data": contract}
             wanted = trailer("candidate", candidate)
@@ -599,6 +629,9 @@ class RepositoryPlatform(TaskPlatform):
             payload = task.observation.source_data["candidate"]
             contract = payload["data"]
             criteria = "\n".join("- " + c for c in contract["criteria"])
+            if task.agreement and task.agreement.source_version == digest([contract, "issue-body"]):
+                return (f"任务约定（{contract['type']}）\n\n{criteria}\n\n"
+                        "已由负责人通过 `symphony:ready` 确认。\n\n" + trailer("candidate", payload))
             return (f"任务约定候选（{contract['type']}）\n\n{criteria}\n\n"
                     "请核对后确认这个版本的约定。\n\n" + trailer("candidate", payload))
         q = task.question

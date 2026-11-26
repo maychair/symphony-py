@@ -70,8 +70,8 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 启用 `task_workflow` 后，可按以下顺序发起任务。
 
-1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。选择一个类型标签 `type:development`、`type:research` 或 `type:mixed`，再加 `symphony:todo` 将任务放上看板。
-2. Symphony 从正文的 Markdown 复选项提取验收条件。正文没有复选项时，会使用整段正文。等“任务约定候选”评论出现后，由负责人核对内容并添加 `symphony:ready`。如果建单时已加过这个标签，等候选出现后移除再添加，即可确认当前版本。
+1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。默认按开发任务处理。需要调研或混合任务时，先加 `type:research` 或 `type:mixed`。可加 `symphony:todo` 将任务放上看板。
+2. 负责人加一次 `symphony:ready` 即可启动普通任务。Symphony 会从正文的 Markdown 复选项提取验收条件，正文没有复选项时使用整段正文，并自动发布任务约定摘要。贴标后修改正文时，负责人需重新贴标确认新版本。正文内含结构化约定的任务继续用候选评论确认。
 3. 执行期间需要补充信息时，负责人在原 Issue 回复问题。收到交付清单后，验收人核对当前版本并添加 `symphony:accept`。约定允许自动关闭时，服务关闭当前 Issue。启用 `workspace.release_on_close` 后，该 Issue 可以独立归还自己的工作区。
 
 **自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。任何账号留下的有效标记都表示该 MR 或 PR 已审查，后续推送也沿用这个结果。删除评论或编辑掉标记后，服务重新检查指派和审查条件。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
@@ -108,6 +108,8 @@ uv build
 切换与回退时，用 `symphony SERVICE.md --port 8093 --state-dir ./handover --ingress-route ./webhook-target` 启动独立的 webhook 入口。让 Apache 把原 webhook 路径转到这个端口。路由文件应通过原子重命名更新，内容为 `hold` 或当前调度服务的本机端口。入口先把已通过验证的投递落盘，再返回 202。`GET http://127.0.0.1:8093/api/v1/ingress` 可查询待转发数、已到达位置、已转发位置和转发错误。后端不可用时，入口保留待转发事件，并按原投递 ID 重试。
 
 切换前先暂停旧版的新派工和 Review 发现，确认在途执行、待处理写入和工作区所有权，然后把入口置为 `hold` 并等待 `in_flight` 为空。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将入口转到 8092，核对启动日志、构建、原生回读、队列位置和待确认写入，再撤下暂停文件。旧 Review 日志的互斥锁由当前调度实例持有。
+
+接管有历史 `symphony:ready` 标签的仓库时，可以把 `tracker.provider.ready_since` 设为启用一次贴标启动的时间，使用带时区的 ISO 8601 值。已有候选评论确认的任务继续按原约定处理。
 
 轮询仓库会记录合并扫描位置，补查两次轮询或重启期间完成的合并。首次接管时，如果事件入口未覆盖切换窗口，可在启用合并清理的轮询仓库设置 `tracker.provider.merge_cleanup_since`，填入切换窗口起点的带时区时间。未设置时，从第一次扫描开始记录。
 

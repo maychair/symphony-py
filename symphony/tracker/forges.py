@@ -49,7 +49,7 @@ class GitLabPlatform(RepositoryPlatform):
             raise ValueError("Unexpected GitLab object URL")
         obj = dict(title=item["title"], description=item.get("description") or "", state=item["state"], url=url,
                    labels=item.get("labels", []), closed_at=item.get("closed_at"),
-                   assignees=[str(a["id"]) for a in item.get("assignees") or []])
+                   assignees=[str(a["id"]) for a in item.get("assignees") or []], created_at=item.get("created_at"))
         if len(item.get("assignees") or []) == 1:
             obj["owner_login"] = item["assignees"][0]["username"]
         if ref.kind == "mr":
@@ -181,6 +181,17 @@ class GitLabPlatform(RepositoryPlatform):
 
     async def labels(self, ref):
         return await self.api.pages(self.route(ref) + "/resource_label_events")
+
+    async def issue_body_since(self, ref, issue, notes):
+        created = timestamp_us(issue.get("created_at"))
+        edited = 0
+        for note in notes:
+            if note.get("system") and (note.get("body") or "").startswith("changed the description"):
+                changed = timestamp_us(note.get("updated_at")) or timestamp_us(note.get("created_at"))
+                if not changed:
+                    raise ValueError("GitLab returned an undated Issue description change")
+                edited = max(edited, changed)
+        return max(created, edited + 1) if created else 0
 
     async def add_note(self, ref, body, discussion):
         if re.search(r"(?m)^[ \t]*/[A-Za-z]\w*(?:\s|$)", body):
@@ -343,6 +354,24 @@ class GitHubPlatform(RepositoryPlatform):
         items = await self.api.pages(self.route(ref, issue=True) + "/events")
         return [{**d, "action": "add" if d["event"] == "labeled" else "remove", "user": d["actor"]}
                 for d in items if d["event"] in {"labeled", "unlabeled"}]
+
+    async def issue_body_since(self, ref, issue, notes):
+        self.check_scope(ref)
+        owner, name = self.slug.split("/")
+        data = await self.api.github_query(
+            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+            "databaseId issue(number:$number){number url body createdAt lastEditedAt}}}",
+            {"owner": owner, "name": name, "number": int(ref.key)})
+        repo = data.get("repository") or {}
+        native = repo.get("issue") or {}
+        if (str(repo.get("databaseId")) != self.scope or str(native.get("number")) != ref.key
+                or native.get("url") != issue["url"] or (native.get("body") or "") != issue["description"]):
+            raise ValueError("GitHub Issue changed during native metadata read")
+        created = timestamp_us(native.get("createdAt"))
+        edited = timestamp_us(native.get("lastEditedAt"))
+        if not created or native.get("lastEditedAt") is not None and not edited:
+            raise ValueError("GitHub returned invalid Issue edit times")
+        return max(created, edited + 1)
 
     async def add_note(self, ref, body, discussion):
         await self.api.request(self.route(ref, issue=True) + "/comments", "POST", {"body": body})

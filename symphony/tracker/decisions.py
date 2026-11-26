@@ -16,6 +16,7 @@ from symphony.domain import Agreement, Decision, canonical, digest
 MARKER = "<!-- symphony-engine-notice -->"
 BLOCK = re.compile(r"(?:^|\n)<!-- symphony-(contract|candidate|workflow)\s+(\{.*?\})\s*-->", re.S)
 LABELS = {"symphony:ready": "authorize", "symphony:rework": "rework", "symphony:accept": "accept"}
+TYPE_LABELS = {"type:development", "type:research", "type:mixed"}
 PAUSE = re.compile(r"(?:请)?暂停(?:这个任务|任务|执行)[。.!！]?|(?:please )?pause (?:this task|execution)[.!]?", re.I)
 RESUME = re.compile(r"(?:请)?(?:恢复|继续)(?:这个任务|任务|执行)[。.!！]?|(?:please )?resume (?:this task|execution)[.!]?", re.I)
 
@@ -72,13 +73,13 @@ def draft_contract(body: str, labels: list[str], owner: str) -> dict | None:
     """Keep human-authored criteria intact; a draft never grants execution or closure."""
     if "<!-- symphony-" in body:
         return checked_contract(body)
-    kinds = {name.removeprefix("type:") for name in labels if name in {"type:development", "type:research", "type:mixed"}}
-    if len(kinds) != 1 or not body.strip() or not owner:
+    kinds = TYPE_LABELS.intersection(labels)
+    if len(kinds) > 1 or not body.strip() or not owner:
         return None
     criteria = [m.group(1).strip() for m in re.finditer(r"(?m)^\s*[-*]\s+\[[ xX]\]\s+(.+)$", body)]
     if not criteria:
         criteria = [body.strip()]
-    kind = kinds.pop()
+    kind = next(iter(kinds), "type:development").removeprefix("type:")
     outputs = {"development": [("code", "mr")], "research": [("report", "report")],
                "mixed": [("code", "mr"), ("report", "report")]}[kind]
     scope = {"type": kind, "criteria": list(dict.fromkeys(criteria)), "acceptor": owner,
@@ -143,10 +144,13 @@ def _candidate(candidates: list, action: str, at: int) -> tuple | None:
 def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
-                    retained_agreement: str = "", publisher: str = "") -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
+                    retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0
+                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner)
-    types = {s[5:] for s in labels if s in {"type:research", "type:development", "type:mixed"}}
+    types = {s[5:] for s in TYPE_LABELS.intersection(labels)}
+    if not types and not baseline:
+        types = {"development"}
     candidates, decisions, prose = [], [], []
     manifests, acceptance_labels = [], []
     signed = dict(pins or {})
@@ -190,6 +194,19 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             manifests.append((note, decision))
         else:
             decisions.append(decision)
+    last_type_change = max(((timestamp_us(label.get("created_at")), label["id"]) for label in history
+                            if (label.get("label") or {}).get("name") in TYPE_LABELS
+                            and type(label.get("id")) is int), default=(0, 0))
+    last_ready = max(((timestamp_us(label.get("created_at")), label["id"], label) for label in history
+                      if (label.get("label") or {}).get("name") == "symphony:ready"
+                      and type(label.get("id")) is int), default=(0, 0, {}), key=lambda row: row[:2])
+    owner_ready = ("symphony:ready" in labels and last_ready[2].get("action") == "add"
+                   and str((last_ready[2].get("user") or {}).get("id")) == owner)
+    issue_version = digest(body)
+    authorizations = [(note, payload) for note, payload in candidates
+                      if payload["action"] == "unknown" or (payload["action"] == "authorize"
+                      and payload["data"].get("issue_version") == issue_version
+                      and len(types) == 1 and payload["data"].get("type") in tuple(types))]
     for label in history:
         raw_id = label.get("id")
         raw_actor = (label.get("user") or {}).get("id")
@@ -209,19 +226,28 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             if name == "symphony:accept":
                 acceptance_labels.append(Decision(action="accept", actor=str(raw_actor), ref=ref, at=at))
                 continue
-            bound = _candidate(candidates, LABELS[name], at)
+            applicable = authorizations if name == "symphony:ready" else candidates
+            bound = _candidate(applicable, LABELS[name], at)
             if bound:
                 candidate, payload = bound
                 decisions.append(Decision(action=LABELS[name], actor=str(raw_actor), ref=ref, at=at,
                                           contract=payload.get("contract") or "",
                                           data={**payload["data"], "_binding": note_ref(candidate)}))
+            elif (name == "symphony:ready" and str(raw_actor) == owner and draft and not baseline
+                  and ready_body_since and at >= ready_body_since and (at, raw_id) >= last_type_change
+                  and (owner_ready and (at, raw_id) == last_ready[:2]
+                       or ref == retained_agreement and (owner_ready or name not in labels))
+                  and not any(timestamp_us(note.get("created_at")) <= at
+                              and payload.get("data") != draft for note, payload in applicable)):
+                decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
+                                          data={**draft, "_binding": "issue-body"}))
     agreement = None
     authorized_at = 0
     for d in sorted(decisions, key=lambda d: (d.at, d.ref)):
         if d.actor != owner or d.action != "authorize":
             continue
         data = {k: v for k, v in d.data.items() if k != "_binding"}
-        if data.get("issue_version") != digest(body) or types != {data.get("type")}:
+        if data.get("issue_version") != issue_version or len(types) != 1 or data.get("type") not in tuple(types):
             continue
         if (baseline and data != baseline) or ("<!-- symphony-contract" in body and not baseline):
             continue
