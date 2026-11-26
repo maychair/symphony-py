@@ -13,9 +13,7 @@ from symphony.domain import (
     canonical, digest,
 )
 from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
-from symphony.tracker.decisions import (
-    MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, ready_scope, timestamp_us, trailer,
-)
+from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
@@ -439,8 +437,10 @@ class RepositoryPlatform(TaskPlatform):
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
         contract = draft_contract(common["description"], labels, owner)
         ready_body_since = 0
-        if any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
-               for label in history):
+        drafting = (self.policy.versioned and self.policy.issue_enabled and contract
+                    and ("symphony:todo" in labels or all(name in labels for name in self.issue_labels)))
+        if drafting or any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
+                           for label in history):
             ready_body_since = await self.issue_body_since(ref, obj, notes)
         legacy_notice = None
         matching_legacy_notice = (question and question.get("legacy_notice_digest")
@@ -468,7 +468,7 @@ class RepositoryPlatform(TaskPlatform):
                 question = {**question, **legacy_notice}
             else:
                 question = {**question, "notice_ref": ""}
-        agreement, decisions, removal, signed = issue_decisions(
+        agreement, decisions, removal, signed, proposal = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
             self.delivery_publisher, ready_body_since=ready_body_since,
@@ -477,27 +477,8 @@ class RepositoryPlatform(TaskPlatform):
                  "owner_login": obj.get("owner_login")}
         if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
-        if contract and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
-            confirmed = agreement and agreement.source_version == digest([contract, "issue-body"])
-            candidate = {"action": "summarize" if confirmed else "authorize", "data": contract}
-            _, scope_since = ready_scope(history, ready_body_since)
-            visible = False
-            for note in notes:
-                if note.get("system"):
-                    continue
-                block = parse_block(note.get("body") or "", {"candidate"}, final=True)
-                if not block or block[0] != "candidate":
-                    continue
-                kind, data = block[1].get("action"), block[1].get("data")
-                created = timestamp_us(note.get("created_at"))
-                if (kind == candidate["action"] and data == contract and
-                        (confirmed or created >= scope_since and created == timestamp_us(note.get("updated_at")))):
-                    visible = True
-                    break
-            if not visible:
-                if not confirmed and scope_since:
-                    candidate["scope_since"] = scope_since
-                facts["candidate"] = candidate
+        if proposal and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
+            facts["candidate"] = proposal
         versions = {n["url"]: digest(n["body"]) for n in notes if not n.get("system") and n.get("url")
                     and isinstance(n.get("body"), str)}
         delivered = list(versions)

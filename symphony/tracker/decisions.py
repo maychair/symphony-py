@@ -151,12 +151,46 @@ def ready_scope(history: list[dict], body_since: int) -> tuple[tuple[int, int], 
     return type_change, max(body_since, type_at + bool(type_at))
 
 
+def _latest_ready(candidates: list, at: int | None = None) -> list:
+    latest = []
+    newest = 0
+    for note, payload in candidates:
+        created = timestamp_us(note.get("created_at"))
+        if not created:
+            return [(note, payload)]
+        if (at is not None and created > at) or created < newest:
+            continue
+        if created > newest:
+            newest, latest = created, []
+        latest.append((note, payload))
+    return latest
+
+
+def _unchanged_proposal(note: dict, payload: dict) -> bool:
+    created = timestamp_us(note.get("created_at"))
+    return bool(created and created == timestamp_us(note.get("updated_at")) and payload["action"] == "authorize"
+                and type((note.get("author") or {}).get("id")) is int)
+
+
+def _current_authorization(data, issue_version, types, baseline, owner, ref, binding=None) -> Agreement | None:
+    if (data.get("issue_version") != issue_version or len(types) != 1 or data.get("type") not in tuple(types)
+            or baseline and data != baseline):
+        return None
+    schema = {k: v for k, v in data.items() if k not in {"issue_version", "contract_sha"}}
+    if data.get("contract_sha") != digest(schema):
+        return None
+    try:
+        return Agreement(**schema, ref=ref, source_version=digest([data, binding]), authorizer=owner)
+    except (TypeError, ValueError):
+        return None
+
+
 def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
                     implicit_ready_since: int | None = 0
-                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
+                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner)
     types = {s[5:] for s in TYPE_LABELS.intersection(labels)}
@@ -164,6 +198,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         types = {"development"}
     candidates, decisions, prose = [], [], []
     manifests, acceptance_labels = [], []
+    summaries = []
     signed = dict(pins or {})
     removal = None
     for note in sorted(notes, key=lambda n: n.get("id", 0)):
@@ -181,6 +216,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         author = str((note.get("author") or {}).get("id") or "")
         trusted_proposer = bool(author) and author in {owner, publisher}
         if kind == "candidate" and action == "summarize":
+            summaries.append(data)
             continue
         if not isinstance(action, str) or not isinstance(data, dict):
             if trusted_proposer:
@@ -209,13 +245,22 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             decisions.append(decision)
     last_type_change, scope_since = ready_scope(history, ready_body_since)
     ready_candidates = [(note, payload) for note, payload in candidates
-                        if not (created := timestamp_us(note.get("created_at"))) or created >= scope_since]
+                        if payload["action"] in {"authorize", "unknown"}
+                        and (not (created := timestamp_us(note.get("created_at"))) or created >= scope_since)]
     last_ready = max(((timestamp_us(label.get("created_at")), label["id"], label) for label in history
                       if (label.get("label") or {}).get("name") == "symphony:ready"
                       and type(label.get("id")) is int), default=(0, 0, {}), key=lambda row: row[:2])
     owner_ready = ("symphony:ready" in labels and last_ready[2].get("action") == "add"
                    and str((last_ready[2].get("user") or {}).get("id")) == owner)
     issue_version = digest(body)
+
+    def usable_proposal(latest):
+        if len(latest) != 1:
+            return False
+        note, payload = latest[0]
+        return _unchanged_proposal(note, payload) and _current_authorization(
+            payload["data"], issue_version, types, baseline, owner, note_ref(note)) is not None
+
     for label in history:
         raw_id = label.get("id")
         raw_actor = (label.get("user") or {}).get("id")
@@ -237,14 +282,16 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 continue
             if name == "symphony:ready" and (at < ready_body_since or (at, raw_id) < last_type_change):
                 continue
-            # Resolve the historical proposal before checking its revision. Otherwise
-            # restoring older text can rebind the label to an older proposal.
-            applicable = ready_candidates if name == "symphony:ready" else candidates
-            bound = _candidate(applicable, LABELS[name], at)
-            matching = bound and (name != "symphony:ready" or (
-                bound[1]["data"].get("issue_version") == issue_version
-                and len(types) == 1 and bound[1]["data"].get("type") in tuple(types)))
-            if matching:
+            latest = []
+            if name == "symphony:ready":
+                # Select the latest proposal before validating it. A newer invalid
+                # proposal blocks an older one, and a subsequent clean proposal resolves it.
+                latest = _latest_ready(ready_candidates, at)
+                bound = latest[0] if usable_proposal(latest) and timestamp_us(
+                    latest[0][0].get("created_at")) < at else None
+            else:
+                bound = _candidate(candidates, LABELS[name], at)
+            if bound:
                 candidate, payload = bound
                 decisions.append(Decision(action=LABELS[name], actor=str(raw_actor), ref=ref, at=at,
                                           contract=payload.get("contract") or "",
@@ -253,9 +300,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                   and ready_body_since and implicit_ready_since is not None and at >= implicit_ready_since
                   and (owner_ready and (at, raw_id) == last_ready[:2]
                        or ref == retained_agreement and (owner_ready or name not in labels))
-                  and not any(payload["action"] in {"authorize", "unknown"}
-                              and timestamp_us(note.get("created_at")) <= at
-                              and payload.get("data") != draft for note, payload in applicable)):
+                  and all(_unchanged_proposal(note, payload) and payload["data"] == draft
+                          for note, payload in latest)):
                 decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
                                           data={**draft, "_binding": "issue-body"}))
     agreement = None
@@ -264,22 +310,14 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         if d.actor != owner or d.action != "authorize":
             continue
         data = {k: v for k, v in d.data.items() if k != "_binding"}
-        if data.get("issue_version") != issue_version or len(types) != 1 or data.get("type") not in tuple(types):
+        if "<!-- symphony-contract" in body and not baseline:
             continue
-        if (baseline and data != baseline) or ("<!-- symphony-contract" in body and not baseline):
+        candidate = _current_authorization(data, issue_version, types, baseline, owner, d.ref, d.data.get("_binding"))
+        if candidate is None or (agreement and agreement.source_version == candidate.source_version
+                                 and d.ref != retained_agreement):
             continue
-        schema = {k: v for k, v in data.items() if k not in {"issue_version", "contract_sha"}}
-        if data.get("contract_sha") != digest(schema):
-            continue
-        try:
-            candidate = Agreement(**schema, ref=d.ref, source_version=digest([data, d.data.get("_binding")]),
-                                  authorizer=d.actor)
-            if agreement and agreement.source_version == candidate.source_version and d.ref != retained_agreement:
-                continue
-            agreement = candidate
-            authorized_at = d.at
-        except ValueError:
-            continue
+        agreement = candidate
+        authorized_at = d.at
     relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
     if agreement:
         eligible = []
@@ -308,4 +346,17 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             elif question and question.get("notice_ref") and (at, note["id"]) > (question["at"], question.get("native_id", 0)):
                 relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
                                          data={"question": question["id"], "native_id": note["id"], "body": text}))
-    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed
+    proposal = None
+    if draft:
+        if agreement and agreement.source_version == digest([draft, "issue-body"]):
+            if draft not in summaries:
+                proposal = {"action": "summarize", "data": draft}
+        else:
+            latest = _latest_ready(ready_candidates)
+            if not usable_proposal(latest):
+                proposal = {"action": "authorize", "data": draft}
+                if scope_since:
+                    proposal["scope_since"] = scope_since
+                if latest:
+                    proposal["replaces"] = [note_ref(note) for note, _ in latest]
+    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed, proposal
