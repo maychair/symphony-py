@@ -196,7 +196,10 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         ref = f"label:{raw_id}@{raw_actor}@{when}"
         if label.get("action") == "remove" and name == "symphony:ready":
             if not removal or at > removal.at:
-                removal = Decision(action="withdraw_ready", actor=str(raw_actor), ref=ref, at=at)
+                observed = digest({"id": raw_id, "action": "remove", "label": name,
+                                   "actor": raw_actor, "created_at": when})
+                removal = Decision(action="withdraw_ready", actor=str(raw_actor), ref=ref, at=at,
+                                   data={"label_observation": observed})
         elif label.get("action") == "add" and name in LABELS:
             if name == "symphony:accept":
                 acceptance_labels.append(Decision(action="accept", actor=str(raw_actor), ref=ref, at=at))

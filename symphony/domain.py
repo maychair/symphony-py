@@ -307,6 +307,7 @@ class Task(Record):
     charging: bool = False
     started: bool = False
     last_removal: str = ""
+    retained_label_observations: list[str] = Field(default_factory=list)
     manifest_ref: str = ""
     manifest: list[Delivery] = Field(default_factory=list)
     accepted_ref: str = ""

@@ -179,8 +179,11 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             removal = obs.routing_removal
             if removal and removal.ref != task.last_removal:
                 task.last_removal = removal.ref
-                _hold(task, "external_routing", "decision", removal.ref, removal.at,
-                      "Release external_routing under the current agreement")
+                retained = (obs.routed and "external_routing" not in task.restrictions
+                            and removal.data.get("label_observation") in task.retained_label_observations)
+                if not retained:
+                    _hold(task, "external_routing", "decision", removal.ref, removal.at,
+                          "Release external_routing under the current agreement")
             elif not obs.routed and "external_routing" not in task.restrictions:
                 _hold(task, "external_routing", "decision", f"observed:{at}", at * 1000,
                       "Release external_routing under the current agreement")

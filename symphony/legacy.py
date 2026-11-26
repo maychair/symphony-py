@@ -178,7 +178,8 @@ def read_issues(runtime, repo, root):
                     generation=max(0, int(r.get("attempt_count") or 0)), failures=int(flow.get("failure_count") or 0),
                     used_ms=max(0, int(flow.get("used_ms") or 0)), budget_ms=flow.get("budget_ms") or p.policy.budget_ms,
                     clock_at=int(flow.get("clock_at") or now_ms()), charging=flow.get("charging") is True,
-                    cleanup_done=r.get("issue_cleanup_confirmed") or "")
+                    cleanup_done=r.get("issue_cleanup_confirmed") or "",
+                    retained_label_observations=flow.get("observed_label_refs") or [])
         if r.get("attempt_id") and r.get("owner"):
             task.attempt = _attempt(r, "work", r["attempt_id"], r["owner"], task.generation, str(path) if stopped else "")
         elif not stopped:

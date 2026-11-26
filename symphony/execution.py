@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import jinja2
 
-from symphony.domain import FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms
 from symphony.tracker.decisions import trailer
@@ -152,8 +152,23 @@ class WorkerExecution:
 
     def _previous(self, task):
         records = (read_record(path) for path in self._record(task).parent.glob("*.json"))
-        return max((r for r in records if r.get("generation", 0) < task.generation),
-                   key=lambda r: r.get("generation", 0), default={})
+        checkpoint = max((r for r in records if r.get("generation", 0) < task.generation),
+                         key=lambda r: r.get("generation", 0), default={})
+        if checkpoint or task.ref.kind != TaskKind.WORK or task.attempt.backend != "codex":
+            return checkpoint
+        rows = self.runtime.journal.lookup(
+            "SELECT json_extract(body,'$.attempt') FROM history WHERE task=? "
+            "AND json_extract(body,'$.attempt.generation')=? "
+            "ORDER BY version DESC LIMIT 1",
+            (task.ref.key, task.generation - 1))
+        if not rows or not rows[0][0]:
+            return {}
+        previous = Attempt.model_validate_json(rows[0][0])
+        if not (previous.legacy and previous.stopped and previous.stop_evidence and previous.thread
+                and previous.backend == "codex" and previous.host == task.attempt.host):
+            return {}
+        return {"owner": previous.owner, "generation": previous.generation, "backend": previous.backend,
+                "host": previous.host, "thread": previous.thread, "stop": {"evidence": previous.stop_evidence}}
 
     def _save(self, task, **fields):
         path = self._record(task)
