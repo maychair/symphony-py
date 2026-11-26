@@ -104,7 +104,7 @@ class Ingress:
         @app.post("/api/v1/webhooks/{provider}", status_code=202)
         async def webhook(provider: str, request: Request):
             try:
-                platform, refs, ident, event, body = await verified_delivery(self.platforms, provider, request)
+                platform, refs, ident, event, body, _ = await verified_delivery(self.platforms, provider, request)
             except WebhookError as exc:
                 return error(exc.status, str(exc))
             if not refs:

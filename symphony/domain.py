@@ -197,6 +197,7 @@ class EventKind(StrEnum):
     READINESS_CHANGED = "readiness_changed"
     REPLY_RECORDED = "reply_recorded"
     EVIDENCE_CHANGED = "evidence_changed"
+    MERGE_REQUESTED = "merge_requested"
     CLAIM = "claim"
     ALLOCATING = "allocating"
     SESSION = "session"
@@ -324,6 +325,7 @@ class Task(Record):
     incident_epoch: str | None = None
     cleanup_due: str = ""
     cleanup_done: str = ""
+    merge_cleanup: Literal["", "pending", "queued", "done"] = ""
 
     @model_validator(mode="before")
     @classmethod

@@ -186,10 +186,8 @@ class WorkerExecution:
         if task.ref.kind in {TaskKind.REVIEW, TaskKind.MEMBER} and not before.stopped and task.stopped and task.attempt.workspace:
             put("return_execution_workspace", task.attempt.owner)
         if task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command"):
-            obs, old = task.observation, before.observation
-            imported = before.attempt and before.attempt.legacy
-            newly_merged = (old and old.native_state != "merged") or (not old and not imported)
-            if obs and task.stopped and obs.native_state == "merged" and (newly_merged or not before.stopped):
+            obs = task.observation
+            if task.merge_cleanup == "queued" and before.merge_cleanup != "queued":
                 put("merge_cleanup", obs.source_data.get("merged_version") or obs.review_revision)
         return calls
 

@@ -350,12 +350,26 @@ class RepositoryPlatform(TaskPlatform):
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
+        legacy_notice = None
+        if question and question.get("legacy_notice_digest"):
+            matches = [n for n in notes if not n.get("system") and type(n.get("id")) is int
+                       and n.get("url") and isinstance(n.get("body"), str)
+                       and 0 < timestamp_us(n.get("created_at")) <= question.get("legacy_notice_before", 0)
+                       and digest(n["body"]) == question["legacy_notice_digest"]]
+            if len(matches) == 1 and (at := timestamp_us(matches[0].get("created_at"))):
+                note = matches[0]
+                legacy_notice = {"id": question["id"], "notice_ref": note["url"], "at": at, "native_id": note["id"]}
+                question = {**question, **legacy_notice}
+            else:
+                question = {**question, "notice_ref": ""}
         agreement, decisions, removal, signed = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
             self.delivery_publisher)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
+        if question and question.get("legacy_notice_digest"):
+            facts["legacy_notice"] = legacy_notice
         contract = draft_contract(common["description"], labels, owner)
         if contract and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
             candidate = {"action": "authorize", "data": contract}

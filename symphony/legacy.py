@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, Delivery, Phase, Restriction, RetainedAcceptance, Task, TaskKind, TaskRef, digest
@@ -131,6 +132,30 @@ def _accepted_closure(record, flow):
         return None
 
 
+def _handoff(task, record, flow, platform):
+    handoff, notice = record.get("handoff"), record.get("handoff_notice")
+    if (not task.stopped or not isinstance(handoff, dict) or not isinstance(notice, str)
+            or not isinstance(handoff.get("reason"), str) or not handoff["reason"].strip()):
+        return False
+    if not platform.policy.versioned:
+        # The former unversioned worker removed ready when it handed off.
+        # The native routing label remains the source of permission to resume.
+        return True
+    kind = handoff.get("kind")
+    before = timestamp_us(record.get("updated_at"))
+    if kind not in {"blocked", "review"} or not before:
+        return False
+    task.question = {"id": digest([task.ref, record.get("attempt_id"), notice]),
+                     "kind": "review" if kind == "review" else "decision",
+                     "message": handoff["reason"], "legacy_notice_digest": digest(notice),
+                     "legacy_notice_before": before}
+    intermediate = flow.get("intermediate")
+    if (isinstance(intermediate, dict) and isinstance(intermediate.get("url"), str)
+            and platform.change_number(intermediate["url"]) and isinstance(intermediate.get("version"), str)):
+        task.intermediate = {"url": intermediate["url"], "version": intermediate["version"], "continue_after": "merged"}
+    return True
+
+
 def read_issues(runtime, repo, root):
     p = repo.platform
     if not root.is_dir() or not hasattr(p, "source"):
@@ -169,8 +194,9 @@ def read_issues(runtime, repo, root):
         closed_conclusion = (flow.get("state") == "ended" and flow.get("closed_seen")
                              and (flow.get("acceptance") or flow.get("cancellation")
                                   or flow.get("manifest") and (flow.get("contract") or {}).get("acceptance_mode") == "merge"))
+        recovered_handoff = handoff and not closed_conclusion and _handoff(task, r, flow, p)
         restrictions = flow.get("restrictions") or {}
-        if (not stopped or r.get("handoff_pending") or handoff and not closed_conclusion
+        if (not stopped or r.get("handoff_pending") or handoff and not (closed_conclusion or recovered_handoff)
                 or any(not isinstance(block, dict) for block in restrictions.values())):
             task.restrictions["legacy"] = Restriction(kind="decision", at=now_ms() * 1000, source=digest(r),
                     message="Verify retained handoff, restrictions and native execution ownership")
@@ -198,6 +224,15 @@ def read_reviews(runtime, repo, directory):
                                                     "count": len(lane.get("records") or {})}
         return
     p = repo.platform
+    scope = lane.get("scope") or {}
+    if lane.get("hints") and (scope.get("provider"), scope.get("host"),
+                             str(((scope.get("projects") or {}).get(p.slug) or {}).get("id"))) == p.native_scope:
+        for hint in lane["hints"].values():
+            if hint.get("project") != p.slug:
+                continue
+            ref = p.source(p.change_kind, hint["iid"])
+            if p.wants(ref):
+                runtime.notify(p.platform_id, [ref], "legacy-review-hint:" + digest([str(path), hint]))
     records = {}
     history = []
     for r in (lane.get("records") or {}).values():
@@ -253,6 +288,32 @@ def read_reviews(runtime, repo, directory):
                        "ON CONFLICT(task,source,version) DO UPDATE SET body=json_patch(legacy.body,excluded.body)", history)
 
 
+def read_gitlab_hints(runtime, repo, root):
+    p = repo.platform
+    if getattr(p, "provider", "") != "gitlab" or not p.event_driven:
+        return
+    config = repo.raw["tracker"]["provider"]
+    endpoint = (config.get("api_url") or "https://gitlab.com/api/v4").rstrip("/")
+    scope = sha256((endpoint + "\0" + p.slug).encode()).hexdigest()
+    for folder, kind in ((".gitlab-issues", "issue"), (".gitlab-merges", "mr")):
+        for path in sorted((root / folder / scope).glob("*.event")):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"Unsafe legacy GitLab event: {path}")
+            if kind == "issue":
+                key = path.read_text()
+            else:
+                record = read(path)
+                if ((record.get("provider"), record.get("project"), str(record.get("project_id")))
+                        != ("gitlab", p.slug, p.scope) or type(record.get("iid")) is not int):
+                    raise ValueError(f"Legacy GitLab merge scope differs: {path}")
+                key = str(record["iid"])
+            ref = p.source(kind, key)
+            if path.stem != sha256(ref.key.encode()).hexdigest():
+                raise ValueError(f"Invalid legacy GitLab event filename: {path}")
+            if p.wants(ref) and (kind == "issue" or p.enable_merge_cleanup):
+                runtime.notify(p.platform_id, [ref], "legacy-gitlab-hint:" + digest(str(path)), merged=kind == "mr")
+
+
 def load_legacy(runtime, repositories):
     for repo in repositories:
         raw = repo.raw
@@ -262,3 +323,4 @@ def load_legacy(runtime, repositories):
             read_reviews(runtime, repo, review_dir)
         if root:
             read_issues(runtime, repo, Path(root).expanduser())
+            read_gitlab_hints(runtime, repo, Path(root).expanduser())

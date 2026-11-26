@@ -99,13 +99,16 @@ class Runtime:
         self.journal.ingest(event.task.source.platform_id, [event])
         self.wake.set()
 
-    def notify(self, owner: str, refs: Sequence[SourceRef], delivery: str = "") -> None:
+    def notify(self, owner: str, refs: Sequence[SourceRef], delivery: str = "", *, merged=False) -> None:
         platform = self.registry.platforms[owner]
         related = []
         for ref in refs:
             platform.check_scope(ref)
             related.extend(self.journal.routing_dependencies(ref))
-        self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery)
+        merge_events = [TaskEvent(task=TaskRef(source=ref, kind=TaskKind.REVIEW), kind=EventKind.MERGE_REQUESTED,
+                                  id="merge:" + (delivery or uuid.uuid4().hex), at=now_ms())
+                        for ref in refs if merged and ref.kind == "mr" and platform.enable_merge_cleanup]
+        self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery, events=merge_events)
         if self.plans:
             for ref in refs:
                 for peer in self.plans.peers(ref) - {ref}:

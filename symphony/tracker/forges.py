@@ -5,13 +5,22 @@ import asyncio
 import re
 from urllib.parse import quote, urlencode, urlsplit
 
-from symphony.domain import SourceRef
+from symphony.domain import SourceRef, TaskKind, TaskRef
 from symphony.tracker.decisions import timestamp_us
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
 class GitLabPlatform(RepositoryPlatform):
     provider, change_kind = "gitlab", "mr"
+
+    def __init__(self, *args, provider, **kwargs):
+        super().__init__(*args, provider=provider, **kwargs)
+        checks = provider.get("delivery_checks", {})
+        if not isinstance(checks, dict) or any(
+                not isinstance(name, str) or not name.strip() or type(actor) is not int or actor < 1
+                for name, actor in checks.items()):
+            raise ValueError("GitLab delivery_checks must map required status names to native publisher IDs")
+        self.delivery_checks = checks
 
     def route(self, ref: SourceRef) -> str:
         self.check_scope(ref)
@@ -38,7 +47,8 @@ class GitLabPlatform(RepositoryPlatform):
             approved = item.get("approved") is True or item.get("detailed_merge_status") == "approved" or bool(item.get("approved_by"))
             obj.update(head=item.get("sha") or "", base=(item.get("diff_refs") or {}).get("base_sha") or "",
                        pipeline=item.get("head_pipeline") or {},
-                       target=item.get("target_branch") or "", author=str(item["author"]["id"]),
+                       target=item.get("target_branch") or "", source_branch=item.get("source_branch") or "",
+                       author=str(item["author"]["id"]),
                        reviewers=[str(r["id"]) for r in reviewers], approved=approved,
                        reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
                        merged_version=item.get("merge_commit_sha") or item.get("squash_commit_sha") or "")
@@ -56,6 +66,34 @@ class GitLabPlatform(RepositoryPlatform):
                    and since and timestamp_us(n.get("created_at")) > since and latest.get("head_commit_sha") == head]
         pipeline = change["pipeline"]
         checks = [pipeline["id"]] if pipeline.get("sha") == head and pipeline.get("status") == "success" else []
+        if self.delivery_checks:
+            query = urlencode({"ref": change["source_branch"]})
+            statuses = await self.api.pages(f"/repository/commits/{head}/statuses?{query}") if change["source_branch"] else []
+            matched = {}
+            for status in statuses:
+                name, ident = status.get("name"), status.get("id")
+                if (type(ident) is int and name in self.delivery_checks and status.get("sha") == head
+                        and status.get("ref") == change["source_branch"]
+                        and ident > matched.get(name, {}).get("id", 0)):
+                    matched[name] = status
+            checks = [s["id"] for name, s in matched.items() if s.get("status") == "success"
+                      and (s.get("author") or {}).get("id") == self.delivery_checks[name]]
+            if len(checks) != len(self.delivery_checks):
+                checks = []
+        if not reviews:
+            reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
+            attempt = reviewed.attempt if reviewed else None
+            result = attempt.submitted if attempt and attempt.submitted else {}
+            fixed = {key: change[key] for key in ("head", "base", "target")}
+            if (attempt and attempt.stopped and not attempt.legacy and attempt.stop_evidence
+                    and attempt.review_inputs == fixed and result.get("status") == "passed"):
+                if self.policy.publish_results:
+                    url = result.get("url")
+                    if any(n["url"] == url and not n.get("system")
+                           and (n.get("body") or "").rstrip() == result.get("body") for n in notes):
+                        reviews = [url]
+                else:
+                    reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}
 
     async def list_refs(self):

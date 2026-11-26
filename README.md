@@ -53,6 +53,8 @@ workspace:
 
 使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定中的账号来发布交付清单。`symphony:accept` 仍由约定的验收人添加。
 
+GitLab 的 MR 交付核对固定版本的成功流水线和技术 Review。有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中用「状态名称 → GitLab 发布者数字 ID」声明必需项。服务从 MR 源分支的固定提交读回每项最新状态。正式批准和 Symphony 已停机的固定版本 Review 结果都可提供技术审查凭证。
+
 启用签名代发时，`delegated_authority.principal` 和 `tracker.assignee` 填同一个平台用户名或同一个数字 ID 字符串。签名授权书中的 `principal` 始终绑定唯一指派人的原生数字 ID。`delegated_authority.publisher` 填实际代发账号的数字 ID，`public_key` 填该授权使用的 Ed25519 公钥。
 
 | 平台 | 仓库与身份 | Webhook 入口和订阅事件 |

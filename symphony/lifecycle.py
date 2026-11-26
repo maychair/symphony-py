@@ -35,6 +35,8 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
                                "answer": data.get("body", "")}
             task.question = None
             _release(task, "question")
+            if q.get("legacy_notice_digest"):
+                _release(task, "handoff")
             return True
         return False
     if d.action == "manifest":
@@ -91,7 +93,7 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
                     deferred = True
                     continue
                 _release(task, key)
-                if key == "question":
+                if key == "question" or key == "handoff" and task.question and task.question.get("legacy_notice_digest"):
                     task.question = None
         if task.incident and "incident" in keys and d.at > int(task.incident.rpartition("@")[2] or 0) * 1000:
             if not task.stopped:
@@ -148,6 +150,12 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
         task.retained_acceptance = None
+    if task.question and task.question.get("legacy_notice_digest"):
+        legacy_notice = obs.source_data.get("legacy_notice")
+        if legacy_notice and legacy_notice["id"] == task.question["id"]:
+            task.question.update(legacy_notice)
+        else:
+            task.question.pop("notice_ref", None)
     if not policy.versioned and old and task.incident and task.stopped and obs.routed and (
             not old.routed or old.closed_at and not obs.closed_at):
         _clear_incident(task)
@@ -219,6 +227,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             task.intermediate = None
             task.question = None
             _release(task, "question")
+            _release(task, "handoff")
     if task.manifest:
         if any(obs.versions.get(item.url) != item.version for item in task.manifest):
             _hold(task, "delivery_changed", "decision", task.manifest_ref, at * 1000, "Confirm a new manifest for the changed delivery")
@@ -403,9 +412,15 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     elif event.kind == EventKind.CLOCK:
         if task.clock_at == at:
             return None
+    elif event.kind == EventKind.MERGE_REQUESTED:
+        if task.ref.kind != TaskKind.REVIEW or task.merge_cleanup:
+            return None
+        task.merge_cleanup = "pending"
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
+        elif data.get("action") == "merge_cleanup" and task.merge_cleanup == "queued":
+            task.merge_cleanup = "done"
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
         else:
@@ -480,6 +495,9 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     task.clock_at = max(at, task.clock_at)
     if task.ref.kind == TaskKind.REVIEW:
         task.phase = _review_phase(task, old, policy, at)
+        if (task.merge_cleanup == "pending" and event.kind != EventKind.MERGE_REQUESTED and task.stopped
+                and task.observation and task.observation.native_state == "merged"):
+            task.merge_cleanup = "queued"
     elif task.ref.kind == TaskKind.WORK:
         task.phase = _issue_phase(task, policy, at)
     else:
