@@ -310,6 +310,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     human = any(not r.criteria and r.kind != "dependency" for r in restrictions)
     if human:
         return Phase.WAITING_INPUT if task.started or task.question else Phase.PENDING
+    if task.question and task.question.get("legacy_notice_retry") and not task.intermediate:
+        return Phase.WAITING_INPUT
     blocked = {c for r in restrictions for c in r.criteria}
     if (task.intermediate or any(not r.criteria and r.kind == "dependency" for r in restrictions)
             or (contract and set(contract.criteria).issubset(blocked))):

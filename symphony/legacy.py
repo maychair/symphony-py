@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
@@ -268,6 +269,9 @@ def read_reviews(runtime, repo, directory):
             raw_stop.get("thread_id") and raw_stop["thread_id"] == r.get("thread_id")))
             or confirmed is None and r.get("phase") not in {"running", "failed", "fenced"} and _unallocated(r))
         fixed = {"base": r.get("base") or "", "head": r.get("head") or "", "target": r.get("target_branch") or ""}
+        policy_sha = r.get("policy_sha") or ""
+        # Convert the execution binding to the receiving runtime revision. The
+        # original Elixir policy is also checked against the retained verdict.
         input_version = digest([fixed, p.instructions])
         owner = (r.get("execution_owner") or {}).get("token") or r["id"]
         att = _attempt(r, "review", r["id"], owner, r["round"], str(path) if stopped else "", input_version)
@@ -285,9 +289,11 @@ def read_reviews(runtime, repo, directory):
             artifacts = result.get("artifacts")
             urls = [artifact["url"] for artifact in artifacts
                     if isinstance(artifact, dict) and isinstance(artifact.get("url"), str)] if isinstance(artifacts, list) else []
-            report_url = next((url for url in urls if url.startswith(p.url(ref) + "#")), "")
+            anchors = r"note_" if p.provider == "gitlab" else r"(?:issuecomment-|pullrequestreview-)"
+            report = re.compile(re.escape(p.url(ref)) + "#" + anchors + r"[1-9][0-9]*")
+            report_url = next((url for url in urls if report.fullmatch(url)), "")
             task.review_result = {**result, "url": report_url}
-            if p.legacy_review_policy and r.get("policy_sha") == p.legacy_review_policy:
+            if p.legacy_review_policy and policy_sha == p.legacy_review_policy:
                 att.submitted = task.review_result
             task.phase = Phase.COMPLETED
         elif result:

@@ -68,10 +68,15 @@ class GitLabPlatform(RepositoryPlatform):
         checks = []
         if self.delivery_checks:
             statuses = await self.api.pages(f"/repository/commits/{head}/statuses?all=true") if head else []
+            source_branch = change.get("source_branch")
+            refs = {None, "", f"refs/merge-requests/{ref.key}/head"}
+            if source_branch:
+                refs.update((source_branch, f"refs/heads/{source_branch}"))
             matched = {}
             for status in statuses:
                 name, ident = status.get("name"), status.get("id")
                 if (type(ident) is int and name in self.delivery_checks and status.get("sha") == head
+                        and status.get("ref") in refs
                         and (status.get("author") or {}).get("id") == self.delivery_checks[name]
                         and ident > matched.get(name, {}).get("id", 0)):
                     matched[name] = status
@@ -80,12 +85,18 @@ class GitLabPlatform(RepositoryPlatform):
                 checks = []
         else:
             pipeline = change["pipeline"]
-            ident = pipeline.get("id")
-            if type(ident) is int and ident > 0 and pipeline.get("sha") == head and pipeline.get("status") == "success":
-                native = await self.api.request(f"/pipelines/{ident}")
+            ident, project = pipeline.get("id"), pipeline.get("project_id")
+            if (type(ident) is int and ident > 0 and pipeline.get("sha") == head and pipeline.get("status") == "success"
+                    and (project is None or str(project) == self.scope)):
+                try:
+                    native = await self.api.request(f"/pipelines/{ident}")
+                except NativeRequestError as error:
+                    if error.identity_failure or error.status != 404:
+                        raise
+                    native = {}
                 if (native.get("id") == ident and str(native.get("project_id")) == self.scope
                         and native.get("sha") == head and native.get("status") == "success"
-                        and native.get("source") in {"push", "merge_request_event", "schedule", "web"}):
+                        and native.get("source") in {"push", "merge_request_event"}):
                     checks = [ident]
         if not reviews:
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
@@ -93,27 +104,25 @@ class GitLabPlatform(RepositoryPlatform):
             result = attempt.submitted if attempt and attempt.submitted else {}
             fixed = {key: change[key] for key in ("head", "base", "target")}
             verdict = result.get("result")
-            legacy = bool(attempt and attempt.legacy)
-            if isinstance(verdict, dict):
-                policy_sha = self.legacy_review_policy if legacy else self.instructions
-                passed = (bool(policy_sha) and result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
-                          and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
-                          and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == policy_sha)
-            else:
-                passed = not legacy and verdict is None and result.get("status") == "passed"
+            policy_sha = self.legacy_review_policy if attempt and attempt.legacy else self.instructions
+            passed = (isinstance(verdict, dict) and bool(policy_sha)
+                      and result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
+                      and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
+                      and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == policy_sha)
             if (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
                     and attempt.review_inputs == fixed and attempt.input_version == digest([fixed, self.instructions])
                     and passed):
                 if self.policy.publish_results:
-                    url = result.get("url")
+                    candidates = [result.get("url")]
+                    if attempt.legacy and isinstance(result.get("artifacts"), list):
+                        candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
+                    pattern = re.compile(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*")
+                    anchors = {url for url in candidates if isinstance(url, str) and pattern.fullmatch(url)}
                     body = result.get("body")
                     marker = digest(self.review_work(ref))
-                    if isinstance(url, str) and url.startswith(self.url(ref) + "#note_") and isinstance(body, str):
-                        body = body.rstrip()
-                        if body.endswith(f"\n\n<!-- symphony-review: {marker} -->") and any(
-                                n.get("url") == url and not n.get("system")
-                                and (n.get("body") or "").rstrip() == body for n in notes):
-                            reviews = [url]
+                    if isinstance(body, str) and body.rstrip().endswith(f"\n\n<!-- symphony-review: {marker} -->"):
+                        reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
+                                   and (note.get("body") or "").rstrip() == body.rstrip()]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}

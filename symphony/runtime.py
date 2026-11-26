@@ -210,7 +210,8 @@ class Runtime:
         if call.name == "request_input":
             return (not current.question or not old.question or current.question["id"] != old.question["id"]
                     or old.question.get("legacy_notice_retry") and (
-                        not current.question.get("legacy_notice_retry") or current.observation.native_state == "closed"))
+                        not current.question.get("legacy_notice_retry")
+                        or current.observation and current.observation.native_state == "closed"))
         if call.name == "close":
             from symphony.platform import allows_close
             return not allows_close(current) or current.manifest_ref != old.manifest_ref or current.cancelled_ref != old.cancelled_ref
