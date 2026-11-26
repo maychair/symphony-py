@@ -15,11 +15,11 @@ class GitLabPlatform(RepositoryPlatform):
 
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
-        checks = provider.get("delivery_checks", {})
-        if not isinstance(checks, dict) or any(
+        checks = provider.get("delivery_checks")
+        if "delivery_checks" in provider and (not isinstance(checks, dict) or not checks or any(
                 not isinstance(name, str) or not name.strip() or type(actor) is not int or actor < 1
-                for name, actor in checks.items()):
-            raise ValueError("GitLab delivery_checks must map required status names to native publisher IDs")
+                for name, actor in checks.items())):
+            raise ValueError("GitLab delivery_checks must map one or more required status names to native publisher IDs")
         self.delivery_checks = checks
 
     def route(self, ref: SourceRef) -> str:
@@ -65,8 +65,7 @@ class GitLabPlatform(RepositoryPlatform):
         reviews = [n["url"] for n in notes if n.get("system") and n.get("body") == "approved this merge request"
                    and str(n["author"]["id"]) in actors and str(n["author"]["id"]) != change["author"]
                    and since and timestamp_us(n.get("created_at")) > since and latest.get("head_commit_sha") == head]
-        pipeline = change["pipeline"]
-        checks = [pipeline["id"]] if pipeline.get("sha") == head and pipeline.get("status") == "success" else []
+        checks = []
         if self.delivery_checks:
             statuses = await self.api.pages(f"/repository/commits/{head}/statuses?all=true") if head else []
             matched = {}
@@ -79,28 +78,42 @@ class GitLabPlatform(RepositoryPlatform):
             checks = [s["id"] for s in matched.values() if s.get("status") == "success"]
             if len(checks) != len(self.delivery_checks):
                 checks = []
+        else:
+            pipeline = change["pipeline"]
+            ident = pipeline.get("id")
+            if type(ident) is int and ident > 0 and pipeline.get("sha") == head and pipeline.get("status") == "success":
+                native = await self.api.request(f"/pipelines/{ident}")
+                if (native.get("id") == ident and str(native.get("project_id")) == self.scope
+                        and native.get("sha") == head and native.get("status") == "success"
+                        and native.get("source") in {"push", "merge_request_event", "schedule", "web"}):
+                    checks = [ident]
         if not reviews:
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
             attempt = reviewed.attempt if reviewed else None
             result = attempt.submitted if attempt and attempt.submitted else {}
             fixed = {key: change[key] for key in ("head", "base", "target")}
             verdict = result.get("result")
+            legacy = bool(attempt and attempt.legacy)
             if isinstance(verdict, dict):
-                passed = (result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
+                policy_sha = self.legacy_review_policy if legacy else self.instructions
+                passed = (bool(policy_sha) and result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
                           and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
-                          and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == self.instructions)
+                          and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == policy_sha)
             else:
-                passed = verdict is None and result.get("status") == "passed"
-            if (attempt and attempt.stopped and not attempt.legacy and attempt.stop_evidence
+                passed = not legacy and verdict is None and result.get("status") == "passed"
+            if (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
                     and attempt.review_inputs == fixed and attempt.input_version == digest([fixed, self.instructions])
                     and passed):
                 if self.policy.publish_results:
                     url = result.get("url")
                     body = result.get("body")
-                    if url and isinstance(body, str) and any(
-                            n.get("url") == url and not n.get("system")
-                            and (n.get("body") or "").rstrip() == body.rstrip() for n in notes):
-                        reviews = [url]
+                    marker = digest(self.review_work(ref))
+                    if isinstance(url, str) and url.startswith(self.url(ref) + "#note_") and isinstance(body, str):
+                        body = body.rstrip()
+                        if body.endswith(f"\n\n<!-- symphony-review: {marker} -->") and any(
+                                n.get("url") == url and not n.get("system")
+                                and (n.get("body") or "").rstrip() == body for n in notes):
+                            reviews = [url]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}

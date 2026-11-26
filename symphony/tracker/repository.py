@@ -116,6 +116,7 @@ class RepositoryPlatform(TaskPlatform):
         self.reviewer = str((provider.get("review_lane") or {}).get("reviewer_id") or "")
         self.delegation = provider.get("delegated_authority") or {}
         self.instructions = instructions
+        self.legacy_review_policy = provider.get("legacy_review_policy", "")
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
@@ -242,6 +243,9 @@ class RepositoryPlatform(TaskPlatform):
     @abstractmethod
     def hint(self, payload: dict, event: str) -> list[SourceRef]: ...
 
+    def review_work(self, ref: SourceRef) -> dict:
+        return dict(provider=self.provider, host=self.host, repository_id=self.scope, kind=ref.kind, number=int(ref.key))
+
     def wants(self, ref: SourceRef) -> bool:
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
                                       else (self.policy.review_enabled or self.enable_merge_cleanup))
@@ -327,7 +331,7 @@ class RepositoryPlatform(TaskPlatform):
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
             fixed = {k: obj[k] for k in ("base", "head", "target")}
-            work = dict(provider=self.provider, host=self.host, repository_id=self.scope, kind=ref.kind, number=int(ref.key))
+            work = self.review_work(ref)
             marker = f"<!-- symphony-review: {digest(work)} -->"
             marked = {n["url"]: n["body"].rstrip() for n in notes if not n.get("system") and n.get("url")
                       and (n.get("body") or "").rstrip().endswith("\n\n" + marker)}

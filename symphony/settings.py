@@ -199,6 +199,7 @@ class Service:
             raise ValueError(f"{name}: webhook secret is missing")
         provider["webhook_secret"] = provider.get("webhook_secret") or review.get("webhook_secret")
         inputs = [Path(f).expanduser().read_text() for f in review.get("instruction_files", [])]
+        provider["legacy_review_policy"] = digest(inputs) if inputs else ""
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform
         platform = cls(name, str(project_id), policy, host=native_host, slug=slug, api=api, provider=provider,

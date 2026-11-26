@@ -282,7 +282,13 @@ def read_reviews(runtime, repo, directory):
         elif not stopped:
             task.incident = f"legacy_owner_unconfirmed@{now_ms()}"
         elif result.get("status") in FINAL_REVIEW_STATUSES:
-            task.review_result = {**result, "url": next((a["url"] for a in result.get("artifacts", []) if a.get("url")), "")}
+            artifacts = result.get("artifacts")
+            urls = [artifact["url"] for artifact in artifacts
+                    if isinstance(artifact, dict) and isinstance(artifact.get("url"), str)] if isinstance(artifacts, list) else []
+            report_url = next((url for url in urls if url.startswith(p.url(ref) + "#")), "")
+            task.review_result = {**result, "url": report_url}
+            if p.legacy_review_policy and r.get("policy_sha") == p.legacy_review_policy:
+                att.submitted = task.review_result
             task.phase = Phase.COMPLETED
         elif result:
             task.last_error = "Retained Review result requires native reconciliation"
