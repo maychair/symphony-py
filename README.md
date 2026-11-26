@@ -55,6 +55,8 @@ workspace:
 
 GitLab 的 MR 交付核对项目原生流水线在固定提交上的成功结果和技术 Review。有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中用「状态名称 → GitLab 发布者数字 ID」声明必需项。服务在 MR 的固定提交上，按配置的发布者读回每项最新状态。正式批准和 Symphony 已停机的固定版本 Review 结果都可提供技术审查凭证。
 
+检查发布在专用验收分支时，可为该检查设置 `publisher_id` 和 `ref_template`。例如 `candidate: {publisher_id: 42, ref_template: "verify/issue*-{short_sha}-web-*"}`。`{sha}` 代表完整提交，`{short_sha}` 代表前八位。服务同时核对 ref 模板、发布者和完整提交。
+
 启用签名代发时，`delegated_authority.principal` 和 `tracker.assignee` 填同一个平台用户名或同一个数字 ID 字符串。签名授权书中的 `principal` 始终绑定唯一指派人的原生数字 ID。`delegated_authority.publisher` 填实际代发账号的数字 ID，`public_key` 填该授权使用的 Ed25519 公钥。
 
 | 平台 | 仓库与身份 | Webhook 入口和订阅事件 |

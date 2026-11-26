@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from fnmatch import fnmatchcase
 from urllib.parse import quote, urlencode, urlsplit
 
 from symphony.domain import SourceRef, TaskKind, TaskRef, digest
@@ -16,10 +17,18 @@ class GitLabPlatform(RepositoryPlatform):
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
         checks = provider.get("delivery_checks")
-        if "delivery_checks" in provider and (not isinstance(checks, dict) or not checks or any(
-                not isinstance(name, str) or not name.strip() or type(actor) is not int or actor < 1
-                for name, actor in checks.items())):
-            raise ValueError("GitLab delivery_checks must map one or more required status names to native publisher IDs")
+        if "delivery_checks" in provider and (not isinstance(checks, dict) or not checks):
+            raise ValueError("GitLab delivery_checks must contain one or more named checks")
+        for name, rule in (checks or {}).items():
+            actor = rule.get("publisher_id") if isinstance(rule, dict) else rule
+            if not isinstance(name, str) or not name.strip() or type(actor) is not int or actor < 1:
+                raise ValueError("GitLab delivery checks require a status name and a native publisher ID")
+            if isinstance(rule, dict):
+                template = rule.get("ref_template")
+                if (set(rule) != {"publisher_id", "ref_template"} or not isinstance(template, str)
+                        or not ("{sha}" in template or "{short_sha}" in template)
+                        or not re.fullmatch(r"[A-Za-z0-9_./*?-]+", template.replace("{sha}", "sha").replace("{short_sha}", "sha"))):
+                    raise ValueError("GitLab ref_template must be a ref pattern containing {sha} or {short_sha}")
         self.delivery_checks = checks
 
     def route(self, ref: SourceRef) -> str:
@@ -75,10 +84,17 @@ class GitLabPlatform(RepositoryPlatform):
             matched = {}
             for status in statuses:
                 name, ident = status.get("name"), status.get("id")
-                if (type(ident) is int and name in self.delivery_checks and status.get("sha") == head
-                        and status.get("ref") in refs
-                        and (status.get("author") or {}).get("id") == self.delivery_checks[name]
-                        and ident > matched.get(name, {}).get("id", 0)):
+                if type(ident) is not int or name not in self.delivery_checks or status.get("sha") != head:
+                    continue
+                rule = self.delivery_checks[name]
+                actor = (status.get("author") or {}).get("id")
+                status_ref = status.get("ref")
+                if isinstance(rule, dict):
+                    template = rule["ref_template"].replace("{short_sha}", head[:8]).replace("{sha}", head)
+                    valid = actor == rule["publisher_id"] and isinstance(status_ref, str) and fnmatchcase(status_ref, template)
+                else:
+                    valid = actor == rule and status_ref in refs
+                if valid and ident > matched.get(name, {}).get("id", 0):
                     matched[name] = status
             checks = [s["id"] for s in matched.values() if s.get("status") == "success"]
             if len(checks) != len(self.delivery_checks):
