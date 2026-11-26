@@ -145,6 +145,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "") -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
     baseline = checked_contract(body)
+    draft = baseline or draft_contract(body, labels, owner)
     types = {s[5:] for s in labels if s in {"type:research", "type:development", "type:mixed"}}
     candidates, decisions, prose = [], [], []
     manifests, acceptance_labels = [], []
@@ -162,11 +163,15 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         kind, payload = block
         action = payload.get("action")
         data = payload.get("data")
+        author = str((note.get("author") or {}).get("id") or "")
+        trusted_proposer = bool(author) and author in {owner, publisher}
         if not isinstance(action, str) or not isinstance(data, dict):
-            candidates.append((note, {"action": "unknown"}))
+            if trusted_proposer:
+                candidates.append((note, {"action": "unknown"}))
             continue
         if kind == "candidate":
-            candidates.append((note, payload if action in {"authorize", "rework"} else {"action": "unknown"}))
+            if trusted_proposer or (action == "authorize" and data == draft):
+                candidates.append((note, payload if action in {"authorize", "rework"} else {"action": "unknown"}))
             continue
         ref = note_ref(note)
         actor = verified_actor(note, payload, delegation, repo, number, owner, owner_login)
