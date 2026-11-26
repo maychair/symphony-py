@@ -217,10 +217,10 @@ class Journal:
             if cur.rowcount:
                 self._enqueue(db, events)
 
-    def fail_hint(self, key: str, generation: int, error: str, due: int) -> None:
+    def fail_hint(self, key: str, generation: int, error: str, due: int, *, count_attempt: bool = True) -> None:
         with self.transaction() as db:
-            db.execute("UPDATE hints SET tries=tries+1,last_error=?,due=? WHERE key=? AND generation=?",
-                       (error, due, key, generation))
+            db.execute("UPDATE hints SET tries=tries+?,last_error=?,due=? WHERE key=? AND generation=?",
+                       (int(count_attempt), error, due, key, generation))
 
     def routing_dependencies(self, ref: SourceRef) -> list[SourceRef]:
         targets = []

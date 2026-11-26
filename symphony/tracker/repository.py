@@ -12,7 +12,7 @@ from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
-from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, observation_event
+from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
 from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
@@ -23,10 +23,12 @@ _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- s
 
 
 class NativeRequestError(RuntimeError):
-    def __init__(self, route: str, method: str, status: int | None, identity_failure: bool):
-        super().__init__(f"{method} {route.split('?')[0]} failed ({status or 'transport/identity'})")
+    def __init__(self, route: str, method: str, status: int | None, identity_failure: bool, *, retry_at: int = 0):
+        detail = f"rate limited until {retry_at // 1000}" if retry_at else str(status or "transport/identity")
+        super().__init__(f"{method} {route.split('?')[0]} failed ({detail})")
         self.status = status
         self.identity_failure = identity_failure
+        self.retry_at = retry_at
 
 
 class NativeAPI:
@@ -38,6 +40,7 @@ class NativeAPI:
         auth = {"GLAB_CONFIG_DIR"} if protected else {"GH_CONFIG_DIR", "GH_TOKEN", "GH_ENTERPRISE_TOKEN"}
         self.env = {key: value for key, value in {**os.environ, **environment}.items() if key in common | auth}
         self.identity_error = None
+        self.rate_available_at = 0
         self.protected = protected
         if protected:
             self.env["AGENT_GITLAB_REQUIRED"] = "1"
@@ -48,8 +51,10 @@ class NativeAPI:
         route = self.root + suffix
         if self.identity_error:
             raise self.identity_error
+        if self.rate_available_at > now_ms():
+            raise NativeRequestError(route, method, 429, False, retry_at=self.rate_available_at)
         args = [self.cli, "api", "--hostname", self.host, "--method", method, route]
-        if include_status:
+        if include_status or not self.protected:
             args.append("--include")
         if data is not None:
             args.extend(("--header", "Content-Type: application/json", "--input", "-"))
@@ -63,26 +68,44 @@ class NativeAPI:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
-        if proc.returncode:
-            err = stderr.decode(errors="replace")
+        headers, delimiter, body = stdout.partition(b"\r\n\r\n")
+        if not delimiter:
+            headers, delimiter, body = stdout.partition(b"\n\n")
+        response = re.match(rb"HTTP/[\d.]+\s+(\d{3})\b", headers) if delimiter else None
+        if not response:
+            body = stdout
+        status_code = int(response[1]) if response else None
+        err = stderr.decode(errors="replace") if proc.returncode else ""
+        if proc.returncode and not status_code:
             status = re.search(r"\bHTTP(?:/[\d.]+)?\s+([45]\d{2})\b", err, re.I)
             if not status:
                 status = re.search(r"(?:response status|status code)\s*[:=]?\s*([45]\d{2})\b", err, re.I)
-            error = NativeRequestError(route, method, int(status[1]) if status else None,
-                                       "identity guard" in err.lower() or "identity verification" in err.lower())
+            status_code = int(status[1]) if status else None
+        if not self.protected:
+            fields = dict((key.lower(), value.strip()) for key, _, value in (
+                line.partition(b":") for line in headers.splitlines())) if response else {}
+            reset = fields.get(b"x-ratelimit-reset", b"")
+            retry = fields.get(b"retry-after", b"")
+            now = now_ms()
+            if fields.get(b"x-ratelimit-remaining") == b"0" and reset.isdigit():
+                self.rate_available_at = max(self.rate_available_at, int(reset) * 1000 + 1000)
+            if status_code in (403, 429) and retry.isdigit():
+                self.rate_available_at = max(self.rate_available_at, now + (int(retry) + 1) * 1000)
+            elif (self.rate_available_at <= now
+                  and (status_code == 429 or status_code == 403 and b"rate limit" in (stderr + body).lower())):
+                self.rate_available_at = now + 60000
+        if proc.returncode:
+            identity_failure = "identity guard" in err.lower() or "identity verification" in err.lower()
+            retry_at = self.rate_available_at if status_code in (403, 429) and self.rate_available_at > now_ms() else 0
+            error = NativeRequestError(route, method, status_code, identity_failure, retry_at=retry_at)
             if error.identity_failure:
                 self.identity_error = error
             raise error
         if not include_status:
-            return json.loads(stdout) if stdout.strip() else {}
-        # Both protected glab and gh place the response headers before the body.
-        headers, delimiter, body = stdout.partition(b"\r\n\r\n")
-        if not delimiter:
-            headers, delimiter, body = stdout.partition(b"\n\n")
-        status = re.match(rb"HTTP/[\d.]+\s+(\d{3})\b", headers)
-        if not status or not delimiter:
+            return json.loads(body) if body.strip() else {}
+        if not response:
             raise ValueError("Unrecognized native REST response")
-        return {"status": int(status[1]), "body": json.loads(body) if body.strip() else None}
+        return {"status": status_code, "body": json.loads(body) if body.strip() else None}
 
     async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
         result = []
@@ -314,7 +337,7 @@ class RepositoryPlatform(TaskPlatform):
                             versions[tr.key] = revision
                             await emit([event], {"versions": versions, "sequence": serial})
                     except NativeRequestError as exc:
-                        if exc.identity_failure:
+                        if exc.identity_failure or exc.retry_at:
                             raise
                         self.health[ref.key] = str(exc)
             try:

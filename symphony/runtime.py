@@ -132,7 +132,7 @@ class Runtime:
                 if getattr(error, "identity_failure", False):
                     self.health[owner]["identity"] = "binding failed; restart after correcting the binding"
                     return
-                await asyncio.sleep(2)
+                await asyncio.sleep(max(2, (getattr(error, "retry_at", 0) - now_ms()) / 1000))
 
     def reduce(self) -> None:
         while self.journal.reduce_one(self._reduce, self._callbacks, self.capacity.__getitem__):
@@ -150,7 +150,8 @@ class Runtime:
                 task = self.journal.get(task.ref)
             scope = task.ref.source.platform_id
             if (task.phase == Phase.READY and task.stopped and not self.shadow and not self.draining
-                    and self.capacity[scope] > 0 and scope not in self.admissions):
+                    and self.capacity[scope] > 0 and scope not in self.admissions
+                    and self.health[scope].get("admission_retry_at", 0) <= at):
                 job = asyncio.create_task(self._admit(scope))
                 self.admissions[scope] = job
                 job.add_done_callback(lambda _, k=scope: self.admissions.pop(k, None))
@@ -174,6 +175,10 @@ class Runtime:
                 events = await platform.read_events(task.ref.source, "admission:" + owner)
             except Exception as error:
                 self.health[scope]["admission_error"] = str(error)
+                retry_at = getattr(error, "retry_at", 0)
+                if retry_at:
+                    self.health[scope]["admission_retry_at"] = retry_at
+                    return
                 if getattr(error, "identity_failure", False):
                     self.health[scope]["identity"] = "binding failed; restart after correcting the binding"
                     return
@@ -189,6 +194,7 @@ class Runtime:
                     or self.draining or self.stop.is_set()):
                 continue
             self.health[scope].pop("admission_error", None)
+            self.health[scope].pop("admission_retry_at", None)
             revision = digest(current.observation)
             if current.ref.kind == TaskKind.REVIEW:
                 revision = current.observation.review_revision
@@ -270,7 +276,8 @@ class Runtime:
         except Exception as error:
             log.error("callback.failed", repository=task.ref.source.platform_id, key=task.ref.source.key,
                       operation=call.id, callback=call.name, error=str(error))
-            self.journal.defer_call(call, str(error), now_ms() + 3000, uncertain=sending)
+            retry_at = max(getattr(error, "retry_at", 0), now_ms() + 3000)
+            self.journal.defer_call(call, str(error), retry_at, uncertain=sending)
             if sending and not uncertain and member_publication:
                 self.notify(task.ref.source.platform_id, [task.ref.source])
 

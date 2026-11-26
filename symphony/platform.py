@@ -122,8 +122,9 @@ class TaskPlatform(ABC):
                              generation=row["generation"], count=len(events))
                     wake.set()
                 except Exception as error:
-                    due = now_ms() + 1000 * 2 ** row["tries"]
-                    queue.fail_hint(row["key"], row["generation"], str(error), due)
+                    retry_at = getattr(error, "retry_at", 0)
+                    due = max(retry_at, now_ms() + 1000 * 2 ** row["tries"])
+                    queue.fail_hint(row["key"], row["generation"], str(error), due, count_attempt=not retry_at)
                     if getattr(error, "identity_failure", False):
                         health["identity"] = "binding failed; restart after correcting the binding"
                         return
