@@ -106,7 +106,7 @@ class Runtime:
             platform.check_scope(ref)
             related.extend(self.journal.routing_dependencies(ref))
         merge_events = [TaskEvent(task=TaskRef(source=ref, kind=TaskKind.REVIEW), kind=EventKind.MERGE_REQUESTED,
-                                  id="merge:" + digest([delivery or uuid.uuid4().hex, ref]), at=now_ms())
+                                  id="merge:" + digest([delivery or uuid.uuid4().hex, ref.model_dump(mode="json")]), at=now_ms())
                         for ref in refs if merged and ref.kind == platform.change_kind
                         and platform.enable_merge_cleanup and platform.wants(ref)]
         self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery, events=merge_events)

@@ -356,15 +356,21 @@ class RepositoryPlatform(TaskPlatform):
                                   and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
         if matching_legacy_notice:
             cutoff = question.get("legacy_notice_before", 0)
-            # Forge timestamps and the old journal checkpoint use different clocks.
-            if self.delivery_publisher:
-                cutoff += 5_000_000
-            matches = [n for n in notes if not n.get("system") and type(n.get("id")) is int
-                       and n.get("url") and isinstance(n.get("body"), str)
-                       and 0 < timestamp_us(n.get("created_at")) <= cutoff
-                       and (not self.delivery_publisher or str((n.get("author") or {}).get("id")) == self.delivery_publisher)
-                       and (digest(n["body"]) == question["legacy_notice_digest"]
-                            or digest(n["body"].replace("\r\n", "\n").rstrip()) == question.get("legacy_notice_normalized"))]
+            matches = []
+            for note in notes:
+                if note.get("system") or type(note.get("id")) is not int or not note.get("url"):
+                    continue
+                body, at = note.get("body"), timestamp_us(note.get("created_at"))
+                if not isinstance(body, str) or not at:
+                    continue
+                if (digest(body) != question["legacy_notice_digest"]
+                        and digest(body.replace("\r\n", "\n").rstrip()) != question.get("legacy_notice_normalized")):
+                    continue
+                # The original posting identity may differ from the current publisher.
+                # Allow small timestamp skew only for a note from the known publisher.
+                known = self.delivery_publisher and str((note.get("author") or {}).get("id")) == self.delivery_publisher
+                if at <= cutoff or (known and at <= cutoff + 5_000_000):
+                    matches.append(note)
             if len(matches) == 1 and (at := timestamp_us(matches[0].get("created_at"))):
                 note = matches[0]
                 legacy_notice = {"id": question["id"], "notice_ref": note["url"], "at": at, "native_id": note["id"]}
