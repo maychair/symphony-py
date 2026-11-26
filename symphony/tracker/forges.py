@@ -51,7 +51,8 @@ class GitLabPlatform(RepositoryPlatform):
                        author=str(item["author"]["id"]),
                        reviewers=[str(r["id"]) for r in reviewers], approved=approved,
                        reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
-                       merged_version=item.get("merge_commit_sha") or item.get("squash_commit_sha") or "")
+                       merged_version=(item.get("merge_commit_sha") or item.get("squash_commit_sha") or item.get("sha") or "")
+                       if item["state"] == "merged" else "")
         return obj
 
     async def change_evidence(self, ref, change):
@@ -67,17 +68,15 @@ class GitLabPlatform(RepositoryPlatform):
         pipeline = change["pipeline"]
         checks = [pipeline["id"]] if pipeline.get("sha") == head and pipeline.get("status") == "success" else []
         if self.delivery_checks:
-            query = urlencode({"ref": change["source_branch"]})
-            statuses = await self.api.pages(f"/repository/commits/{head}/statuses?{query}") if change["source_branch"] else []
+            statuses = await self.api.pages(f"/repository/commits/{head}/statuses?all=true") if head else []
             matched = {}
             for status in statuses:
                 name, ident = status.get("name"), status.get("id")
                 if (type(ident) is int and name in self.delivery_checks and status.get("sha") == head
-                        and status.get("ref") == change["source_branch"]
+                        and (status.get("author") or {}).get("id") == self.delivery_checks[name]
                         and ident > matched.get(name, {}).get("id", 0)):
                     matched[name] = status
-            checks = [s["id"] for name, s in matched.items() if s.get("status") == "success"
-                      and (s.get("author") or {}).get("id") == self.delivery_checks[name]]
+            checks = [s["id"] for s in matched.values() if s.get("status") == "success"]
             if len(checks) != len(self.delivery_checks):
                 checks = []
         if not reviews:
@@ -97,8 +96,10 @@ class GitLabPlatform(RepositoryPlatform):
                     and passed):
                 if self.policy.publish_results:
                     url = result.get("url")
-                    if any(n["url"] == url and not n.get("system")
-                           and (n.get("body") or "").rstrip() == result.get("body") for n in notes):
+                    body = result.get("body")
+                    if url and isinstance(body, str) and any(
+                            n.get("url") == url and not n.get("system")
+                            and (n.get("body") or "").rstrip() == body.rstrip() for n in notes):
                         reviews = [url]
                 else:
                     reviews = [attempt.stop_evidence]

@@ -150,12 +150,15 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
         task.retained_acceptance = None
-    if task.question and task.question.get("legacy_notice_digest"):
-        legacy_notice = obs.source_data.get("legacy_notice")
+    if task.question and "legacy_notice" in obs.source_data:
+        legacy_notice = obs.source_data["legacy_notice"]
         if legacy_notice and legacy_notice["id"] == task.question["id"]:
             task.question.update(legacy_notice)
-        else:
-            task.question.pop("notice_ref", None)
+        elif task.question.get("legacy_notice_digest") and not task.question.get("legacy_notice_replaced"):
+            for key in ("notice_ref", "at", "native_id"):
+                task.question.pop(key, None)
+            if obs.native_state != "closed":
+                task.question["legacy_notice_retry"] = True
     if not policy.versioned and old and task.incident and task.stopped and obs.routed and (
             not old.routed or old.closed_at and not obs.closed_at):
         _clear_incident(task)
@@ -382,9 +385,14 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     attempt = task.attempt
     if event.kind in NATIVE_EVENTS:
         obs = event.native_observation(old)
-        if obs == old:
+        if obs == old and not (task.ref.kind == TaskKind.REVIEW and task.merge_cleanup == "pending"
+                               and task.stopped and obs.native_state == "merged"):
             return None
         task.observation = obs
+        if (task.ref.kind == TaskKind.REVIEW and not task.merge_cleanup and old
+                and old.native_state != "merged" and obs.native_state == "merged"
+                and obs.source_data.get("merge_cleanup_enabled") is True):
+            task.merge_cleanup = "pending"
         if task.ref.kind == TaskKind.MEMBER:
             facts = obs.source_data.get("plan") or {}
             if not task.started:
@@ -426,6 +434,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             task.merge_cleanup = "done"
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
+            if task.question.pop("legacy_notice_retry", False):
+                task.question["legacy_notice_replaced"] = True
         else:
             return None
     else:
@@ -498,7 +508,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     task.clock_at = max(at, task.clock_at)
     if task.ref.kind == TaskKind.REVIEW:
         task.phase = _review_phase(task, old, policy, at)
-        if (task.merge_cleanup == "pending" and event.kind != EventKind.MERGE_REQUESTED and task.stopped
+        if (task.merge_cleanup == "pending" and task.stopped
                 and task.observation and task.observation.native_state == "merged"):
             task.merge_cleanup = "queued"
     elif task.ref.kind == TaskKind.WORK:

@@ -59,8 +59,14 @@ async def verified_delivery(platforms, provider, request):
         if lab and not delivery:
             delivery = request.headers.get("idempotency-key", "")
         attrs = payload.get("object_attributes") or {}
-        merged = (lab and isinstance(attrs, dict) and event == "Merge Request Hook" and payload.get("object_kind") == "merge_request"
-                  and attrs.get("action") == "merge" and attrs.get("state") == "merged")
+        if lab:
+            merged = (isinstance(attrs, dict) and event == "Merge Request Hook"
+                      and payload.get("object_kind") == "merge_request"
+                      and attrs.get("action") == "merge" and attrs.get("state") == "merged")
+        else:
+            pull = payload.get("pull_request")
+            merged = (event == "pull_request" and payload.get("action") == "closed"
+                      and isinstance(pull, dict) and pull.get("merged") is True)
         return platform, refs, delivery, event, bytes(body), merged
     raise WebhookError(403, "repository_not_registered")
 

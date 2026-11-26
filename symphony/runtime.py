@@ -106,8 +106,9 @@ class Runtime:
             platform.check_scope(ref)
             related.extend(self.journal.routing_dependencies(ref))
         merge_events = [TaskEvent(task=TaskRef(source=ref, kind=TaskKind.REVIEW), kind=EventKind.MERGE_REQUESTED,
-                                  id="merge:" + (delivery or uuid.uuid4().hex), at=now_ms())
-                        for ref in refs if merged and ref.kind == "mr" and platform.enable_merge_cleanup]
+                                  id="merge:" + digest([delivery or uuid.uuid4().hex, ref]), at=now_ms())
+                        for ref in refs if merged and ref.kind == platform.change_kind
+                        and platform.enable_merge_cleanup and platform.wants(ref)]
         self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery, events=merge_events)
         if self.plans:
             for ref in refs:
@@ -207,7 +208,9 @@ class Runtime:
             return (not current.attempt or current.attempt.owner != old.attempt.owner or current.stopped
                     or current.publication != old.publication)
         if call.name == "request_input":
-            return not current.question or not old.question or current.question["id"] != old.question["id"]
+            return (not current.question or not old.question or current.question["id"] != old.question["id"]
+                    or old.question.get("legacy_notice_retry") and (
+                        not current.question.get("legacy_notice_retry") or current.observation.native_state == "closed"))
         if call.name == "close":
             from symphony.platform import allows_close
             return not allows_close(current) or current.manifest_ref != old.manifest_ref or current.cancelled_ref != old.cancelled_ref

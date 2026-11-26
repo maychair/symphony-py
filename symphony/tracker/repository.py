@@ -346,16 +346,25 @@ class RepositoryPlatform(TaskPlatform):
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
-                                            "merged_version": obj.get("merged_version", "")})
+                                            "merged_version": obj.get("merged_version", ""),
+                                            "merge_cleanup_enabled": self.enable_merge_cleanup})
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
         legacy_notice = None
-        if question and question.get("legacy_notice_digest"):
+        matching_legacy_notice = (question and question.get("legacy_notice_digest")
+                                  and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
+        if matching_legacy_notice:
+            cutoff = question.get("legacy_notice_before", 0)
+            # Forge timestamps and the old journal checkpoint use different clocks.
+            if self.delivery_publisher:
+                cutoff += 5_000_000
             matches = [n for n in notes if not n.get("system") and type(n.get("id")) is int
                        and n.get("url") and isinstance(n.get("body"), str)
-                       and 0 < timestamp_us(n.get("created_at")) <= question.get("legacy_notice_before", 0)
-                       and digest(n["body"]) == question["legacy_notice_digest"]]
+                       and 0 < timestamp_us(n.get("created_at")) <= cutoff
+                       and (not self.delivery_publisher or str((n.get("author") or {}).get("id")) == self.delivery_publisher)
+                       and (digest(n["body"]) == question["legacy_notice_digest"]
+                            or digest(n["body"].replace("\r\n", "\n").rstrip()) == question.get("legacy_notice_normalized"))]
             if len(matches) == 1 and (at := timestamp_us(matches[0].get("created_at"))):
                 note = matches[0]
                 legacy_notice = {"id": question["id"], "notice_ref": note["url"], "at": at, "native_id": note["id"]}
@@ -368,7 +377,7 @@ class RepositoryPlatform(TaskPlatform):
             self.delivery_publisher)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
-        if question and question.get("legacy_notice_digest"):
+        if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
         contract = draft_contract(common["description"], labels, owner)
         if contract and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
@@ -537,7 +546,11 @@ class RepositoryPlatform(TaskPlatform):
             return (f"@{login} Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
                     "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
-        return q["message"] + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
+        message = q["message"]
+        if q.get("legacy_notice_retry"):
+            action = "请按任务约定确认是否继续。" if q.get("kind") == "review" else "请任务负责人直接回复此 Issue。"
+            message = f"Symphony 已恢复此任务，仍需要你的答复。\n\n{message.replace('<', '&lt;')}\n\n{action}"
+        return message + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
 
     async def readback(self, call: Invocation) -> Readback:
         task, name = call.transition.after, call.name

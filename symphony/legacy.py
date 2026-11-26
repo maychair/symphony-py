@@ -137,21 +137,26 @@ def _handoff(task, record, flow, platform):
     if (not task.stopped or not isinstance(handoff, dict) or not isinstance(notice, str)
             or not isinstance(handoff.get("reason"), str) or not handoff["reason"].strip()):
         return False
-    if not platform.policy.versioned:
-        # The former unversioned worker removed ready when it handed off.
-        # The native routing label remains the source of permission to resume.
-        return True
     kind = handoff.get("kind")
     before = timestamp_us(record.get("updated_at"))
     if kind not in {"blocked", "review"} or not before:
         return False
+    intermediate = flow.get("intermediate")
+    if intermediate is not None and not (
+            isinstance(intermediate, dict) and isinstance(intermediate.get("url"), str)
+            and platform.change_number(intermediate["url"]) and isinstance(intermediate.get("version"), str)
+            and intermediate["version"]):
+        return False
+    if not platform.policy.versioned:
+        # The former unversioned worker removed ready when it handed off.
+        # The native routing label remains the source of permission to resume.
+        return intermediate is None
     task.question = {"id": digest([task.ref.key, record.get("attempt_id"), notice]),
                      "kind": "review" if kind == "review" else "decision",
                      "message": handoff["reason"], "legacy_notice_digest": digest(notice),
+                     "legacy_notice_normalized": digest(notice.replace("\r\n", "\n").rstrip()),
                      "legacy_notice_before": before}
-    intermediate = flow.get("intermediate")
-    if (isinstance(intermediate, dict) and isinstance(intermediate.get("url"), str)
-            and platform.change_number(intermediate["url"]) and isinstance(intermediate.get("version"), str)):
+    if intermediate:
         task.intermediate = {"url": intermediate["url"], "version": intermediate["version"], "continue_after": "merged"}
     return True
 
@@ -202,6 +207,8 @@ def read_issues(runtime, repo, root):
             task.restrictions["legacy"] = Restriction(kind="decision", at=now_ms() * 1000, source=digest(r),
                     message="Verify retained handoff, restrictions and native execution ownership")
         for key, block in restrictions.items():
+            if key == "handoff" and recovered_handoff and not p.policy.versioned:
+                continue
             if isinstance(block, dict):
                 task.restrictions[key] = Restriction(kind=block.get("kind") or "decision", source=str(block.get("source") or path),
                                 at=timestamp_us(block.get("at")), criteria=block["scope"] if isinstance(block.get("scope"), list) else [])
@@ -293,18 +300,26 @@ def read_gitlab_hints(runtime, repo, root):
     p = repo.platform
     if getattr(p, "provider", "") != "gitlab" or not p.event_driven:
         return
-    config = repo.raw["tracker"]["provider"]
-    endpoint = (config.get("api_url") or "https://gitlab.com/api/v4").rstrip("/")
+    tracker = repo.raw["tracker"]
+    config = tracker.get("provider") or {}
+    origin = p.web_base.removesuffix("/" + p.slug)
+    endpoint = (config.get("api_url") or tracker.get("endpoint") or origin + "/api/v4").rstrip("/")
+    if endpoint == origin:
+        endpoint += "/api/v4"
     scope = sha256((endpoint + "\0" + p.slug).encode()).hexdigest()
     for folder, kind in ((".gitlab-issues", "issue"), (".gitlab-merges", "mr")):
         for path in sorted((root / folder / scope).glob("*.event")):
             if path.is_symlink() or not path.is_file():
                 raise ValueError(f"Unsafe legacy GitLab event: {path}")
+            with path.open() as fd:
+                body = fd.read()
+                stamp = os.fstat(fd.fileno())
             if kind == "issue":
-                key = path.read_text()
+                key = body
             else:
-                record = read(path)
-                if ((record.get("provider"), record.get("project"), str(record.get("project_id")))
+                record = json.loads(body)
+                if (not isinstance(record, dict)
+                        or (record.get("provider"), record.get("project"), str(record.get("project_id")))
                         != ("gitlab", p.slug, p.scope) or type(record.get("iid")) is not int):
                     raise ValueError(f"Legacy GitLab merge scope differs: {path}")
                 key = str(record["iid"])
@@ -312,7 +327,9 @@ def read_gitlab_hints(runtime, repo, root):
             if path.stem != sha256(ref.key.encode()).hexdigest():
                 raise ValueError(f"Invalid legacy GitLab event filename: {path}")
             if p.wants(ref) and (kind == "issue" or p.enable_merge_cleanup):
-                runtime.notify(p.platform_id, [ref], "legacy-gitlab-hint:" + digest(str(path)), merged=kind == "mr")
+                # Elixir replaces the file when it accepts a fresh event for the same object.
+                version = digest([str(path), stamp.st_ino, stamp.st_mtime_ns, body])
+                runtime.notify(p.platform_id, [ref], "legacy-gitlab-hint:" + version, merged=kind == "mr")
 
 
 def load_legacy(runtime, repositories):

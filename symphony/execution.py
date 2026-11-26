@@ -158,9 +158,10 @@ class WorkerExecution:
             return checkpoint
         rows = self.runtime.journal.lookup(
             "SELECT json_extract(body,'$.attempt') FROM history WHERE task=? "
-            "AND json_extract(body,'$.attempt.generation')=? "
+            "AND json_extract(body,'$.attempt.legacy')=1 "
+            "AND json_extract(body,'$.attempt.generation')<? "
             "ORDER BY version DESC LIMIT 1",
-            (task.ref.key, task.generation - 1))
+            (task.ref.key, task.generation))
         if not rows or not rows[0][0]:
             return {}
         previous = Attempt.model_validate_json(rows[0][0])

@@ -202,8 +202,14 @@ def invocation(change: Transition, handler: str, name: str, target: str) -> Invo
 def needs_notice(t: Transition) -> bool:
     if not t.after.stopped or not t.after.question or t.after.phase != Phase.WAITING_INPUT:
         return False
-    return (not t.after.question.get("notice_ref") and not t.after.question.get("legacy_notice_digest")
-            and (t.before.question != t.after.question or not t.before.stopped))
+    question = t.after.question
+    if question.get("legacy_notice_retry"):
+        open_issue = t.after.observation and t.after.observation.native_state != "closed"
+        return bool(open_issue and (not (t.before.question or {}).get("legacy_notice_retry")
+                                    or t.before.phase != Phase.WAITING_INPUT
+                                    or t.before.observation and t.before.observation.native_state == "closed"))
+    return (not question.get("notice_ref") and not question.get("legacy_notice_digest")
+            and (t.before.question != question or not t.before.stopped))
 
 
 def allows_close(task: Task) -> bool:
