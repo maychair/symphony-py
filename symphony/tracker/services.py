@@ -16,7 +16,6 @@ class PollingPlatform(TaskPlatform):
         super().__init__(name, scope, policy)
         self.interval, self.active, self.terminal = interval / 1000, set(active), set(terminal)
         self.refresh = asyncio.Event()
-        self.journal = None
 
     async def listen(self, cursor, emit):
         versions = dict(cursor.get("versions", {}))
@@ -25,11 +24,10 @@ class PollingPlatform(TaskPlatform):
             self.refresh.clear()
             seen = set()
             rows = list(await self.discover())
-            if self.journal:
-                known = {obs.source for obs in rows}
-                for task in self.journal.list_tasks(self.platform_id):
-                    if task.ref.source not in known:
-                        rows.append(await self.read(task.ref.source))
+            known = {obs.source for obs in rows}
+            for source in self.tracked_sources():
+                if source not in known:
+                    rows.append(await self.read(source))
             for obs in rows:
                 key = obs.source.key
                 if key in seen:
@@ -38,7 +36,7 @@ class PollingPlatform(TaskPlatform):
                 revision = digest(obs)
                 if versions.get(key) != revision:
                     ref = TaskRef(source=obs.source)
-                    previous = self.journal.get(ref) if self.journal else None
+                    previous = self.previous(ref)
                     serial += 1
                     versions[key] = revision
                     await emit([observation_event(ref, obs, previous.observation if previous else None, str(serial))],

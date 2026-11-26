@@ -14,7 +14,6 @@ from uuid import uuid4
 import jinja2
 
 from symphony.domain import FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
-from symphony.lifecycle import _valid_manifest
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms
 from symphony.tracker.decisions import trailer
@@ -51,6 +50,29 @@ def file_lock(path):
         yield
 
 
+def prompt_issue(task):
+    obs = task.observation
+    return {"identifier": f"{task.ref.source.platform_id}#{obs.source.key}", "id": task.ref.key,
+                 "iid": obs.source.key, "title": obs.title, "description": obs.description, "url": obs.url,
+                 "state": obs.native_state, "labels": obs.source_data.get("labels", []), "assignees": obs.assignees}
+
+
+def work_template(prompt, repository):
+    try:
+        return jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(prompt)
+    except jinja2.TemplateError as error:
+        raise ValueError(f"Invalid workflow prompt for {repository}: {error}") from error
+
+
+def render_work_prompt(prompt, task):
+    template = work_template(prompt, task.ref.source.platform_id)
+    try:
+        return template.render(issue=prompt_issue(task), task=task.model_dump(mode="json"), attempt=task.generation,
+                               repository_id=task.ref.source.platform_id)
+    except jinja2.TemplateError as error:
+        raise ValueError(f"Invalid workflow prompt for {task.ref.source.platform_id}: {error}") from error
+
+
 class WorkspacePool:
     def __init__(self, root, limit):
         self.root = Path(root).expanduser().resolve()
@@ -81,16 +103,26 @@ class WorkspacePool:
             directory = self.root / name
             if directory.is_symlink() or directory.exists() and (not directory.is_dir() or not row and any(directory.iterdir())):
                 raise ValueError("Cannot acquire a clean task directory")
+            prepared = directory.is_dir() and row.get("path") == str(directory) and (
+                row.get("prepared", bool(previous and previous.get("thread"))))
             directory.mkdir(parents=True, exist_ok=True)
             write_atomic(path, {"task": task.ref.key, "owner": task.attempt.owner, "path": str(directory),
-                                "generation": task.generation, "returned": False})
+                                "generation": task.generation, "returned": False, "prepared": prepared})
             return directory
+
+    def confirm_prepared(self, task):
+        with file_lock(self.ledger / "lock"):
+            path = self.lease_path(task)
+            lease = read_record(path)
+            if lease.get("owner") != task.attempt.owner or lease.get("returned"):
+                raise ValueError("Workspace owner changed during preparation")
+            write_atomic(path, {**lease, "prepared": True})
 
     def release(self, task, closure):
         with file_lock(self.ledger / "lock"):
             path = self.lease_path(task)
             row = read_record(path)
-            if not row and not task.attempt:
+            if not row and (not task.attempt or not task.attempt.workspace or task.attempt.legacy):
                 return
             if not row or not task.attempt or row["owner"] != task.attempt.owner or row["task"] != task.ref.key:
                 raise ValueError("Cannot return another task's workspace")
@@ -155,7 +187,9 @@ class WorkerExecution:
             put("return_execution_workspace", task.attempt.owner)
         if task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command"):
             obs, old = task.observation, before.observation
-            if obs and task.stopped and obs.native_state == "merged" and (not old or old.native_state != "merged" or not before.stopped):
+            imported = before.attempt and before.attempt.legacy
+            newly_merged = (old and old.native_state != "merged") or (not old and not imported)
+            if obs and task.stopped and obs.native_state == "merged" and (newly_merged or not before.stopped):
                 put("merge_cleanup", obs.source_data.get("merged_version") or obs.review_revision)
         return calls
 
@@ -178,9 +212,9 @@ class WorkerExecution:
         task = call.transition.after
         current = self.runtime.journal.get(task.ref)
         if call.name == "start":
-            if current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
+            if self.runtime.draining or current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
                 if not current.stopped and current.attempt.owner == task.attempt.owner:
-                    self.event(task, EventKind.STOPPED, evidence="unallocated:" + call.id)
+                    self.event(task, EventKind.STOPPED, {"scheduled_stop": True}, evidence="unallocated:" + call.id)
                 return Receipt(native_ref="unallocated:" + call.id, version=str(current.version))
             self._save(task, stage="scheduled", op=call.id)
             self._spawn(task)
@@ -237,51 +271,40 @@ class WorkerExecution:
         return CodexNative(model_cfg, cwd, self._env(), model=model, effort=effort, host=task.attempt.host,
                            remote_cwd=remote_cwd, ssh_config=remote.get("ssh_config"))
 
-    async def _remote_owner(self, task, native, previous):
-        if task.attempt.host == "local":
-            return
-        script = """import json,os,pathlib,sys
-path=pathlib.Path(sys.argv[1])
-if not path.is_absolute() or path.resolve()!=path:
-    raise ValueError('remote workspace is not a canonical path')
-path.mkdir(parents=True,exist_ok=True)
-marker=path/'.symphony-executor'
-if marker.is_symlink():
-    raise ValueError('remote owner is a symlink')
-if marker.exists():
-    old=json.loads(marker.read_text())
-    if old.get('task')!=sys.argv[2] or old.get('owner') not in (sys.argv[3],sys.argv[4]):
-        raise ValueError('remote workspace owner differs')
-elif any(path.iterdir()):
-    raise ValueError('remote workspace is occupied')
-tmp=path/('.owner-'+sys.argv[3])
-with tmp.open('x') as out:
-    json.dump(dict(task=sys.argv[2],owner=sys.argv[3]),out)
-    out.flush()
-    os.fsync(out.fileno())
-os.replace(tmp,marker)
-"""
-        remote = self.raw.get("worker") or {}
-        options = ["-F", str(remote["ssh_config"])] if remote.get("ssh_config") else []
-        command = shlex.join(["python3", "-c", script, native.native_cwd, task.ref.key, task.attempt.owner,
-                              previous.get("owner", "") if previous.get("stop") else ""])
+    async def _remote(self, task, native, operation, *args, previous="", source=None):
+        config = self.raw.get("worker") or {}
+        options = ["-F", str(config["ssh_config"])] if config.get("ssh_config") else []
+        script = Path(__file__).with_name("remote_workspace.py").read_text()
+        command = shlex.join(["python3", "-c", script, operation, native.native_cwd, task.ref.key,
+                              task.attempt.owner, previous, *args])
         proc = await asyncio.create_subprocess_exec("ssh", "-o", "BatchMode=yes", *options, "--", task.attempt.host, command,
-                                                   stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+                stdin=source if source is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
         try:
-            async with asyncio.timeout(30):
-                _, _ = await proc.communicate()
+            async with asyncio.timeout(max(125, self.tick_timeout + 5)):
+                _, stderr = await proc.communicate()
         finally:
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
         if proc.returncode:
-            raise ValueError("Remote workspace ownership could not be confirmed")
+            detail = stderr.decode(errors="replace").strip().splitlines()
+            raise ValueError(f"Remote workspace {operation} failed: {detail[-1] if detail else proc.returncode}")
+
+    async def _workspace_hook(self, task, native, cwd, name, created=False):
+        script = (self.raw.get("hooks") or {}).get(name)
+        if not script:
+            return
+        if task.attempt.host != "local":
+            await self._remote(task, native, "hook", name, script, str(self.tick_timeout))
+        elif name != "after_create" or created:
+            hook = getattr(self.hooks, "run_" + name)
+            if await hook(cwd) is False:
+                raise ValueError(f"{name} workspace hook failed")
 
     def _prompt(self, task):
         obs = task.observation
-        issue = {"identifier": f"{task.ref.source.platform_id}#{obs.source.key}", "id": task.ref.key,
-                 "iid": obs.source.key, "title": obs.title, "description": obs.description, "url": obs.url,
-                 "state": obs.native_state, "labels": obs.source_data.get("labels", []), "assignees": obs.assignees}
+        issue = prompt_issue(task)
         if task.ref.kind == TaskKind.MEMBER:
             facts = obs.source_data["plan"]
             role = task.attempt.role
@@ -301,9 +324,7 @@ os.replace(tmp,marker)
                     "on the supplied record and your assessed axes. Submit its verdict, final marked body and verified native URL. Use publish_evidence "
                     "to publish the final marked comment when enabled. Report source acquisition failure as "
                     "status failed, failure_kind worktree_acquire and its reason. Do not request project evidence for it.")
-        template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(self.prompt)
-        rendered = template.render(issue=issue, task=task.model_dump(mode="json"), attempt=task.generation,
-                                   repository_id=self.platform.platform_id)
+        rendered = render_work_prompt(self.prompt, task)
         return (rendered + "\n\nTask and current agreement:\n" + canonical(issue) + "\n" + canonical(task.agreement) +
                 "\nExecution generation and latest authorized answer:\n" +
                 canonical({"generation": task.generation, "reply": task.last_reply}) +
@@ -343,6 +364,8 @@ os.replace(tmp,marker)
             from symphony.plan_worker import execute
             return await execute(self, current, name, args)
         if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
+            if review and str(args.get("method", "")).strip().upper() != "GET":
+                raise ValueError("Review writes must use the fixed-revision publication callback")
             return await self.platform.native_tool(args)
         if name == "task_handoff" and not review:
             kind, message = args.get("kind"), args.get("message") or args.get("reason")
@@ -364,9 +387,10 @@ os.replace(tmp,marker)
             if review and not self.platform.policy.publish_results:
                 raise ValueError("This Review permits local results only")
             if review:
-                obs = await self.platform.read(task.ref.source)
+                obs = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
                 body = args.get("body")
-                if (not isinstance(body, str) or not obs.assigned_review or obs.review_revision != task.attempt.input_version
+                if (not isinstance(body, str) or not obs.assigned_review or obs.source_data.get("plan_owners")
+                        or obs.review_revision != task.attempt.input_version
                         or not body.rstrip().endswith("\n\n" + obs.review_marker)):
                     raise ValueError("A final Review must bind the current revision and end with the exact native marker")
                 if obs.marked_comments:
@@ -384,6 +408,11 @@ os.replace(tmp,marker)
         if review:
             reason = workspace_failure(args)
             status = args.get("status")
+            if not reason and status != "failed":
+                fixed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
+                if (fixed.source_data.get("plan_owners") or not fixed.assigned_review
+                        or fixed.review_revision != task.attempt.input_version):
+                    raise ValueError("Review ownership or fixed revision changed")
             if reason or status == "failed":
                 self._error(task, reason or str(args.get("reason") or "Review failed"))
             elif status == "needs_input":
@@ -410,7 +439,7 @@ os.replace(tmp,marker)
                 raise ValueError("Unsupported Review status")
         elif current.agreement:
             manifest = {"contract": current.agreement.ref, "items": args.get("items")}
-            if not _valid_manifest(current.agreement, manifest):
+            if not current.agreement.manifest_items(manifest):
                 raise ValueError("Manifest does not cover the authorized deliverables and criteria")
             note = {"action": "manifest", "contract": current.agreement.ref, "data": manifest}
             items = "\n".join("- " + x["url"] for x in manifest["items"])
@@ -433,22 +462,11 @@ os.replace(tmp,marker)
         native = None
         cwd = None
         transient = False
+        workspace_owned = False
         watch = command = None
         ident = task.attempt.id
         try:
             previous = self._previous(task)
-            new_workspace = not self.pool.lease_path(task).exists()
-            cwd = self.pool.acquire(task, previous)
-            self._save(task, stage="workspace", workspace=str(cwd))
-            self.event(task, EventKind.ALLOCATING, {"workspace": str(cwd)})
-            if task.ref.kind == TaskKind.WORK:
-                if new_workspace and not await self.hooks.run_after_create(cwd):
-                    raise ValueError("after_create workspace hook failed")
-                if not await self.hooks.run_before_run(cwd):
-                    raise ValueError("before_run workspace hook failed")
-            if task.ref.kind == TaskKind.MEMBER:
-                from symphony.plan_worker import materialize_inputs
-                materialize_inputs(self, task, cwd)
             versions = dict(await self.platform.read_tasks(task.ref.source))
             fresh = versions[task.ref]
             self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
@@ -457,12 +475,31 @@ os.replace(tmp,marker)
                 self.runtime.internal(observation_event(task.ref, fresh, task.observation, "admission:" + ident))
                 self.runtime.reduce()
             current = self.runtime.journal.get(task.ref)
-            if current.phase != Phase.RUNNING or self.signals[ident].is_set():
+            if self.runtime.draining or current.phase != Phase.RUNNING or self.signals[ident].is_set():
+                self.signals[ident].set()
                 return
             prompt = self._prompt(current)
             reusable = bool(previous.get("stop") and previous.get("thread") and task.ref.kind == TaskKind.WORK
                             and previous.get("host") == task.attempt.host and previous.get("backend") == task.attempt.backend)
+            cwd = self.pool.acquire(task, previous)
             native = self._transport(task, cwd, previous if reusable else {})
+            goal = bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK)
+            self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
+            if task.attempt.host != "local":
+                await self._remote(task, native, "acquire", previous=previous.get("owner", "") if previous.get("stop") else "")
+            workspace_owned = True
+            self.event(task, EventKind.ALLOCATING, {"workspace": str(getattr(native, "native_cwd", cwd)), "goal": goal})
+            if task.ref.kind == TaskKind.WORK:
+                prepared = read_record(self.pool.lease_path(task)).get("prepared")
+                await self._workspace_hook(task, native, cwd, "after_create", not prepared)
+                if not prepared:
+                    self.pool.confirm_prepared(task)
+                await self._workspace_hook(task, native, cwd, "before_run")
+            if task.ref.kind == TaskKind.MEMBER:
+                from symphony.plan_worker import materialize_inputs
+                await materialize_inputs(self, task, cwd, native)
+            if self.signals[ident].is_set():
+                return
             native.tools.extend(getattr(self.platform, "agent_tools", []))
             if task.ref.kind == TaskKind.REVIEW:
                 native.tools.append({"name": "review_context", "description": "Read the native fixed revision and changed files.",
@@ -471,7 +508,6 @@ os.replace(tmp,marker)
                 from symphony.plan_worker import tools_for
                 native.tools = tools_for(task.attempt.role)
             self.sessions[ident] = native
-            await self._remote_owner(task, native, previous)
             await native.connect()
             self._save(task, stage="allocation_intent", pid=native.proc.pid)
             await native.bind(previous.get("thread", "") if reusable else "")
@@ -479,9 +515,11 @@ os.replace(tmp,marker)
             self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
             if self.signals[ident].is_set():
                 return
-            goal = bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK)
             await native.launch(prompt, goal)
             def record(data):
+                if "rate_limits" in data:
+                    self.runtime.health[task.ref.source.platform_id]["rate_limits"] = data["rate_limits"]
+                    return
                 if "command" in data:
                     path = self._record(task).with_suffix(".events.jsonl")
                     with path.open("a", encoding="utf8") as f:
@@ -516,17 +554,20 @@ os.replace(tmp,marker)
                     raise ProtocolError("Allocation was requested without a confirmed native identity")
                 else:
                     stopped = {"native_state": "unallocated"}
-                self._save(task, stage="stopped", stop=stopped)
-                self.event(task, EventKind.STOPPED, {"transient": transient, "scheduled_stop": self.signals[ident].is_set()},
-                           evidence=self._record(task).as_uri())
+                if workspace_owned and task.ref.kind == TaskKind.WORK:
+                    try:
+                        await self._workspace_hook(task, native, cwd, "after_run")
+                    except (OSError, ValueError, TimeoutError) as error:
+                        log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
+                outcome = {"transient": transient, "scheduled_stop": self.signals[ident].is_set()}
+                self._save(task, stage="stopped", stop=stopped, stop_outcome=outcome)
+                self.event(task, EventKind.STOPPED, outcome, evidence=self._record(task).as_uri())
             except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
                 self._save(task, stage="uncertain", reason=str(exc))
                 self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
             finally:
                 if native:
                     await native.end()
-                if cwd and task.ref.kind == TaskKind.WORK:
-                    await self.hooks.run_after_run(cwd)
                 self.sessions.pop(ident, None)
                 self.signals.pop(ident, None)
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
@@ -538,7 +579,9 @@ os.replace(tmp,marker)
         if record["owner"] != task.attempt.owner:
             raise ValueError("Persisted execution owner mismatch")
         if record.get("stop"):
-            self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
+            if record.get("error") and not task.attempt.error:
+                self.event(task, EventKind.ERROR, {"reason": record["error"]})
+            self.event(task, EventKind.STOPPED, record.get("stop_outcome"), evidence=self._record(task).as_uri())
         elif record.get("stage") in {"scheduled", "workspace"}:
             self._spawn(task)
         elif record.get("thread") and record.get("workspace") and task.ref.kind != TaskKind.REVIEW and record["backend"] == "codex":
@@ -546,7 +589,8 @@ os.replace(tmp,marker)
             try:
                 await native.connect()
                 native.thread = record["thread"]
-                native.goal = bool(self.raw.get("agent", {}).get("goal_mode"))
+                native.goal = record.get("goal", task.attempt.goal if task.attempt.goal is not None else
+                                         bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK))
                 stopped = await native.halt()
                 self._save(task, stage="stopped", stop=stopped)
                 self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
@@ -559,17 +603,21 @@ os.replace(tmp,marker)
 
     async def _cleanup(self, call):
         task = call.transition.after
-        fresh = await self.platform.read(task.ref.source)
+        fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
         current = self.runtime.journal.get(task.ref)
         release = call.name == "release_workspace"
         if release and (not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions):
             raise ValueError("Current closure, owner or source evidence changed")
         if not release and fresh.native_state != "merged":
             raise ValueError("Merge cleanup lacks native merge")
+        if not release and (fresh.source_data.get("merged_version") or fresh.review_revision) != call.target:
+            raise ValueError("Native merge version changed")
         key = "issue_cleanup_command" if release else "merge_cleanup_command"
         hint = {"provider": getattr(self.platform, "provider", "local"), "project": getattr(self.platform, "slug", self.platform.scope),
                 "iid": task.ref.source.key, "url": fresh.url}
         hint.update({"closed_at": fresh.closed_at} if release else {"merged_version": call.target})
+        if not release and hint["provider"] == "gitlab":
+            hint.update(project_id=int(task.ref.source.scope), iid=int(task.ref.source.key))
         workspace = self.raw.get("workspace", {})
         async with self.cleanup_lock:
             command = workspace.get(key)

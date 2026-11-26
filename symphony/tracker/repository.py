@@ -6,14 +6,14 @@ import json
 import os
 import re
 from abc import abstractmethod
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit, unquote
 
 from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
 from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, observation_event
-from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, timestamp_us, trailer
+from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
@@ -42,13 +42,15 @@ class NativeAPI:
         if protected:
             self.env["AGENT_GITLAB_REQUIRED"] = "1"
 
-    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None):
+    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None, *, include_status=False):
         if suffix and not suffix.startswith(("/", "?")) or ".." in suffix or "#" in suffix:
             raise ValueError("Invalid repository API route")
         route = self.root + suffix
         if self.identity_error:
             raise self.identity_error
         args = [self.cli, "api", "--hostname", self.host, "--method", method, route]
+        if include_status:
+            args.append("--include")
         if data is not None:
             args.extend(("--header", "Content-Type: application/json", "--input", "-"))
         proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
@@ -63,20 +65,33 @@ class NativeAPI:
                 await proc.wait()
         if proc.returncode:
             err = stderr.decode(errors="replace")
-            status = re.search(r"\b(4[0-9]{2}|5[0-9]{2})\b", err)
+            status = re.search(r"\bHTTP(?:/[\d.]+)?\s+([45]\d{2})\b", err, re.I)
+            if not status:
+                status = re.search(r"(?:response status|status code)\s*[:=]?\s*([45]\d{2})\b", err, re.I)
             error = NativeRequestError(route, method, int(status[1]) if status else None,
                                        "identity guard" in err.lower() or "identity verification" in err.lower())
             if error.identity_failure:
                 self.identity_error = error
             raise error
-        return json.loads(stdout) if stdout.strip() else {}
+        if not include_status:
+            return json.loads(stdout) if stdout.strip() else {}
+        # Both protected glab and gh place the response headers before the body.
+        headers, delimiter, body = stdout.partition(b"\r\n\r\n")
+        if not delimiter:
+            headers, delimiter, body = stdout.partition(b"\n\n")
+        status = re.match(rb"HTTP/[\d.]+\s+(\d{3})\b", headers)
+        if not status or not delimiter:
+            raise ValueError("Unrecognized native REST response")
+        return {"status": int(status[1]), "body": json.loads(body) if body.strip() else None}
 
-    async def pages(self, suffix: str) -> list[dict]:
+    async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
         result = []
         sep = "&" if "?" in suffix else "?"
         page = 1
         while True:
             items = await self.request(f"{suffix}{sep}per_page=100&page={page}")
+            if key:
+                items = items[key]
             if not isinstance(items, list):
                 raise ValueError("Native list response must be an array")
             result.extend(items)
@@ -101,7 +116,6 @@ class RepositoryPlatform(TaskPlatform):
         self.reviewer = str((provider.get("review_lane") or {}).get("reviewer_id") or "")
         self.delegation = provider.get("delegated_authority") or {}
         self.instructions = instructions
-        self.journal = None
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
@@ -115,6 +129,78 @@ class RepositoryPlatform(TaskPlatform):
     @property
     def native_scope(self):
         return self.provider, self.host, self.scope
+
+    @property
+    def tool_name(self):
+        return self.provider + "_api"
+
+    @property
+    def agent_tools(self):
+        methods = ["GET", "POST", "PUT", "DELETE"]
+        if self.provider == "github":
+            methods.append("PATCH")
+        query_key = "query" if self.provider == "gitlab" else "params"
+        return [{"name": self.tool_name, "description": "Call the registered repository's native REST API.",
+                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["method", "path"],
+                                 "properties": {"method": {"enum": methods}, "path": {"type": "string"},
+                                                query_key: {"type": ["object", "null"]}, "body": {}}}}]
+
+    async def native_tool(self, args):
+        schema = self.agent_tools[0]["inputSchema"]["properties"]
+        method = args.get("method", "")
+        method = method.strip().upper() if isinstance(method, str) else ""
+        path = args.get("path")
+        query = args.get("query" if self.provider == "gitlab" else "params")
+        data = args.get("body")
+        if (not set(args) <= set(schema) or method not in schema["method"]["enum"] or not isinstance(path, str)
+                or not path.startswith("/") or re.search(r"[:?#\\\s\x00-\x1f\x7f]", path)
+                or query is not None and not isinstance(query, dict)
+                or data is not None and not isinstance(data, dict)):
+            raise ValueError("Invalid native REST request")
+        paths = ["/" + self.api.root]
+        if self.provider == "gitlab":
+            paths.append("/projects/" + self.scope)
+        root = next((r for r in paths if path == r or path.startswith(r + "/")), "")
+        suffix = path[len(root):]
+        decoded = unquote(suffix)
+        if (not root or re.search(r"[%:?#\\\s\x00-\x1f\x7f]", decoded)
+                or "//" in decoded or method != "GET" and re.search(r"%2f", suffix, re.I)
+                or any(part in {".", ".."} for part in decoded.split("/"))):
+            raise ValueError("Native REST request must stay in the registered repository")
+        if method == "POST" and decoded.rstrip("/") == "/issues":
+            raise ValueError("Issue creation requires explicit authorization through the repository CLI")
+        if method != "GET":
+            self._guard_native_write(decoded, method, query or {}, data or {})
+        if query:
+            if any(not isinstance(k, str) or not isinstance(v, (str, int, float, bool, list))
+                   for k, v in query.items()):
+                raise ValueError("Invalid REST query")
+            suffix += "?" + urlencode(query, doseq=True)
+        try:
+            return await self.api.request(suffix, method, data, include_status=True)
+        except NativeRequestError as exc:
+            if not exc.status or exc.identity_failure:
+                raise
+            return {"status": exc.status, "body": {"message": str(exc)}}
+
+    def _guard_native_write(self, path, method, query, body):
+        if re.match(r"^/(?:hooks|members|access_tokens|deploy_(?:keys|tokens)|keys|invitations|collaborators)(?:/|$)", path):
+            raise ValueError("Repository access and delivery settings require operator authorization")
+        if not self.policy.versioned or not path.startswith("/issues/"):
+            return
+        if method != "POST" or not re.fullmatch(r"/issues/[1-9][0-9]*/(?:notes|discussions|comments)", path):
+            raise ValueError("Issue state and authority belong to the assignee")
+        field = "body"
+        if (set(query) - {field} or set(body) - {field} or field in query and field in body
+                or not isinstance(text := body.get(field, query.get(field)), str)
+                or PAUSE.fullmatch(text.strip()) or RESUME.fullmatch(text.strip())
+                or re.search(r"(?m)^\s*/[A-Za-z]\w*(?:\s|$)", text)):
+            raise ValueError("Worker comments cannot change Issue state or authority")
+        if "<!-- symphony-" in text:
+            block = parse_block(text, {"workflow"}, final=True)
+            if (not block or block[1].get("action") != "manifest" or "authority" in block[1]
+                    or text.count("<!-- symphony-") != 1):
+                raise ValueError("Human control decisions cannot be authored by a worker")
 
     def source(self, kind: str, number) -> SourceRef:
         if kind not in {"issue", self.change_kind} or not re.fullmatch(r"[1-9][0-9]*", str(number)):
@@ -130,6 +216,10 @@ class RepositoryPlatform(TaskPlatform):
     @abstractmethod
     async def object(self, ref: SourceRef) -> dict:
         """Return id, url, title, description, state, labels, assignees, closed_at and change inputs."""
+
+    @abstractmethod
+    async def change_evidence(self, ref: SourceRef, change: dict) -> dict:
+        """Read the checks and technical approvals for this exact native head."""
 
     @abstractmethod
     async def notes(self, ref: SourceRef) -> list[dict]: ...
@@ -205,8 +295,7 @@ class RepositoryPlatform(TaskPlatform):
                 self.refresh.clear()
                 refs = ([self.source(kind, key) for kind, keys in self.only.items() for key in keys]
                         if self.only else list(await self.list_refs()))
-                if self.journal:
-                    refs.extend(t.ref.source for t in self.journal.list_tasks(self.platform_id))
+                refs.extend(self.tracked_sources())
                 for ref in dict.fromkeys(refs):
                     if not self.wants(ref):
                         continue
@@ -216,7 +305,7 @@ class RepositoryPlatform(TaskPlatform):
                             if versions.get(tr.key) == revision:
                                 continue
                             serial += 1
-                            prev = self.journal.get(tr) if self.journal else None
+                            prev = self.previous(tr)
                             event = observation_event(tr, obs, prev.observation if prev else None, f"poll:{serial}")
                             versions[tr.key] = revision
                             await emit([event], {"versions": versions, "sequence": serial})
@@ -229,7 +318,7 @@ class RepositoryPlatform(TaskPlatform):
             except TimeoutError:
                 pass
 
-    async def read(self, ref: SourceRef) -> Observation:
+    async def read(self, ref: SourceRef, *, question=None, signed_pins=None, intermediate_url=None, retained_agreement="") -> Observation:
         self.check_scope(ref)
         if not self.included(ref):
             raise ValueError("Object outside configured observation scope")
@@ -259,14 +348,12 @@ class RepositoryPlatform(TaskPlatform):
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
                                             "merged_version": obj.get("merged_version", "")})
         labels = obj["labels"]
-        prev = self.journal.get(TaskRef(source=ref)) if self.journal else None
-        old = prev.observation if prev else None
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
-        pins = old.source_data.get("signed", {}) if old else {}
         agreement, decisions, removal, signed = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
-            self.host + "/" + self.slug, int(ref.key), prev.question if prev else None, pins)
+            self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
+            self.delivery_publisher)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         contract = draft_contract(common["description"], labels, owner)
@@ -286,27 +373,30 @@ class RepositoryPlatform(TaskPlatform):
                 artifact_kinds[alias] = "report"
                 if alias != url:
                     delivered.append(alias)
-        change_urls = set()
-        for decision in decisions:
-            if decision.action == "manifest" and agreement and decision.contract == agreement.ref:
-                items = decision.data.get("items")
-                if isinstance(items, list):
-                    change_urls.update(item["url"] for item in items if isinstance(item, dict)
-                                       and item.get("kind") == "mr" and isinstance(item.get("url"), str))
-        if prev and prev.intermediate:
-            change_urls.add(prev.intermediate["url"])
+        latest = next((d for d in reversed(decisions) if d.action == "manifest"), None)
+        change_urls = {item["url"] for item in latest.data["items"] if item["kind"] == "mr"} if latest else set()
+        evidence = {}
         deps = []
-        for url in sorted(change_urls):
+        for url in sorted(change_urls | ({intermediate_url} if intermediate_url else set())):
             number = self.change_number(url)
             if not number:
                 continue
             target = self.source(self.change_kind, number)
             facts["watches"].append([target.kind, target.key])
-            change = await self.object(target)
-            versions[url] = change["head"]
-            artifact_kinds[url] = "mr"
-            if change["state"] == "merged":
-                delivered.append(url)
+            try:
+                change = await self.object(target)
+                head = change.get("head") or ""
+                if not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head):
+                    continue
+                versions[url] = head
+                artifact_kinds[url] = "mr"
+                if change["state"] == "merged":
+                    delivered.append(url)
+                if url in change_urls:
+                    evidence[url] = await self.change_evidence(target, change)
+            except NativeRequestError as error:
+                if error.identity_failure or error.status != 404:
+                    raise
         for dep in agreement.dependencies if agreement else []:
             target = self.source(self.change_kind if dep["kind"] == "mr" else "issue", dep["number"])
             if target == ref:
@@ -323,11 +413,20 @@ class RepositoryPlatform(TaskPlatform):
                 route = False
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal, dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
-                           delivered=sorted(delivered), source_data=facts)
+                           delivered=sorted(delivered), change_evidence=evidence, source_data=facts)
 
     async def read_tasks(self, ref):
-        obs = await self.read(ref)
+        old = TaskRef(source=ref)
+        previous = self.previous(old) if ref.kind == "issue" else None
+        obs = await self.read(ref, question=previous.question if previous else None,
+                              retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
+                              signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
+                              intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None)
         if ref.kind != "issue":
+            if manager := getattr(self, "plans", None):
+                owners = await manager.candidate_owners(self, ref, obs.review_inputs["head"])
+                if owners:
+                    obs.source_data["plan_owners"] = owners
             return [(TaskRef(source=ref, kind=TaskKind.REVIEW), obs)]
         from symphony.plan import PlanGap, block
         root = None
@@ -348,8 +447,7 @@ class RepositoryPlatform(TaskPlatform):
                 obs = obs.model_copy(update={"routed": False, "agreement": None,
                     "source_data": {**obs.source_data, "plan": {"gap": "Native plan root is not registered"}}})
         tasks = [(TaskRef(source=ref, kind=kind), obs)]
-        old = TaskRef(source=ref)
-        if kind != TaskKind.WORK and self.journal and self.journal.get(old):
+        if kind != TaskKind.WORK and previous:
             tasks.append((old, obs.model_copy(update={"agreement": None, "routed": False})))
         return tasks
 
@@ -393,7 +491,9 @@ class RepositoryPlatform(TaskPlatform):
                             and current["manifest"] != old.get("manifest"))
             if name == "reopen_member":
                 return bool(current.get("reopen") and t.after.stopped and t.after.used_ms < t.after.budget_ms
-                            and not current.get("holds") and (not old.get("reopen") or old.get("epoch") != current["epoch"]))
+                            and t.after.phase == Phase.FINALIZING and not current.get("holds")
+                            and (not old.get("reopen") or old.get("epoch") != current["epoch"]
+                                 or not t.before.stopped or t.before.phase != Phase.FINALIZING))
             return bool(t.after.stopped and t.after.phase == Phase.FINALIZING and not t.after.observation.closed_at
                         and (current.get("closeable") or current.get("accepted"))
                         and (not t.before.stopped or t.before.phase != Phase.FINALIZING))
@@ -464,10 +564,11 @@ class RepositoryPlatform(TaskPlatform):
                 raise RuntimeError("Native plan operation awaiting confirmation")
             return result.receipt
         if call.name == "publish_artifact":
-            obs = await self.read(ref)
+            obs = dict(await self.read_tasks(ref))[target.ref]
             body = target.publication["body"]
             if ref.kind != "issue":
-                if not self.policy.publish_results or not obs.assigned_review or obs.review_revision != target.attempt.input_version:
+                if (not self.policy.publish_results or not obs.assigned_review or obs.source_data.get("plan_owners")
+                        or obs.review_revision != target.attempt.input_version):
                     raise ValueError("Review publication is no longer authorized")
                 if obs.marked_comments or not body.rstrip().endswith("\n\n" + obs.review_marker):
                     raise ValueError("Review already delivered or final marker missing")
@@ -479,9 +580,10 @@ class RepositoryPlatform(TaskPlatform):
         elif call.name in {"request_input", "publish_candidate"}:
             if target.ref.kind == TaskKind.REVIEW:
                 from symphony.execution import workspace_failure
-                snapshot = await self.read(ref)
+                snapshot = dict(await self.read_tasks(ref))[target.ref]
                 if (not target.stopped or workspace_failure(target.review_result or {}) or not snapshot.assigned_review
-                        or snapshot.marked_comments or snapshot.review_revision != target.attempt.input_version):
+                        or snapshot.marked_comments or snapshot.source_data.get("plan_owners")
+                        or snapshot.review_revision != target.attempt.input_version):
                     raise ValueError("Review evidence request no longer applies")
             await self.add_note(ref, self._text(call), target.ref.kind == TaskKind.REVIEW)
         elif call.name == "sync_status":
@@ -491,7 +593,7 @@ class RepositoryPlatform(TaskPlatform):
             wanted = {label} if label else set()
             await self.set_labels(ref, wanted - actual, actual - wanted)
         elif call.name == "close":
-            fresh = await self.read(ref)
+            fresh = dict(await self.read_tasks(ref))[target.ref]
             confirm_closure(target, fresh, self.policy)
             await self.close_issue(ref)
         else:

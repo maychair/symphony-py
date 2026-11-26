@@ -201,7 +201,10 @@ class LocalFilePlatform(TaskPlatform):
                 revision = digest(obs)
                 if seen.get(key) != revision:
                     serial += 1
-                    events.append(observation_event(TaskRef(source=obs.source), obs, previous.get(key), str(serial)))
+                    ref = TaskRef(source=obs.source)
+                    retained = self.previous(ref)
+                    prior = previous.get(key) or (retained.observation if retained else None)
+                    events.append(observation_event(ref, obs, prior, str(serial)))
                     seen[key] = revision
                 previous[key] = obs
             if events:

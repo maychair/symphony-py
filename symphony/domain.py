@@ -91,6 +91,13 @@ class Delivery(Record):
     review: bool = False
 
 
+class RetainedAcceptance(Record):
+    contract: str = Field(min_length=1)
+    manifest: str = Field(min_length=1)
+    acceptance: str = Field(min_length=1)
+    items: list[Delivery] = Field(min_length=1)
+
+
 class Agreement(Record):
     ref: str
     source_version: str
@@ -106,6 +113,29 @@ class Agreement(Record):
     budget_ms: int | None = Field(default=None, gt=0)
     deadline: int | None = None
 
+    def manifest_items(self, data: dict) -> list[Delivery] | None:
+        if data.get("contract") != self.ref or not isinstance(data.get("items"), list):
+            return None
+        try:
+            items = [Delivery.model_validate(item) for item in data["items"]]
+        except ValueError:
+            return None
+        declared = {d["id"]: d for d in self.deliverables}
+        if len(items) != len(declared) or {x.id for x in items} != set(declared):
+            return None
+        for item in items:
+            output = declared[item.id]
+            if (item.kind != output["kind"] or not item.version or not item.url or not item.criteria
+                    or "criteria" in output and set(item.criteria) != set(output["criteria"])):
+                return None
+        return items if {c for item in items for c in item.criteria} == set(self.criteria) else None
+
+    def published_manifest(self, decision: Decision, publisher: str | None) -> list[Delivery] | None:
+        if decision.action == "manifest" and decision.contract == self.ref and decision.actor in {
+                self.authorizer, self.acceptor, publisher}:
+            return self.manifest_items(decision.data)
+        return None
+
     @model_validator(mode="after")
     def validate_scope(self):
         if not all((self.ref, self.source_version, self.authorizer, self.acceptor)):
@@ -115,6 +145,10 @@ class Agreement(Record):
         expected = {"development": {"mr"}, "research": {"report"}, "mixed": {"mr", "report"}}
         if {d.get("kind") for d in self.deliverables} != expected[self.type]:
             raise ValueError("Deliverable kinds do not match task type")
+        for output in self.deliverables:
+            if "criteria" in output and (not isinstance(output["criteria"], list) or not output["criteria"]
+                    or not all(isinstance(item, str) and item in self.criteria for item in output["criteria"])):
+                raise ValueError("Invalid deliverable criterion")
         for group in (self.deliverables, self.dependencies):
             ids = [d.get("id") for d in group]
             if not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids):
@@ -146,6 +180,7 @@ class Observation(Record):
     decisions: list[Decision] = Field(default_factory=list)
     versions: dict[str, str] = Field(default_factory=dict)
     artifact_kinds: dict[str, str] = Field(default_factory=dict)
+    change_evidence: dict[str, dict] = Field(default_factory=dict)
     delivered: list[str] = Field(default_factory=list)
     dependencies_met: list[str] = Field(default_factory=list)
     assigned_review: bool = False
@@ -191,6 +226,26 @@ class TaskEvent(Record):
     attempt_id: str = ""
     owner: str = ""
     data: dict = Field(default_factory=dict)
+    baseline_revision: str = ""
+    changes: dict = Field(default_factory=dict)
+
+    def native_observation(self, previous: Observation | None = None) -> Observation:
+        if self.kind not in NATIVE_EVENTS:
+            raise ValueError("Expected a native observation event")
+        facts = self.data
+        if self.baseline_revision:
+            # A listener can read before an earlier event has reached the reducer. The
+            # unchanged fields in data allow the same atomic readback to be reconstructed.
+            if previous and digest(previous) == self.baseline_revision:
+                facts = previous.model_dump(mode="json")
+            else:
+                facts = dict(self.data)
+            for changed in self.changes.values():
+                facts.update(changed)
+        observation = Observation.model_validate(facts)
+        if observation.source != self.task.source or (self.baseline_revision and digest(observation) != self.source_version):
+            raise ValueError("Native event disagrees with its source or observed revision")
+        return observation
 
 
 class Attempt(Record):
@@ -207,10 +262,13 @@ class Attempt(Record):
     allocation_intent: bool = False
     stopped: bool = False
     stop_evidence: str = ""
+    legacy: bool = False
     error: str = ""
     submitted: dict | None = None
     model: str = ""
     effort: str = ""
+    goal: bool | None = None
+    review_inputs: dict = Field(default_factory=dict)
     tokens: dict[str, int] = Field(default_factory=dict)
 
 
@@ -243,6 +301,7 @@ class Task(Record):
     retry_at: int = 0
     used_ms: int = 0
     budget_ms: int = 0
+    deadline_ms: int | None = None
     clock_at: int = 0
     charging: bool = False
     started: bool = False
@@ -251,6 +310,7 @@ class Task(Record):
     manifest: list[Delivery] = Field(default_factory=list)
     accepted_ref: str = ""
     acceptance_source: str = ""
+    retained_acceptance: RetainedAcceptance | None = None
     cancelled_ref: str = ""
     intermediate: dict | None = None
     question: dict | None = None
@@ -261,8 +321,26 @@ class Task(Record):
     publication: dict | None = None
     last_error: str = ""
     incident: str = ""
+    incident_epoch: str | None = None
     cleanup_due: str = ""
     cleanup_done: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_retained_clocks(cls, data):
+        if not isinstance(data, dict) or "deadline_ms" in data or not data.get("clock_at"):
+            return data
+        # The first journal format wrote scheduler-created restrictions in milliseconds.
+        # Native decisions and imported Elixir restrictions already use microseconds.
+        restrictions = dict(data.get("restrictions", {}))
+        generated = {"reopen", "agreement", "manifest_source", "cancel_source", "owner", "budget", "deadline",
+                     "conclusion_conflict", "clock"}
+        for name, row in restrictions.items():
+            if isinstance(row, dict) and (name in generated or name.startswith("dependency:")):
+                at = row.get("at", 0)
+                if 0 < at <= data["clock_at"]:
+                    restrictions[name] = {**row, "at": at * 1000}
+        return {**data, "restrictions": restrictions}
 
     @property
     def stopped(self) -> bool:

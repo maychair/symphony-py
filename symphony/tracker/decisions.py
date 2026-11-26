@@ -86,7 +86,8 @@ def draft_contract(body: str, labels: list[str], owner: str) -> dict | None:
     return {**scope, "contract_sha": digest(scope), "issue_version": digest(body)}
 
 
-def verified_actor(note: dict, payload: dict, policy: dict, repository: str, issue: int, owner: str) -> str:
+def verified_actor(note: dict, payload: dict, policy: dict, repository: str, issue: int, owner: str,
+                   owner_login: str | None = None) -> str:
     native_id = (note.get("author") or {}).get("id")
     if type(native_id) is not int or native_id <= 0:
         return ""
@@ -101,7 +102,7 @@ def verified_actor(note: dict, payload: dict, policy: dict, repository: str, iss
         request = evidence["request"]
         decision = {k: v for k, v in payload.items() if k != "authority"}
         if not (type(grant["schema"]) is int and grant["schema"] == 1 and owner
-                and grant["principal"] == owner == policy["principal"]
+                and str(grant["principal"]) == owner and str(policy["principal"]) in (owner, owner_login)
                 and grant["publisher"] == str(native_id) == str(policy["publisher"]) and str(native_id) != owner
                 and grant["repository"] == repository and type(grant["issue"]) is int and grant["issue"] == issue
                 and canonical(grant["decision"]) == canonical(decision)
@@ -129,21 +130,24 @@ def _candidate(candidates: list, action: str, at: int) -> tuple | None:
                 or type((note.get("author") or {}).get("id")) is not int or time == at):
             return None
         if time < at:
-            if time != updated or payload["action"] == "unknown":
+            if action != "accept" and (time != updated or payload["action"] == "unknown"):
                 return None
             preceding.append((time, note, payload))
     preceding.sort(key=lambda record: record[0])
     if not preceding or (len(preceding) > 1 and preceding[-2][0] == preceding[-1][0]):
         return None
-    return preceding[-1][1:]
+    _, note, payload = preceding[-1]
+    return (note, payload) if timestamp_us(note["created_at"]) == timestamp_us(note["updated_at"]) else None
 
 
 def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
-                    pins: dict | None = None) -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
+                    pins: dict | None = None, owner_login: str | None = None,
+                    retained_agreement: str = "", publisher: str = "") -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
     baseline = checked_contract(body)
     types = {s[5:] for s in labels if s in {"type:research", "type:development", "type:mixed"}}
     candidates, decisions, prose = [], [], []
+    manifests, acceptance_labels = [], []
     signed = dict(pins or {})
     removal = None
     for note in sorted(notes, key=lambda n: n.get("id", 0)):
@@ -165,9 +169,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             candidates.append((note, payload if action in {"authorize", "rework"} else {"action": "unknown"}))
             continue
         ref = note_ref(note)
-        if action == "manifest":
-            candidates.append((note, {"action": "accept", "contract": payload.get("contract"), "data": {"manifest": ref}}))
-        actor = verified_actor(note, payload, delegation, repo, number, owner)
+        actor = verified_actor(note, payload, delegation, repo, number, owner, owner_login)
         at = timestamp_us(note.get("updated_at"))
         if not actor or not at:
             continue
@@ -175,8 +177,14 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             grant = digest(payload["authority"]["grant"])
             if signed.setdefault(grant, ref) != ref:
                 continue
-        decisions.append(Decision(action=action, ref=ref, actor=actor, at=at,
-                                  contract=payload.get("contract") or "", data=data))
+        contract_ref = payload.get("contract") or ""
+        if not isinstance(contract_ref, str):
+            continue
+        decision = Decision(action=action, ref=ref, actor=actor, at=at, contract=contract_ref, data=data)
+        if action == "manifest":
+            manifests.append((note, decision))
+        else:
+            decisions.append(decision)
     for label in history:
         raw_id = label.get("id")
         raw_actor = (label.get("user") or {}).get("id")
@@ -190,6 +198,9 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             if not removal or at > removal.at:
                 removal = Decision(action="withdraw_ready", actor=str(raw_actor), ref=ref, at=at)
         elif label.get("action") == "add" and name in LABELS:
+            if name == "symphony:accept":
+                acceptance_labels.append(Decision(action="accept", actor=str(raw_actor), ref=ref, at=at))
+                continue
             bound = _candidate(candidates, LABELS[name], at)
             if bound:
                 candidate, payload = bound
@@ -210,13 +221,28 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         if data.get("contract_sha") != digest(schema):
             continue
         try:
-            agreement = Agreement(**schema, ref=d.ref, source_version=digest([data, d.data.get("_binding")]),
+            candidate = Agreement(**schema, ref=d.ref, source_version=digest([data, d.data.get("_binding")]),
                                   authorizer=d.actor)
+            if agreement and agreement.source_version == candidate.source_version and d.ref != retained_agreement:
+                continue
+            agreement = candidate
             authorized_at = d.at
         except ValueError:
             continue
     relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
     if agreement:
+        eligible = []
+        for note, decision in manifests:
+            if decision.at >= authorized_at and agreement.published_manifest(decision, publisher):
+                relevant.append(decision)
+                eligible.append((note, {"action": "accept", "data": {"manifest": decision.ref}}))
+        for label in acceptance_labels:
+            if label.actor == agreement.acceptor and label.at >= authorized_at:
+                bound = _candidate(eligible, "accept", label.at)
+                if bound:
+                    candidate, payload = bound
+                    relevant.append(label.model_copy(update={"contract": agreement.ref,
+                                        "data": {**payload["data"], "_binding": note_ref(candidate)}}))
         for note in prose:
             actor = verified_actor(note, {}, {}, repo, number, owner)
             at = timestamp_us(note.get("created_at"))

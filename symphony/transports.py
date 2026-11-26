@@ -228,6 +228,8 @@ class CodexNative(JsonProcess):
             elif method == "thread/tokenUsage/updated":
                 usage = (params.get("tokenUsage") or {}).get("total") or {}
                 record({"tokens": {k: usage[k] for k in ("inputTokens", "outputTokens", "totalTokens") if k in usage}})
+            elif method == "account/rateLimits/updated" and isinstance(params.get("rateLimits"), dict):
+                record({"rate_limits": params["rateLimits"]})
             elif method == "item/completed":
                 item = params.get("item") or {}
                 if item.get("type") == "commandExecution":
@@ -253,7 +255,7 @@ class OmpNative(JsonProcess):
     def __init__(self, config, cwd, env, *, model, effort, sessions, previous=None):
         args = shlex.split(config.get("command", "omp --mode rpc"))
         sessions.mkdir(parents=True, exist_ok=True)
-        args += ["--session-dir", str(sessions)]
+        args += ["--session-dir", str(sessions), "--model", model, "--thinking", effort]
         if previous:
             path = Path(previous["file"])
             if hashlib.sha256(path.read_bytes()).hexdigest() != previous["sha256"]:
@@ -288,10 +290,21 @@ class OmpNative(JsonProcess):
             raise ProtocolError("OMP session does not match a settled owner")
         self.thread, self.transcript = state["sessionId"], state["sessionFile"]
         model = state.get("model") or {}
-        self.model = model.get("id") if isinstance(model, dict) else model
-        self.effort = state.get("thinkingLevel") or ""
-        if self.previous and self.previous.get("model") and self.model != self.previous["model"]:
-            raise ProtocolError("OMP resumed with a different native model")
+        if self.model not in {model.get("id"), f"{model.get('provider')}/{model.get('id')}"}:
+            catalog = (await self.rpc("get_available_models")).get("models", [])
+            matches = [m for m in catalog if self.model in {m["id"], f"{m['provider']}/{m['id']}"}]
+            preferred = [m for m in matches if m["provider"] == model.get("provider")]
+            matches = preferred or matches
+            if len(matches) != 1:
+                raise ProtocolError(f"OMP cannot uniquely resolve configured model {self.model}")
+            await self.rpc("set_model", provider=matches[0]["provider"], modelId=matches[0]["id"])
+        await self.rpc("set_thinking_level", level=self.effort)
+        state = await self.rpc("get_state")
+        model = state.get("model") or {}
+        if (state.get("sessionId") != self.thread or self.model not in {
+                model.get("id"), f"{model.get('provider')}/{model.get('id')}"}
+                or state.get("thinkingLevel") != self.effort):
+            raise ProtocolError("OMP did not apply the configured model and reasoning effort to this session")
 
     async def launch(self, prompt, goal):
         if goal:
@@ -321,8 +334,10 @@ class OmpNative(JsonProcess):
                 raise ProtocolError("OMP rejected prompt")
             elif kind == "message_end":
                 usage = (msg.get("message") or {}).get("usage") or {}
-                record({"delta_tokens": {"inputTokens": sum(usage.get(k, 0) for k in ("input", "cacheRead", "cacheWrite")),
-                                         "outputTokens": usage.get("output", 0)}})
+                input_tokens = sum(usage.get(k, 0) for k in ("input", "cacheRead", "cacheWrite"))
+                output_tokens = usage.get("output", 0)
+                record({"delta_tokens": {"inputTokens": input_tokens, "outputTokens": output_tokens,
+                                         "totalTokens": input_tokens + output_tokens}})
 
     async def halt(self):
         await self.rpc("abort_and_restore_queue")

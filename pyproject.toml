@@ -35,7 +35,7 @@ packages = ["symphony"]
 exclude = ["**/__pycache__/**", "**/*.pyc"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/symphony", "/examples", "/docs", "/tests", "/README.md", "/pyproject.toml", "/uv.lock", "/hatch_build.py"]
+include = ["/symphony", "/examples", "/tests", "/README.md", "/pyproject.toml", "/uv.lock", "/hatch_build.py"]
 exclude = ["**/__pycache__/**", "**/*.pyc"]
 
 [tool.hatch.build.hooks.custom]

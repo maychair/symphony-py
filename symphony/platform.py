@@ -1,6 +1,7 @@
 """Platform registration and callback selection; no provider dispatch in the reducer."""
 from __future__ import annotations
 
+import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -10,6 +11,11 @@ from symphony.domain import (
     EventKind, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task,
     TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
+
+
+from symphony.logging_ import get_logger
+
+log = get_logger(__name__)
 
 
 EventSink = Callable[[Sequence[TaskEvent], dict | None], Awaitable[None]]
@@ -29,16 +35,36 @@ class StateCallback:
 
 def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str) -> TaskEvent:
     kind = EventKind.OBSERVED
+    changes = {}
+    actor, evidence = "", obs.url
+    facts = obs.model_dump(mode="json")
+    baseline = ""
     if previous:
-        if (previous.routed, previous.routing_removal) != (obs.routed, obs.routing_removal):
+        changed = {k for k in facts if getattr(obs, k) != getattr(previous, k)}
+        readiness = {"routed", "routing_removal", "assigned_review", "assignees"} & changed
+        evidence_fields = {"versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
+                           "review_revision", "review_inputs", "prior_review", "marked_comments"} & changed
+        if readiness:
+            changes["readiness"] = {k: facts.pop(k) for k in readiness}
             kind = EventKind.READINESS_CHANGED
-        elif any(d.action == "reply" and d not in previous.decisions for d in obs.decisions):
+        replies = [d for d in obs.decisions if d.action == "reply" and d not in previous.decisions]
+        if replies:
+            changes["replies"] = {"decisions": facts.pop("decisions")}
+            actor, evidence = replies[-1].actor, replies[-1].ref
             kind = EventKind.REPLY_RECORDED
-        elif previous.versions != obs.versions:
-            kind = EventKind.EVIDENCE_CHANGED
+        if evidence_fields:
+            changes["evidence"] = {k: facts.pop(k) for k in evidence_fields}
+            if kind == EventKind.OBSERVED:
+                kind = EventKind.EVIDENCE_CHANGED
+        remaining = changed.intersection(facts)
+        if remaining:
+            changes["attributes"] = {k: facts.pop(k) for k in remaining}
+        if changes:
+            baseline = digest(previous)
     revision = digest(obs)
     return TaskEvent(task=ref, kind=kind, id=digest([ref.key, serial, revision]), at=now_ms(),
-                     source_version=revision, evidence=obs.url, data=obs.model_dump(mode="json"))
+                     source_version=revision, baseline_revision=baseline, actor=actor, evidence=evidence,
+                     changes=changes, data=facts)
 
 
 class TaskPlatform(ABC):
@@ -48,6 +74,8 @@ class TaskPlatform(ABC):
         self.platform_id = platform_id
         self.scope = scope
         self.policy = policy
+        self.previous: Callable[[TaskRef], Task | None] = lambda ref: None
+        self.tracked_sources: Callable[[], Sequence[SourceRef]] = lambda: ()
 
     @property
     @abstractmethod
@@ -70,6 +98,38 @@ class TaskPlatform(ABC):
         obs = await self.read(ref)
         kind = TaskKind.REVIEW if ref.kind in {"mr", "pr"} else TaskKind.WORK
         return [(TaskRef(source=ref, kind=kind), obs)]
+
+    async def read_events(self, ref: SourceRef, serial: str) -> list[TaskEvent]:
+        events = []
+        for task_ref, obs in await self.read_tasks(ref):
+            self.check_scope(task_ref.source)
+            if obs.source != task_ref.source:
+                raise ValueError("Targeted read returned a different source")
+            previous = self.previous(task_ref)
+            events.append(observation_event(task_ref, obs, previous.observation if previous else None, serial))
+        return events
+
+    async def listen_hints(self, queue, health: dict, stop: asyncio.Event, wake: asyncio.Event) -> None:
+        owner = self.platform_id
+        while not stop.is_set():
+            for row in queue.pending_hints(owner, now_ms()):
+                ref = SourceRef.model_validate_json(row["ref"])
+                try:
+                    events = await self.read_events(ref, f"hint:{row['generation']}")
+                    queue.consume_hint(row["key"], row["generation"], events)
+                    health["last_read"] = ref.model_dump()
+                    log.info("source.targeted_read", repository=owner, kind=ref.kind, key=ref.key,
+                             generation=row["generation"], count=len(events))
+                    wake.set()
+                except Exception as error:
+                    due = now_ms() + 1000 * 2 ** row["tries"]
+                    queue.fail_hint(row["key"], row["generation"], str(error), due)
+                    if getattr(error, "identity_failure", False):
+                        health["identity"] = "binding failed; restart after correcting the binding"
+                        return
+                    log.warning("source.read_failed", repository=owner, key=ref.key,
+                                attempt=row["tries"] + 1, error=str(error))
+            await asyncio.sleep(0.25)
 
     @abstractmethod
     def state_callbacks(self) -> Mapping[Phase, Sequence[StateCallback]]:

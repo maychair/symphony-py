@@ -111,6 +111,14 @@ class Journal:
         rows = self.lookup(sql) if platform is None else self.lookup(sql + " WHERE platform=?", (platform,))
         return [Task.model_validate_json(row[0]) for row in rows]
 
+    def ready_tasks(self, platform: str) -> list[Task]:
+        rows = self.lookup(
+            "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
+            "ORDER BY (SELECT min(h.at) FROM history h WHERE h.task=t.key AND h.version > coalesce("
+            "(SELECT max(p.version) FROM history p WHERE p.task=t.key AND json_extract(p.body,'$.phase')!='ready'),0)), t.key",
+            (platform,))
+        return [Task.model_validate_json(row[0]) for row in rows]
+
     def reduce_one(
         self, decide: Callable[[Task, TaskEvent], Transition | None],
         match_callbacks: Callable[[Transition], Sequence[Invocation]], capacity: Callable[[str], int],
@@ -146,13 +154,15 @@ class Journal:
                            (call.id, row["task"], after.version, call.model_dump_json()))
         return True
 
-    def next_call(self, now: int) -> tuple[Invocation, bool] | None:
+    def next_call(self, now: int, *, draining: bool = False) -> tuple[Invocation, bool] | None:
         with self.transaction() as db:
             row = db.execute(
                 "SELECT * FROM outbox o WHERE status IN ('pending','uncertain') AND due<=? "
+                "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') IN ('@execution','@plans') "
+                "OR json_extract(body,'$.name') IN ('publish_artifact','close','close_plan','publish_manifest')) "
                 "AND NOT EXISTS (SELECT 1 FROM outbox busy WHERE busy.task=o.task AND busy.status='sending') "
                 "ORDER BY due,seq LIMIT 1",
-                (now,),
+                (now, draining),
             ).fetchone()
             if row is None:
                 return None

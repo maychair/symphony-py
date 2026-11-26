@@ -6,6 +6,7 @@ import re
 from urllib.parse import quote, urlencode, urlsplit
 
 from symphony.domain import SourceRef
+from symphony.tracker.decisions import timestamp_us
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
@@ -36,11 +37,26 @@ class GitLabPlatform(RepositoryPlatform):
             reviewers = item.get("reviewers") or []
             approved = item.get("approved") is True or item.get("detailed_merge_status") == "approved" or bool(item.get("approved_by"))
             obj.update(head=item.get("sha") or "", base=(item.get("diff_refs") or {}).get("base_sha") or "",
+                       pipeline=item.get("head_pipeline") or {},
                        target=item.get("target_branch") or "", author=str(item["author"]["id"]),
                        reviewers=[str(r["id"]) for r in reviewers], approved=approved,
                        reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
                        merged_version=item.get("merge_commit_sha") or item.get("squash_commit_sha") or "")
         return obj
+
+    async def change_evidence(self, ref, change):
+        head, route = change["head"], self.route(ref)
+        approvals, versions, notes = await asyncio.gather(
+            self.api.request(route + "/approvals"), self.api.pages(route + "/versions"), self.notes(ref))
+        latest = max(versions, key=lambda v: int(v["id"]), default={})
+        since = timestamp_us(latest.get("created_at"))
+        actors = {str(a["user"]["id"]) for a in approvals.get("approved_by", [])}
+        reviews = [n["url"] for n in notes if n.get("system") and n.get("body") == "approved this merge request"
+                   and str(n["author"]["id"]) in actors and str(n["author"]["id"]) != change["author"]
+                   and since and timestamp_us(n.get("created_at")) > since and latest.get("head_commit_sha") == head]
+        pipeline = change["pipeline"]
+        checks = [pipeline["id"]] if pipeline.get("sha") == head and pipeline.get("status") == "success" else []
+        return {"head": head, "checks": checks, "review": reviews}
 
     async def list_refs(self):
         refs = []
@@ -138,7 +154,7 @@ class GitHubPlatform(RepositoryPlatform):
             if str(item["base"]["repo"]["id"]) != self.scope:
                 raise ValueError("PR base repository changed")
             reviewers = item["requested_reviewers"]
-            obj.update(head=item["head"]["sha"], base=item["base"]["sha"], target=item["base"]["ref"],
+            obj.update(head=(item.get("head") or {}).get("sha") or "", base=item["base"]["sha"], target=item["base"]["ref"],
                        author=str(item["user"]["id"]), reviewers=[str(r["id"]) for r in reviewers],
                        reviewer_login=next((r["login"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
                        state="merged" if item.get("merged") else item["state"], approved=False,
@@ -157,6 +173,32 @@ class GitHubPlatform(RepositoryPlatform):
             refs.extend(self.source("pr", x["number"]) for x in items
                         if any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
         return refs
+
+    async def change_evidence(self, ref, change):
+        head = change["head"]
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head or ""):
+            return {"head": head or "", "checks": [], "review": []}
+        route = "/commits/" + head
+        runs, statuses, reviews = await asyncio.gather(
+            self.api.pages(route + "/check-runs?filter=latest", key="check_runs"),
+            self.api.pages(route + "/statuses"), self.api.pages(self.route(ref) + "/reviews"))
+        latest = {}
+        for status in statuses:  # GitHub returns the newest status for each context first.
+            latest.setdefault(status["context"], status)
+        checks = []
+        if (all(r.get("head_sha") == head and r["status"] == "completed" and r.get("conclusion") in {
+                "success", "neutral", "skipped"} for r in runs)
+                and all(s["state"] == "success" for s in latest.values())):
+            checks = [r["id"] for r in runs if r.get("conclusion") == "success"] + [s["id"] for s in latest.values()]
+        opinions = {}
+        for review in sorted(reviews, key=lambda r: r["id"]):
+            actor = str(review["user"]["id"])
+            if actor != change["author"] and review["state"] in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
+                opinions[actor] = review
+        fixed = [r for r in opinions.values() if r.get("commit_id") == head]
+        approved = [r["html_url"] for r in fixed if r["state"] == "APPROVED"] if all(
+            r["state"] != "CHANGES_REQUESTED" for r in opinions.values()) else []
+        return {"head": head, "checks": checks, "review": approved}
 
     async def notes(self, ref):
         items = await self.api.pages(self.route(ref, issue=True) + "/comments")

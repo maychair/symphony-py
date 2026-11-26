@@ -1,70 +1,112 @@
 # Symphony
 
-Symphony는 이슈, 코드 리뷰 요청, 로컬 파일의 변경을 받아 작업을 실행하는 서비스입니다. 각 플랫폼이 원본을 다시 읽어 이벤트를 전달하면 공통 상태 머신이 다음 단계와 콜백을 결정합니다. SQLite에 작업 버전과 콜백을 함께 기록하고 실행 또는 게시 결과를 원본에서 확인합니다.
+Symphony 是一个用 Python 编写的任务调度服务。它监听 GitLab、GitHub 和本地文件中的变化，用同一套状态机调度编码任务、代码审查和跨仓计划。负责人可以在原 Issue 或任务文件里回复问题、验收交付。代码审查结果会发布到对应的 MR 或 PR。
 
-## 설치
+## 在本地跑一个任务
 
-Python 3.12 이상이 필요합니다.
+在仓库根目录运行以下命令。安装需要 Python 3.12 或更高版本和 `uv`。执行任务时，默认使用本机已登录的 `codex app-server`。
 
 ```bash
 uv sync --locked
+demo=$(mktemp -d)
+cp -R examples/local/. "$demo/"
+printf '示例目录 %s\n' "$demo"
+uv run --locked symphony "$demo/WORKFLOW.md" --preflight --issue example-summary
+uv run --locked symphony "$demo/WORKFLOW.md" --port 8080
 ```
 
-## 로컬에서 시작하기
+预检会打印任务 ID、原始文件位置和当前约定的版本标识。服务启动后，打开 `http://127.0.0.1:8080/` 查看任务看板。示例初始为 `ready: false`。在打印出的示例目录里编辑 `tasks/summary.yaml`，把 `ready` 改成 `true` 并保存，服务就会调度它。按 `Ctrl+C` 停止服务。[示例工作流](examples/local/WORKFLOW.md) · [任务文件](examples/local/tasks/summary.yaml)
+
+任务文件里的 `id` 在改名后仍标识同一任务。执行阶段、问题、交付结果和回执写入 `tasks/.symphony-output/`。回答问题时，在任务文件的 `replies` 中新增一项，填写唯一的 `id`、带时区的 `at`、问题 ID（`question`）、当前约定的引用（`contract`）和答复正文（`body`）。
+
+修改 `agreement` 后，需要将 `authorization.agreement` 更新为新约定的 SHA-256。计算时用 UTF-8 编码的 JSON，按键排序，保留 Unicode 原文，不加多余空格。
+
+## 接入 GitLab 或 GitHub
+
+每个仓库使用一份 `WORKFLOW.md`。下面是一个 GitLab 示例，YAML 配置之后的 Markdown 正文是执行器收到的提示词模板。
+
+```markdown
+---
+id: compiler
+tracker:
+  kind: gitlab
+  assignee: alice
+  provider:
+    api_url: https://gitlab.example.com
+    project_path: team/compiler
+    task_workflow: true
+    event_driven: true
+    webhook_secret: $SYMPHONY_WEBHOOK_SECRET
+    delivery_publisher: 85
+    review_lane:
+      enabled: true
+      reviewer_id: 42
+workspace:
+  release_on_close: true
+---
+根据任务约定完成 {{ issue.identifier }}（{{ issue.title }}）。
+
+{{ issue.description }}
+```
+
+把示例中的项目地址、用户名和两个数字 ID 换成实际值。`delivery_publisher` 是可发布交付清单的账号 ID，`reviewer_id` 是接收自动 Review 指派的用户 ID。将 `SYMPHONY_WEBHOOK_SECRET` 设为服务环境变量，并在平台的 webhook 设置中填入同一个密钥。
+
+使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定中的账号来发布交付清单。`symphony:accept` 仍由约定的验收人添加。
+
+启用签名代发时，`delegated_authority.principal` 和 `tracker.assignee` 填同一个平台用户名或同一个数字 ID 字符串。签名授权书中的 `principal` 始终绑定唯一指派人的原生数字 ID。`delegated_authority.publisher` 填实际代发账号的数字 ID，`public_key` 填该授权使用的 Ed25519 公钥。
+
+| 平台 | 仓库与身份 | Webhook 入口和订阅事件 |
+| --- | --- | --- |
+| GitLab | `project_path` 填 `group/project`。服务通过 `~/.local/bin/glab` 使用仓库绑定的身份。 | `POST /api/v1/webhooks/gitlab`，订阅 Issue、Note 和 Merge Request。 |
+| GitHub | 将 `kind` 设为 `github`，用 `repo: owner/name` 替换 `project_path`。GitHub.com 可省略 `api_url`。服务使用 `gh` 的账号。 | `POST /api/v1/webhooks/github`，订阅 `issues`、`issue_comment`、`pull_request`、`pull_request_review` 和 `pull_request_review_comment`。 |
+
+Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥和仓库后，按事件里的对象编号从平台重新读取，再更新任务状态。GitLab 和 GitHub 也支持轮询。本地任务直接监听文件，Linear、Jira、Asana 和 `memory` 接入各自的轮询来源。
+
+## 从 Issue 到验收
+
+启用 `task_workflow` 后，可按以下顺序发起任务。
+
+1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。选择一个类型标签 `type:development`、`type:research` 或 `type:mixed`，再加 `symphony:todo` 将任务放上看板。
+2. Symphony 从正文的 Markdown 复选项提取验收条件。正文没有复选项时，会使用整段正文。等“任务约定候选”评论出现后，由负责人核对内容并添加 `symphony:ready`。如果建单时已加过这个标签，等候选出现后移除再添加，即可确认当前版本。
+3. 执行期间需要补充信息时，负责人在原 Issue 回复问题。收到交付清单后，验收人核对当前版本并添加 `symphony:accept`。约定允许自动关闭时，服务关闭当前 Issue。启用 `workspace.release_on_close` 后，该 Issue 可以独立归还自己的工作区。
+
+**自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。任何账号留下的有效标记都表示该 MR 或 PR 已审查，后续推送也沿用这个结果。删除评论或编辑掉标记后，服务重新检查指派和审查条件。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
+
+工作任务默认使用 `gpt-6.2-sol`（`medium`），可通过 `agent.model_settings` 调整。Review 默认使用 `gpt-6.2-astra`（`high`），可通过 `tracker.provider.review_lane.model_settings` 调整。
+
+**跨仓计划** 可以让一个成员使用另一个成员已经验证或交付的产物。父任务汇总各成员的固定版本供验收。局部返工时，只重开受影响的成员和依赖该产物的成员。
+
+执行预算包含运行和自动重试退避的时间。执行器确认停止后，等待人工合并和验收期间停表。负责人可以在当前约定下用 `budget` 决定追加 `add_ms`，用 `deadline` 决定单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
+
+## 运行与开发
+
+单仓配置可用 `uv run --locked symphony ./WORKFLOW.md --preflight --issue 42` 定向检查一个 Issue。多仓服务在 `SERVICE.md` 的 YAML 头部列出 `repositories`，每项包含唯一的 `id` 和相对于服务文件的 `workflow` 路径。
 
 ```bash
-cp -R examples/local /tmp/symphony-example
-uv run symphony /tmp/symphony-example/WORKFLOW.md --preflight --issue example-summary
-uv run symphony /tmp/symphony-example/WORKFLOW.md --port 8080
+uv run --locked symphony ./SERVICE.md --preflight
+uv run --locked symphony ./SERVICE.md --state-dir ./service-state --port 8080 --json-log
 ```
 
-[예제 작업](examples/local/tasks/summary.yaml)의 `ready`를 `true`로 저장하면 담당자와 합의 버전을 확인한 뒤 작업이 시작됩니다. 기본 실행기는 `codex app-server`를 사용합니다. 작업 파일의 `id`는 이름을 바꾸어 저장해도 유지합니다. 상태, 질문, 게시 결과와 영수증은 같은 디렉터리의 `.symphony-output/`에서 확인할 수 있습니다.
+`/runtime` 显示运行状态。`GET /api/v1/state?repository=ID` 返回指定仓库的构建、队列和执行信息。查询同号 Issue 与 MR 时，使用 `GET /api/v1/runs/42?repository=ID&kind=issue` 或 `kind=mr`，GitHub PR 使用 `kind=pr`。`--shadow` 用独立日志观察事件。使用 `--drain-file PATH` 时，该文件存在期间服务继续接收事件，停止新派工，处理在途交付与收尾，并回读结果未知的写入。
 
-`agreement`를 수정하면 `authorization.agreement`도 새 합의의 SHA-256으로 갱신해야 합니다. 해시는 키를 정렬하고 공백 없이 직렬화한 UTF-8 JSON으로 계산합니다. 질문에 답할 때는 `replies`에 고유한 `id`, 시간대가 포함된 `at`, 질문의 `question` ID, 현재 `contract` 참조 및 `body`를 기록합니다. 합의의 `close_on_conclusion`은 검증된 업무 결론 후 원본 작업을 닫는 권한입니다.
-
-## 저장소 연동
-
-`WORKFLOW.md`의 YAML 헤더는 소스, 실행 설정, 작업 공간을 정의합니다. 본문은 `{{ issue.identifier }}`, `{{ issue.title }}`, `{{ issue.description }}`과 `attempt`를 사용하는 Jinja 템플릿입니다. 여러 저장소는 서비스 파일의 `repositories`에 `id`와 `workflow`를 지정합니다.
-
-| 소스 | 입력과 권한 |
-|---|---|
-| GitLab | `tracker.kind: gitlab`, `tracker.provider.project_path`, `repository_id`, `api_url`. 저장소에 바인딩된 계정으로 보호된 `~/.local/bin/glab`을 실행합니다. |
-| GitHub | `tracker.kind: github`, `tracker.provider.repo`, `repository_id`. 원본 읽기와 쓰기는 해당 호스트의 `gh` 계정을 사용합니다. |
-| 로컬 | `tracker.kind: local`, `tracker.directory`, `tracker.assignee`. 디렉터리와 작업 파일 소유자를 확인합니다. |
-| Linear, Jira, Asana, memory | 해당 소스의 고유 ID와 상태로 폴링합니다. 버전이 있는 저장소 이슈 계약과 MR/PR 리뷰에는 그 기능을 제공하는 저장소 플랫폼을 사용합니다. |
-
-`provider.task_workflow: true`인 저장소에서 단일 담당자, 유형 라벨, 확인된 계약 및 `symphony:ready`가 실행을 결정합니다. `symphony:todo`는 보드에 작업을 표시합니다. 자동 리뷰는 `provider.review_lane.enabled`와 원본 reviewer 지정을 사용합니다. 최종 댓글 끝의 `symphony-review` 표식으로 이미 전달된 리뷰를 확인합니다.
-
-이벤트 모드는 `provider.event_driven`과 인스턴스별 `webhook_secret`을 설정합니다. GitLab은 `POST /api/v1/webhooks/gitlab`, GitHub는 `POST /api/v1/webhooks/github`로 전달합니다. 비밀 값은 서비스 환경에서 참조할 수 있습니다. 경로와 ID가 일치하면 이벤트를 저장하고 원본 객체를 다시 읽습니다.
-
-## 실행 및 관찰
-
-```bash
-symphony ./SERVICE.md --preflight
-symphony ./WORKFLOW.md --preflight --issue 42
-symphony ./SERVICE.md --state-dir ./service-state --port 8080 --json-log
-```
-
-`--shadow`는 별도의 읽기 전용 비교 저널을 사용합니다. `--drain-file PATH`는 해당 파일이 있는 동안 새 실행과 콜백 발송을 멈추고 이벤트를 계속 저장합니다. 운영 중인 서비스를 넘겨받을 때는 먼저 기존 소유자의 원본 실행이 멈췄는지와 불확실한 게시 영수증을 확인합니다.
-
-| 메서드 | 경로 | 설명 |
-|---|---|---|
-| GET | `/`, `/runtime` | 작업 보드와 실행 상태 |
-| GET | `/api/v1/state?repository=ID` | 빌드, 저장소, 큐, 실행량 |
-| GET | `/api/v1/{issue_identifier}` | 개별 시도와 이력 |
-| POST | `/api/v1/refresh?repository=ID` | 해당 소스 새로 고침 |
-| GET | `/api/v1/taskboard` | 플랫폼 원본 링크와 사람이 할 다음 작업 |
-
-플랫폼 계약, 작업 단계 및 마이그레이션 절차는 [설계 문서](docs/superpowers/specs/2026-11-26-task-lifecycle-and-platforms.md)와 [검증 계획](docs/superpowers/plans/2026-11-26-task-platform-migration-plan.md)에 있습니다.
-
-## 개발
+扩展平台时，实现 `TaskPlatform` 的 `listen`、`read`、`state_callbacks` 和 `readback`，并注册平台实例。状态机根据事件决定下一步。运行时把状态与待执行的回调一起写入 SQLite，重试时按操作 ID 核对上次结果。[平台接口](symphony/platform.py) · [任务状态机](symphony/lifecycle.py) · [运行时](symphony/runtime.py)
 
 ```bash
 uv sync --locked --group dev
-uv run --locked pytest tests/ -q
+uv run --locked pytest -q
 uv build
 ```
 
-## 라이선스
+## 从 Elixir 服务切换
+
+为候选 wheel 使用独立的安装路径和状态目录，保留旧版可执行文件和原日志。使用生产 `SERVICE.md` 的环境运行 `symphony SERVICE.md --preflight`，核对各仓库身份、监听方式和构建。生产端口可继续由 Apache 提供原入口。
+
+切换与回退时，用 `symphony SERVICE.md --port 8093 --state-dir ./handover --ingress-route ./webhook-target` 启动独立的 webhook 入口。让 Apache 把原 webhook 路径转到这个端口。路由文件应通过原子重命名更新，内容为 `hold` 或当前调度服务的本机端口。入口先把已通过验证的投递落盘，再返回 202。`GET http://127.0.0.1:8093/api/v1/ingress` 可查询待转发数、已到达位置、已转发位置和转发错误。后端不可用时，入口保留待转发事件，并按原投递 ID 重试。
+
+切换前先暂停旧版的新派工和 Review 发现，确认在途执行、待处理写入和工作区所有权，然后把入口置为 `hold` 并等待 `in_flight` 为空。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将入口转到 8092，核对启动日志、构建、原生回读、队列位置和待确认写入，再撤下暂停文件。旧 Review 日志的互斥锁由当前调度实例持有。
+
+回退前再次设置暂停文件并确认在途执行和写入有结果。入口处于 `hold` 且没有转发中的投递后，停止 Python，再以原状态目录启动 Elixir。核对旧版构建和监听恢复后，将入口转回旧端口并检查积压。为这两个进程分别保留各自的状态目录。
+
+## 许可证
 
 MIT

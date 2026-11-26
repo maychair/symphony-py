@@ -34,6 +34,12 @@ def controls(notes, tag, actor, revision, checksum=None):
         if row["action"] in {"pause", "cancel"}:
             holds[row["source"]] = row
         elif row["action"] == "resume":
+            incident = row.get("restriction", "")
+            if tag == "task-decision" and isinstance(incident, str) and incident.startswith((
+                    "execution_failed@", "missing_handoff@", "native_stop_unconfirmed@")):
+                require(incident.rpartition("@")[2].isdigit()
+                        and row["at"] > int(incident.rpartition("@")[2]) * 1000, "Stale incident release")
+                continue
             target = holds.get(row.get("restriction"))
             require(target and target["action"] == "pause" and target["at"] < row["at"], "Unresolved pause release")
             holds.pop(target["source"])
@@ -85,6 +91,40 @@ class NativePlans:
     def sources(self):
         return [self.resolve(root)[1] for root in self.roots.values()]
 
+    async def candidate_owners(self, platform, ref, head, snapshots=None):
+        """Resolve only roots with a local publication intent for this exact change."""
+        url = platform.url(ref)
+        roots, owners = {}, set()
+        snapshots = {} if snapshots is None else snapshots
+        rows = self.runtime.journal.lookup(
+            "SELECT o.body,o.status FROM outbox o JOIN tasks t ON t.key=o.task WHERE t.platform=? "
+            "AND json_extract(o.body,'$.name')='publish_artifact' AND o.status!='obsolete' "
+            "AND json_extract(o.body,'$.transition.after.publication.kind')='candidate'", (platform.platform_id,))
+        for row in rows:
+            task = json.loads(row["body"])["transition"]["after"]
+            envelope = block(task["publication"]["body"], "evidence")
+            if not any(a.get("url") == url and a.get("version") == head for a in envelope["payload"]["artifacts"]):
+                continue
+            root = task["observation"]["source_data"]["plan"]["root"]
+            roots[work(root)] = root
+            if row["status"] != "done":
+                owners.add("unconfirmed:" + TaskRef.model_validate(task["ref"]).key)
+        for key, root in roots.items():
+            if key not in snapshots:
+                try:
+                    snapshots[key] = await self._assess(root)
+                except (PlanGap, ValueError, KeyError, TypeError):
+                    owners.add("unconfirmed:" + key)
+        for states in snapshots.values():
+            for facts in states.values():
+                identity = facts["work"]
+                if (identity["provider"], identity["host"], identity["repository_id"]) != platform.native_scope:
+                    continue
+                artifacts = (facts.get("candidate") or {}).get("artifacts", [])
+                if any(a.get("url") == url and a.get("version") == head for a in artifacts):
+                    owners.add(TaskRef(source=platform.source("issue", identity["number"]), kind=TaskKind.MEMBER).key)
+        return sorted(owners)
+
     def peers(self, source):
         result = set()
         for root in self.roots.values():
@@ -130,10 +170,35 @@ class NativePlans:
             versions.append({**env, "source": note_ref(note), "url": note["url"]})
         cand = next((x for x in reversed(versions) if x["kind"] == "candidate"), None)
         verify = next((x for x in reversed(versions) if cand and x["kind"] == "verification"
-                       and x["payload"]["candidate"] == cand["payload"]["digest"] and x["thread_id"] != cand["thread_id"]), None)
-        return cand, verify
+                       and x["generation"] > cand["generation"] and x["payload"]["candidate"] == cand["payload"]["digest"]
+                       and x["thread_id"] != cand["thread_id"]), None)
+        failures = {x["id"] for x in versions if x["kind"] == "verification" and not x["payload"]["passed"]}
+        return cand, verify, len(failures)
 
     async def assess(self, root):
+        states = await self._assess(root)
+        parent = states[work(root)]
+        snapshots = {work(root): states}
+        for facts in states.values():
+            artifacts = (facts.get("candidate") or {}).get("artifacts", [])
+            for artifact in artifacts:
+                if artifact["kind"] not in {"mr", "pr"}:
+                    continue
+                platform, source, _ = self.resolve(facts["work"])
+                ref = platform.source(platform.change_kind, platform.change_number(artifact["url"]))
+                owners = await self.candidate_owners(platform, ref, artifact["version"], snapshots)
+                expected = TaskRef(source=source, kind=TaskKind.MEMBER).key
+                if owners != [expected]:
+                    facts["holds"].append("Candidate ownership is ambiguous or unconfirmed")
+                review = self.runtime.journal.get(TaskRef(source=ref, kind=TaskKind.REVIEW))
+                if review and not review.stopped and facts.get("role") == "verifier":
+                    facts["holds"].append("Awaiting native stop of the independent Review")
+                if facts["holds"]:
+                    facts["closeable"] = False
+                    parent.update(manifest=None, accepted=False)
+        return states
+
+    async def _assess(self, root):
         parent = await self.snapshot(root)
         contract = scoped_contract(parent["obj"], root, None)
         plan = block(parent["obj"]["description"], "plan")
@@ -197,24 +262,25 @@ class NativePlans:
             require(set(old_controls) <= {e["source"] for e in ctl}, "A retained member control changed")
             inputs = graph.inputs_for(key, proof)
             epoch = epochs.get(key, "")
-            cand, verification = self.evidence(entry, grant["source"], epoch, inputs)
+            cand, verification, failures = self.evidence(entry, grant["source"], epoch, inputs)
             bound_inputs = last_state.get("inputs")
             held = [*holds, *member_holds]
             if (last_state.get("epoch", "") == epoch and last_state.get("revision") == plan["revision"] and
                     previous and previous.started and bound_inputs is not None and inputs != bound_inputs):
                 held.append("Consumer input changed without a new selection or rework decision")
             role, stages, closeable = None, [], False
-            revisions = await self.delivery_revisions(entry, cand) if cand else {}
+            failed = verification and not verification["payload"]["passed"]
+            revisions = await self.delivery_revisions(entry, cand) if cand and not failed else {}
             if inputs is not None:
                 if not cand:
                     role = "developer"
-                elif not verification or verification["binding"].get("revisions", {}) != revisions:
-                    role = "verifier"
-                elif not verification["payload"]["passed"]:
-                    if previous and previous.generation >= 2 * (1 + policy["max_repairs"]):
+                elif failed:
+                    if failures > policy["max_repairs"]:
                         held.append("Independent verification repair allowance exhausted")
                     else:
                         role = "developer"
+                elif not verification or verification["binding"].get("revisions", {}) != revisions:
+                    role = "verifier"
                 else:
                     stages = await self.artifact_stages(entry, cand, revisions)
                     complete = all("delivered" in a["stages"] for a in stages)
@@ -230,10 +296,12 @@ class NativePlans:
                            authority=grant["source"], inputs=inputs, epoch=epoch, policy_sha=digest(policy),
                            candidate=cand["payload"]["digest"] if cand else None, revisions=revisions)
             states[key] = dict(root=root, work=entry["identity"], revision=plan["revision"], controls=[e["source"] for e in ctl],
+                               released_incidents=[e["restriction"] for e in ctl if e["action"] == "resume"],
                                holds=held, role=role, inputs=inputs, binding=binding, binding_sha=digest(binding),
                                budget_ms=c["budget_ms"], scope=c, policy=policy, epoch=epoch,
                                candidate=cand["payload"] if cand else None, verification=verification["payload"] if verification else None,
-                               closeable=bool(closeable and not held), reopen=bool(epoch and entry["obj"].get("closed_at") and not cand),
+                               closeable=bool(closeable and not held),
+                               reopen=bool(epoch and entry["obj"].get("closed_at") and not cand and not held),
                                peers=[parent["ref"].model_dump()])
         manifest = graph.manifest(proof)
         accepted = bool(not holds and latest and latest["action"] == "accept" and manifest and latest["revision"] == manifest["revision"])
@@ -293,7 +361,7 @@ class NativePlans:
             facts = states[key]
         except (PlanGap, ValueError, KeyError, TypeError) as exc:
             old = saved.observation.source_data.get("plan", {}) if saved and saved.observation else {}
-            facts = {k: old[k] for k in ("peers", "controls", "epochs", "epoch", "revision", "inputs") if k in old}
+            facts = {k: old[k] for k in ("peers", "controls", "epochs", "epoch", "revision", "inputs", "candidate") if k in old}
             facts.update(gap=str(exc), work=identity)
         source_data = {**obs.source_data, "plan": facts}
         if kind == TaskKind.MEMBER and saved and saved.publication:
@@ -313,6 +381,9 @@ class NativePlans:
                 number = platform.change_number(artifact["url"])
                 if number:
                     watches.append([platform.change_kind, str(number)])
+                    candidate_ref = platform.source(platform.change_kind, number).model_dump()
+                    if candidate_ref not in facts.get("peers", []):
+                        facts.setdefault("peers", []).append(candidate_ref)
         return obs.model_copy(update={"source_data": {**source_data, "watches": watches}, "routed": False,
                                       "agreement": None, "decisions": []})
 
