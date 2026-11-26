@@ -437,14 +437,10 @@ class RepositoryPlatform(TaskPlatform):
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
         contract = draft_contract(common["description"], labels, owner)
         ready_body_since = 0
-        if (history and contract and "<!-- symphony-" not in common["description"]
-                and ("symphony:ready" in labels or retained_agreement) and self.policy.issue_enabled
+        if (history and contract and self.policy.issue_enabled
                 and any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
-                        and str((label.get("user") or {}).get("id")) == owner
-                        and timestamp_us(label.get("created_at")) >= self.ready_since for label in history)):
-            body_since = await self.issue_body_since(ref, obj, notes)
-            if body_since:
-                ready_body_since = max(body_since, self.ready_since)
+                        and str((label.get("user") or {}).get("id")) == owner for label in history)):
+            ready_body_since = await self.issue_body_since(ref, obj, notes)
         legacy_notice = None
         matching_legacy_notice = (question and question.get("legacy_notice_digest")
                                   and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
@@ -474,13 +470,14 @@ class RepositoryPlatform(TaskPlatform):
         agreement, decisions, removal, signed = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
-            self.delivery_publisher, ready_body_since=ready_body_since)
+            self.delivery_publisher, ready_body_since=ready_body_since, implicit_ready_since=self.ready_since)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
         if contract and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
-            candidate = {"action": "authorize", "data": contract}
+            confirmed = agreement and agreement.source_version == digest([contract, "issue-body"])
+            candidate = {"action": "summarize" if confirmed else "authorize", "data": contract}
             wanted = trailer("candidate", candidate)
             if not any((n.get("body") or "").rstrip().endswith(wanted) for n in notes):
                 facts["candidate"] = candidate
@@ -629,7 +626,7 @@ class RepositoryPlatform(TaskPlatform):
             payload = task.observation.source_data["candidate"]
             contract = payload["data"]
             criteria = "\n".join("- " + c for c in contract["criteria"])
-            if task.agreement and task.agreement.source_version == digest([contract, "issue-body"]):
+            if payload["action"] == "summarize":
                 return (f"任务约定（{contract['type']}）\n\n{criteria}\n\n"
                         "已由负责人通过 `symphony:ready` 确认。\n\n" + trailer("candidate", payload))
             return (f"任务约定候选（{contract['type']}）\n\n{criteria}\n\n"

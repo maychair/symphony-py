@@ -109,7 +109,7 @@ uv build
 
 切换前先暂停旧版的新派工和 Review 发现，确认在途执行、待处理写入和工作区所有权，然后把入口置为 `hold` 并等待 `in_flight` 为空。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将入口转到 8092，核对启动日志、构建、原生回读、队列位置和待确认写入，再撤下暂停文件。旧 Review 日志的互斥锁由当前调度实例持有。
 
-接管有历史 `symphony:ready` 标签的仓库时，可以把 `tracker.provider.ready_since` 设为启用一次贴标启动的时间，使用带时区的 ISO 8601 值。已有候选评论确认的任务继续按原约定处理。
+切换时将 `tracker.provider.ready_since` 设为本次接管的时间，使用带时区的 ISO 8601 值。旧标签按已有候选评论回读，接管时间之后的新标签才可直接确认普通 Issue 正文。
 
 轮询仓库会记录合并扫描位置，补查两次轮询或重启期间完成的合并。首次接管时，如果事件入口未覆盖切换窗口，可在启用合并清理的轮询仓库设置 `tracker.provider.merge_cleanup_since`，填入切换窗口起点的带时区时间。未设置时，从第一次扫描开始记录。
 

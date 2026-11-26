@@ -186,7 +186,8 @@ class GitLabPlatform(RepositoryPlatform):
         created = timestamp_us(issue.get("created_at"))
         edited = 0
         for note in notes:
-            if note.get("system") and (note.get("body") or "").startswith("changed the description"):
+            if note.get("system") and (note.get("body") or "").startswith(
+                    ("changed the description", "marked the checklist item ", "marked the task ")):
                 changed = timestamp_us(note.get("updated_at")) or timestamp_us(note.get("created_at"))
                 if not changed:
                     raise ValueError("GitLab returned an undated Issue description change")
