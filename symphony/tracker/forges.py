@@ -124,9 +124,12 @@ class GitLabPlatform(RepositoryPlatform):
             for label in set(self.issue_labels + self.legacy_states + ["symphony:todo"]):
                 qs = urlencode({"state": "opened", "labels": label})
                 refs.extend(self.source("issue", x["iid"]) for x in await self.api.pages("/issues?" + qs))
-        if self.policy.review_enabled and self.reviewer:
-            qs = urlencode({"state": "opened", "reviewer_id": self.reviewer})
-            refs.extend(self.source("mr", x["iid"]) for x in await self.api.pages("/merge_requests?" + qs))
+        watch_merges = self.enable_merge_cleanup and not self.event_driven
+        if watch_merges or self.policy.review_enabled and self.reviewer:
+            filters = {"state": "opened"}
+            if not watch_merges:
+                filters["reviewer_id"] = self.reviewer
+            refs.extend(self.source("mr", x["iid"]) for x in await self.api.pages("/merge_requests?" + urlencode(filters)))
         return refs
 
     async def notes(self, ref):
@@ -228,10 +231,11 @@ class GitHubPlatform(RepositoryPlatform):
             for label in set(filters):
                 items = await self.api.pages("/issues?" + urlencode({"state": "open", "labels": label}))
                 refs.extend(self.source("issue", x["number"]) for x in items if "pull_request" not in x)
-        if self.policy.review_enabled:
+        watch_merges = self.enable_merge_cleanup and not self.event_driven
+        if watch_merges or self.policy.review_enabled:
             items = await self.api.pages("/pulls?state=open")
             refs.extend(self.source("pr", x["number"]) for x in items
-                        if any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
+                        if watch_merges or any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
         return refs
 
     async def change_evidence(self, ref, change):
