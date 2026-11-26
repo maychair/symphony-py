@@ -266,10 +266,10 @@ class NativePlans:
         from symphony.plan_artifacts import verify_retained
         for artifact in candidate["payload"]["artifacts"]:
             verify_retained(self.directory, entry["identity"], artifact)
-            stages = ["published", "verified"]
+            stages = ["verified"]
             version = artifact["version"]
             if artifact["kind"] == "report":
-                stages.append("delivered")
+                stages = ["published", "verified", "delivered"]
             elif artifact["kind"] in {"mr", "pr"}:
                 p = entry["platform"]
                 native = await p.object(p.source(p.change_kind, p.change_number(artifact["url"])))
