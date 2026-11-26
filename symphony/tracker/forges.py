@@ -121,8 +121,9 @@ class GitLabPlatform(RepositoryPlatform):
             attempt = reviewed.attempt if reviewed else None
             result = attempt.submitted if attempt and attempt.submitted else {}
             fixed = {key: change[key] for key in ("head", "base", "target")}
-            verdict = result.get("result")
-            policy_sha = self.legacy_review_policy if attempt and attempt.legacy else self.instructions
+            legacy = bool(attempt and attempt.legacy)
+            verdict = result if legacy and "result" not in result else result.get("result")
+            policy_sha = self.legacy_review_policy if legacy else self.instructions
             passed = (isinstance(verdict, dict) and bool(policy_sha)
                       and result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
                       and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
@@ -132,15 +133,21 @@ class GitLabPlatform(RepositoryPlatform):
                     and passed):
                 if self.policy.publish_results:
                     candidates = [result.get("url")]
-                    if attempt.legacy and isinstance(result.get("artifacts"), list):
-                        candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
+                    if legacy:
+                        candidates.append(result.get("comment_url"))
+                        if isinstance(result.get("artifacts"), list):
+                            candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
                     pattern = re.compile(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*")
                     anchors = {url for url in candidates if isinstance(url, str) and pattern.fullmatch(url)}
                     body = result.get("body")
                     marker = digest(self.review_work(ref))
-                    if isinstance(body, str) and body.rstrip().endswith(f"\n\n<!-- symphony-review: {marker} -->"):
-                        reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
-                                   and (note.get("body") or "").rstrip() == body.rstrip()]
+                    if isinstance(body, str) and body.strip():
+                        expected = body.rstrip()
+                        # Older published records were verified before stable markers were introduced.
+                        # Technical proof is bound by the stopped attempt and exact original comment.
+                        if legacy or expected.endswith(f"\n\n<!-- symphony-review: {marker} -->"):
+                            reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
+                                       and (note.get("body") or "").rstrip() == expected]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}
