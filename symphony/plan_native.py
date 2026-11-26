@@ -284,23 +284,36 @@ class NativePlans:
         identity = dict(provider=platform.provider, host=platform.host, repository_id=platform.scope,
                         kind="issue", number=int(obs.source.key))
         key = work(identity)
+        ref = TaskRef(source=obs.source, kind=kind)
+        saved = self.runtime.journal.get(ref)
         try:
             require(root and work(root) in self.roots, "Plan root is not registered")
             states = await self.assess(root)
             require(key in states, "Task is not a sealed member")
             facts = states[key]
         except (PlanGap, ValueError, KeyError, TypeError) as exc:
-            saved = self.runtime.journal.get(TaskRef(source=obs.source, kind=kind))
             old = saved.observation.source_data.get("plan", {}) if saved and saved.observation else {}
             facts = {k: old[k] for k in ("peers", "controls", "epochs", "epoch", "revision", "inputs") if k in old}
             facts.update(gap=str(exc), work=identity)
+        source_data = {**obs.source_data, "plan": facts}
+        if kind == TaskKind.MEMBER and saved and saved.publication:
+            target = saved.publication["key"]
+            rows = self.runtime.journal.lookup(
+                "SELECT id,status FROM outbox WHERE task=? AND json_extract(body,'$.name')='publish_artifact' "
+                "AND json_extract(body,'$.target')=?", (ref.key, target))
+            if rows:
+                status = rows[0]["status"]
+                source_data["publication_operation"] = {
+                    "key": target, "id": rows[0]["id"],
+                    "status": status if status in {"done", "obsolete", "uncertain"} else "pending",
+                }
         watches = list(obs.source_data.get("watches", []))
         for artifact in (facts.get("candidate") or {}).get("artifacts", []):
             if artifact["kind"] in {"mr", "pr"}:
                 number = platform.change_number(artifact["url"])
                 if number:
                     watches.append([platform.change_kind, str(number)])
-        return obs.model_copy(update={"source_data": {**obs.source_data, "plan": facts, "watches": watches}, "routed": False,
+        return obs.model_copy(update={"source_data": {**source_data, "watches": watches}, "routed": False,
                                       "agreement": None, "decisions": []})
 
     async def effect(self, platform, call, *, write):

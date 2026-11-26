@@ -191,6 +191,14 @@ def plan_phase(task):
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     if task.used_ms >= task.budget_ms:
         return Phase.WAITING_INPUT if task.stopped else Phase.FINALIZING
+    operation = task.observation.source_data.get("publication_operation") or {}
+    publication_status = None
+    if task.publication and operation.get("key") == task.publication["key"]:
+        publication_status = operation.get("status")
+    if task.attempt and task.stopped and task.publication and not task.attempt.submitted:
+        # A stopped worker can still have a committed publication awaiting native readback.
+        if publication_status not in {"done", "obsolete"}:
+            return Phase.WAITING_INPUT if publication_status == "uncertain" else Phase.WAITING_CONDITION
     if facts.get("reopen"):
         return Phase.FINALIZING
     if facts.get("closeable"):
@@ -200,7 +208,8 @@ def plan_phase(task):
     role = facts.get("role")
     if not role:
         return Phase.WAITING_CONDITION
-    if task.attempt and task.stopped and task.attempt.submitted and task.attempt.input_version == facts.get("binding_sha"):
+    if (task.attempt and task.stopped and task.attempt.input_version == facts.get("binding_sha")
+            and (task.attempt.submitted or publication_status == "done")):
         return Phase.WAITING_CONDITION
     if not task.stopped and task.attempt.input_version != facts.get("binding_sha"):
         return Phase.FINALIZING

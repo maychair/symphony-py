@@ -383,6 +383,10 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                     task.incident = f"execution_failed@{at}"
                 else:
                     task.retry_at = at + policy.retry_backoff_ms
+            elif (task.ref.kind == TaskKind.MEMBER and not attempt.submitted and not task.publication
+                  and before.phase == Phase.RUNNING and not data.get("scheduled_stop")):
+                task.last_error = "Member execution stopped without submitting its bound work"
+                task.incident = f"missing_handoff@{at}"
             elif (task.ref.kind == TaskKind.WORK and not task.question and not task.manifest and before.phase == Phase.RUNNING
                   and not data.get("scheduled_stop")):
                 task.last_error = "Execution stopped without a handoff or delivery"

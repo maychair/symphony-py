@@ -314,6 +314,8 @@ os.replace(tmp,marker)
         if not isinstance(body, str) or not body.strip():
             raise ValueError("Publication requires a body")
         key = digest([task.attempt.id, kind, body])
+        if task.ref.kind == TaskKind.MEMBER and task.publication and task.publication["key"] != key:
+            raise ValueError("This member generation already has a committed publication awaiting reconciliation")
         event_id = "publish:" + key
         self.event(task, EventKind.PUBLICATION, {"key": key, "kind": kind, "body": body, **extra}, ident=event_id)
         async with asyncio.timeout(60):

@@ -229,13 +229,19 @@ class Runtime:
             raise RuntimeError("Committed callback has no task")
         executor = call.handler == "@execution"
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
+        member_publication = task.ref.kind == TaskKind.MEMBER and call.name == "publish_artifact"
         sending = uncertain
         try:
             read = await handler.readback(call)
             if read.status == "matched" and read.receipt:
                 receipt = read.receipt
+            elif uncertain and member_publication:
+                self.journal.defer_call(call, "awaiting native publication readback", now_ms() + 5000, uncertain=True)
+                return
             elif self._obsolete(call, current):
                 self.journal.skip_call(call, "superseded by a confirmed task version")
+                if member_publication:
+                    self.notify(task.ref.source.platform_id, [task.ref.source])
                 return
             elif read.status != "absent" or uncertain and (
                     call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW
@@ -258,6 +264,8 @@ class Runtime:
             log.error("callback.failed", repository=task.ref.source.platform_id, key=task.ref.source.key,
                       operation=call.id, callback=call.name, error=str(error))
             self.journal.defer_call(call, str(error), now_ms() + 3000, uncertain=sending)
+            if sending and not uncertain and member_publication:
+                self.notify(task.ref.source.platform_id, [task.ref.source])
 
     async def _effects(self) -> None:
         while not self.stop.is_set():
