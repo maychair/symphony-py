@@ -5,7 +5,7 @@ import asyncio
 import re
 from urllib.parse import quote, urlencode, urlsplit
 
-from symphony.domain import SourceRef, TaskKind, TaskRef
+from symphony.domain import SourceRef, TaskKind, TaskRef, digest
 from symphony.tracker.decisions import timestamp_us
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
@@ -85,8 +85,16 @@ class GitLabPlatform(RepositoryPlatform):
             attempt = reviewed.attempt if reviewed else None
             result = attempt.submitted if attempt and attempt.submitted else {}
             fixed = {key: change[key] for key in ("head", "base", "target")}
+            verdict = result.get("result")
+            if isinstance(verdict, dict):
+                passed = (result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
+                          and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
+                          and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == self.instructions)
+            else:
+                passed = verdict is None and result.get("status") == "passed"
             if (attempt and attempt.stopped and not attempt.legacy and attempt.stop_evidence
-                    and attempt.review_inputs == fixed and result.get("status") == "passed"):
+                    and attempt.review_inputs == fixed and attempt.input_version == digest([fixed, self.instructions])
+                    and passed):
                 if self.policy.publish_results:
                     url = result.get("url")
                     if any(n["url"] == url and not n.get("system")
