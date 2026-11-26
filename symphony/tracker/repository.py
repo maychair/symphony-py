@@ -192,7 +192,10 @@ class RepositoryPlatform(TaskPlatform):
                            or file.get("previous_filename"), "patch": patch if available else None, "patch_available": available})
             if available:
                 size += length
-        return {"url": snapshot.url, "revision": snapshot.review_inputs, "files": result, "marker": snapshot.review_marker}
+        fixed = snapshot.review_inputs
+        record = {"base": fixed["base"], "head": fixed["head"], "target_branch": fixed["target"],
+                  "policy_sha": self.instructions, "round": task.generation, "work": snapshot.source_data["work"]}
+        return {"url": snapshot.url, "revision": fixed, "record": record, "files": result, "marker": snapshot.review_marker}
 
     async def listen(self, cursor: dict, emit) -> None:
         versions = dict(cursor.get("versions", {}))

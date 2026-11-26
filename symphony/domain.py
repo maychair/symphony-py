@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+FINAL_REVIEW_STATUSES = frozenset({"completed", "passed", "changes_requested"})
+
 
 def canonical(value: Any) -> str:
     if isinstance(value, BaseModel):
@@ -252,6 +254,7 @@ class Task(Record):
     cancelled_ref: str = ""
     intermediate: dict | None = None
     question: dict | None = None
+    last_reply: dict | None = None
     delivery_ready: bool = False
     review_url: str = ""
     review_result: dict | None = None

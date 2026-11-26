@@ -221,6 +221,8 @@ class CodexNative(JsonProcess):
             elif "id" in msg and method:
                 await self.send({"id": msg["id"], "error": {"code": -32601, "message": "No interactive approval is configured"}})
             elif method == "turn/started":
+                if not self.goal and params["turn"]["id"] != self.turn:
+                    continue
                 self.turn = params["turn"]["id"]
                 record({"turn": self.turn})
             elif method == "thread/tokenUsage/updated":
@@ -231,13 +233,20 @@ class CodexNative(JsonProcess):
                 if item.get("type") == "commandExecution":
                     record({"command": item.get("command"), "exit_code": item.get("exitCode"), "status": item.get("status")})
             elif method == "turn/completed":
+                if params["turn"]["id"] != self.turn:
+                    continue
                 status = params["turn"].get("status")
                 if status == "failed":
                     raise ProtocolError("Native turn failed: " + str((params["turn"].get("error") or {}).get("message", "")))
                 if not self.goal:
                     return
-            elif method == "thread/goal/updated" and (params.get("goal") or {}).get("status") != "active":
-                return
+            elif self.goal and method == "thread/goal/updated" and (params.get("goal") or {}).get("status") != "active":
+                # Resuming a thread replays its previous paused goal before the new activation.
+                current = (await self.rpc("thread/goal/get", {"threadId": self.thread})).get("goal")
+                if current and current.get("threadId") != self.thread:
+                    raise ProtocolError("Goal update is outside the owned thread")
+                if not current or current.get("status") != "active":
+                    return
 
 
 class OmpNative(JsonProcess):

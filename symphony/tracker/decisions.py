@@ -230,5 +230,5 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                                          data={"release_earlier_pauses": True}))
             elif question and question.get("notice_ref") and (at, note["id"]) > (question["at"], question.get("native_id", 0)):
                 relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
-                                         data={"question": question["id"], "native_id": note["id"]}))
+                                         data={"question": question["id"], "native_id": note["id"], "body": text}))
     return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed

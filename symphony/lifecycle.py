@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from symphony.domain import (
-    Agreement, Attempt, Decision, Delivery, EventKind, NATIVE_EVENTS, Observation, Phase,
+    Agreement, Attempt, Decision, Delivery, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition,
 )
 from symphony.plan import plan_phase
@@ -50,6 +50,8 @@ def _decision(task: Task, d: Decision, obs: Observation) -> None:
         if (q and q.get("kind") != "review" and obs.assignees == [actor]
                 and q.get("notice_ref") and (d.at, data.get("native_id", 0)) > (q["at"], q.get("native_id", 0))
                 and data.get("question") == q["id"]):
+            task.last_reply = {"source": d.ref, "contract": c.ref, "actor": actor, "question": q.get("message", ""),
+                               "answer": data.get("body", "")}
             task.question = None
             _release(task, "question")
         return
@@ -120,6 +122,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             previous = task.agreement
             if previous is None or previous.authorizer == new.authorizer:
                 task.agreement = new
+                task.last_reply = None
                 if previous is None and not task.started and new.budget_ms:
                     task.budget_ms = new.budget_ms
                 task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
@@ -272,7 +275,7 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     result = task.review_result
     if result and task.stopped:
-        if result.get("status") == "completed":
+        if result.get("status") in FINAL_REVIEW_STATUSES:
             if not policy.publish_results:
                 return Phase.COMPLETED
             url, body = result.get("url", ""), result.get("body", "")

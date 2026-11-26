@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from symphony.domain import Attempt, Phase, Restriction, Task, TaskKind, TaskRef, digest
+from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, Phase, Restriction, Task, TaskKind, TaskRef, digest
 from symphony.execution import workspace_failure
 from symphony.platform import now_ms
 from symphony.tracker.decisions import timestamp_us
@@ -137,7 +137,7 @@ def read_reviews(runtime, repo, directory):
                                       round=r["round"], reason=local_error)
         elif not stopped:
             task.incident = f"legacy_owner_unconfirmed@{now_ms()}"
-        elif result.get("status") == "completed":
+        elif result.get("status") in FINAL_REVIEW_STATUSES:
             task.review_result = {**result, "url": next((a["url"] for a in result.get("artifacts", []) if a.get("url")), "")}
             task.phase = Phase.COMPLETED
         elif result:

@@ -147,13 +147,14 @@ class LocalFilePlatform(TaskPlatform):
             else:
                 decisions.append(decision)
         for reply in src.get("replies", []):
-            if not isinstance(reply, dict) or not actor or not reply.get("id") or not reply.get("body"):
+            if (not isinstance(reply, dict) or not actor or not reply.get("id") or
+                    not isinstance(reply.get("body"), str) or not reply["body"].strip()):
                 continue
             question = out.get("question") or {}
             if reply.get("question") == question.get("id") and question.get("id"):
                 decisions.append(Decision(ref=f"file:{reply['id']}@{digest(reply)}", actor=actor,
                                           at=timestamp_us(reply.get("at")), action="reply",
-                                          contract=reply.get("contract", ""), data={"question": question["id"]}))
+                                          contract=reply.get("contract", ""), data={"question": question["id"], "body": reply["body"]}))
         versions = {}
         delivered = []
         for artifact in src.get("reports", []):

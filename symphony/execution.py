@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import jinja2
 
-from symphony.domain import EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.domain import FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.lifecycle import _valid_manifest
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms
@@ -297,13 +297,16 @@ os.replace(tmp,marker)
                                    publish_results=self.platform.policy.publish_results,
                                    result_command=self.raw["tracker"]["provider"]["review_lane"].get("result_command"))) +
                     "\nUse review_context for the pinned files and diff from the registered repository. If the native identity "
-                    "cannot be verified stop the Review. Use workflow_submit with the exact final comment and native URL. Use publish_evidence "
+                    "cannot be verified stop the Review. When result_command is configured run it with --input "
+                    "on the supplied record and your assessed axes. Submit its verdict, final marked body and verified native URL. Use publish_evidence "
                     "to publish the final marked comment when enabled. Report source acquisition failure as "
                     "status failed, failure_kind worktree_acquire and its reason. Do not request project evidence for it.")
         template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(self.prompt)
         rendered = template.render(issue=issue, task=task.model_dump(mode="json"), attempt=task.generation,
                                    repository_id=self.platform.platform_id)
         return (rendered + "\n\nTask and current agreement:\n" + canonical(issue) + "\n" + canonical(task.agreement) +
+                "\nExecution generation and latest authorized answer:\n" +
+                canonical({"generation": task.generation, "reply": task.last_reply}) +
                 "\nUse task_handoff for a concrete question or intermediate review. Use publish_evidence for a report "
                 "and workflow_submit for the complete delivery. Human control decisions belong to the assignee.")
 
@@ -389,13 +392,17 @@ os.replace(tmp,marker)
                     raise ValueError("needs_input requires specific project evidence gaps")
                 confirmed = [f if isinstance(f, str) else str(f.get("criterion", "")) for f in args.get("findings", [])]
                 self.event(task, EventKind.SUBMITTED, {**args, "missing": sorted(set(missing)), "confirmed": confirmed})
-            elif status == "completed":
+            elif status in FINAL_REVIEW_STATUSES:
                 if self.platform.policy.publish_results:
-                    url = args.get("url") or next((a.get("url") for a in args.get("artifacts", []) if a.get("url")), "")
                     fresh = await self.platform.read(task.ref.source)
-                    if fresh.marked_comments.get(url) != (args.get("body") or "").rstrip() or not url:
+                    if not isinstance(args.get("body"), str) or not isinstance(args.get("artifacts", []), list):
+                        raise ValueError("Published Review requires a comment body and valid native references")
+                    body = args["body"].rstrip()
+                    urls = [args.get("url"), *(a.get("url") for a in args.get("artifacts", []) if isinstance(a, dict))]
+                    url = next((u for u in urls if isinstance(u, str) and fresh.marked_comments.get(u) == body), None)
+                    if not url:
                         raise ValueError("Submitted Review does not match the final native comment and marker")
-                    args = {**args, "url": url, "body": args["body"].rstrip()}
+                    args = {**args, "url": url, "body": body}
                 self.event(task, EventKind.SUBMITTED, args)
             else:
                 raise ValueError("Unsupported Review status")
