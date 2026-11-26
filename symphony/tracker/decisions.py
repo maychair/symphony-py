@@ -200,6 +200,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
     last_type_change = max(((timestamp_us(label.get("created_at")), label["id"]) for label in history
                             if (label.get("label") or {}).get("name") in TYPE_LABELS
                             and type(label.get("id")) is int), default=(0, 0))
+    scope_since = max(ready_body_since, last_type_change[0])
     last_ready = max(((timestamp_us(label.get("created_at")), label["id"], label) for label in history
                       if (label.get("label") or {}).get("name") == "symphony:ready"
                       and type(label.get("id")) is int), default=(0, 0, {}), key=lambda row: row[:2])
@@ -231,7 +232,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             # restoring older text can rebind the label to an older proposal.
             bound = _candidate(candidates, LABELS[name], at)
             matching = bound and (name != "symphony:ready" or (
-                bound[1]["data"].get("issue_version") == issue_version
+                timestamp_us(bound[0].get("created_at")) >= scope_since
+                and bound[1]["data"].get("issue_version") == issue_version
                 and len(types) == 1 and bound[1]["data"].get("type") in tuple(types)))
             if matching:
                 candidate, payload = bound
@@ -243,7 +245,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                   and (owner_ready and (at, raw_id) == last_ready[:2]
                        or ref == retained_agreement and (owner_ready or name not in labels))
                   and not any(payload["action"] in {"authorize", "unknown"}
-                              and ready_body_since <= timestamp_us(note.get("created_at")) <= at
+                              and scope_since <= timestamp_us(note.get("created_at")) <= at
                               and payload.get("data") != draft for note, payload in candidates)):
                 decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
                                           data={**draft, "_binding": "issue-body"}))

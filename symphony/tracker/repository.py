@@ -437,9 +437,8 @@ class RepositoryPlatform(TaskPlatform):
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
         contract = draft_contract(common["description"], labels, owner)
         ready_body_since = 0
-        if (history and contract and self.policy.issue_enabled
-                and any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
-                        and str((label.get("user") or {}).get("id")) == owner for label in history)):
+        if (self.policy.issue_enabled and any(label.get("action") == "add"
+                and (label.get("label") or {}).get("name") == "symphony:ready" for label in history)):
             ready_body_since = await self.issue_body_since(ref, obj, notes)
         legacy_notice = None
         matching_legacy_notice = (question and question.get("legacy_notice_digest")
