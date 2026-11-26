@@ -71,10 +71,15 @@ def read_issues(runtime, repo, root):
                          if isinstance(result, str) and result not in effects_to_replay]
         if not stopped or task.attempt is None and task.started:
             task.incident = f"legacy_owner_unconfirmed@{now_ms()}"
-        if handoff or flow.get("restrictions") or not stopped:
+        closed_conclusion = (flow.get("state") == "ended" and flow.get("closed_seen")
+                             and (flow.get("acceptance") or flow.get("cancellation")
+                                  or flow.get("manifest") and (flow.get("contract") or {}).get("acceptance_mode") == "merge"))
+        restrictions = flow.get("restrictions") or {}
+        if (not stopped or r.get("handoff_pending") or handoff and not closed_conclusion
+                or any(not isinstance(block, dict) for block in restrictions.values())):
             task.restrictions["legacy"] = Restriction(kind="decision", at=now_ms() * 1000, source=digest(r),
                     message="Verify retained handoff, restrictions and native execution ownership")
-        for key, block in (flow.get("restrictions") or {}).items():
+        for key, block in restrictions.items():
             if isinstance(block, dict):
                 task.restrictions[key] = Restriction(kind=block.get("kind") or "decision", source=str(block.get("source") or path),
                                 at=int(block.get("at") or 0), criteria=block["scope"] if isinstance(block.get("scope"), list) else [])

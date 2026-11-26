@@ -166,7 +166,20 @@ class RepositoryPlatform(TaskPlatform):
             raise ValueError("Review inputs have changed")
         if snapshot.marked_comments:
             return {"delivered": snapshot.marked_comments, "revision": snapshot.review_inputs}
-        files = await self.api.pages(self.route(ref) + ("/diffs" if self.provider == "gitlab" else "/files"))
+        route = self.route(ref)
+        try:
+            files = await self.api.pages(route + ("/diffs" if self.provider == "gitlab" else "/files"))
+        except NativeRequestError as error:
+            if self.provider != "gitlab" or error.identity_failure or error.status not in {404, 405, 500, 501}:
+                raise
+            change = await self.api.request(route + "/changes")
+            refs = change.get("diff_refs") or {}
+            if (str(change.get("project_id")) != self.scope or str(change.get("iid")) != ref.key
+                    or refs.get("base_sha") != snapshot.review_inputs["base"] or refs.get("head_sha") != snapshot.review_inputs["head"]
+                    or change.get("target_branch") != snapshot.review_inputs["target"] or change.get("overflow")
+                    or not isinstance(change.get("changes"), list)):
+                raise ValueError("Native change list is incomplete or belongs to a different pinned revision")
+            files = change["changes"]
         native = await self.object(ref)
         if any(native[k] != v for k, v in snapshot.review_inputs.items()):
             raise ValueError("Source revision changed during native diff read")
