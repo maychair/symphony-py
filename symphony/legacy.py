@@ -145,7 +145,7 @@ def _handoff(task, record, flow, platform):
     before = timestamp_us(record.get("updated_at"))
     if kind not in {"blocked", "review"} or not before:
         return False
-    task.question = {"id": digest([task.ref, record.get("attempt_id"), notice]),
+    task.question = {"id": digest([task.ref.key, record.get("attempt_id"), notice]),
                      "kind": "review" if kind == "review" else "decision",
                      "message": handoff["reason"], "legacy_notice_digest": digest(notice),
                      "legacy_notice_before": before}

@@ -13,7 +13,7 @@ from typing import Protocol
 
 from symphony.domain import (
     EventKind, Invocation, Phase, Readback, Receipt,
-    SourceRef, Task, TaskEvent, TaskKind, Transition, digest,
+    SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 from symphony.journal import Journal
 from symphony.lifecycle import advance
