@@ -156,6 +156,31 @@ class RepositoryPlatform(TaskPlatform):
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
                                       else (self.policy.review_enabled or self.enable_merge_cleanup))
 
+    async def review_context(self, task):
+        """Read the pinned native diff with the repository's verified tracker identity."""
+        ref = task.ref.source
+        if task.ref.kind != TaskKind.REVIEW or not self.included(ref):
+            raise ValueError("Review context outside registered scope")
+        snapshot = await self.read(ref)
+        if not snapshot.assigned_review or snapshot.review_revision != task.attempt.input_version:
+            raise ValueError("Review inputs have changed")
+        if snapshot.marked_comments:
+            return {"delivered": snapshot.marked_comments, "revision": snapshot.review_inputs}
+        files = await self.api.pages(self.route(ref) + ("/diffs" if self.provider == "gitlab" else "/files"))
+        native = await self.object(ref)
+        if any(native[k] != v for k, v in snapshot.review_inputs.items()):
+            raise ValueError("Source revision changed during native diff read")
+        result, size = [], 0
+        for file in files:
+            patch = file.get("diff", file.get("patch"))
+            length = len(patch.encode()) if isinstance(patch, str) else 0
+            available = bool(length and not file.get("collapsed") and not file.get("too_large") and size + length <= 262144)
+            result.append({"path": file.get("new_path") or file.get("filename"), "old_path": file.get("old_path")
+                           or file.get("previous_filename"), "patch": patch if available else None, "patch_available": available})
+            if available:
+                size += length
+        return {"url": snapshot.url, "revision": snapshot.review_inputs, "files": result, "marker": snapshot.review_marker}
+
     async def listen(self, cursor: dict, emit) -> None:
         versions = dict(cursor.get("versions", {}))
         serial = int(cursor.get("sequence", 0))

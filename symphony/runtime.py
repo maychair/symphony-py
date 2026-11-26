@@ -203,6 +203,9 @@ class Runtime:
         old = call.transition.after
         if call.name == "sync_status":
             return old.phase != current.phase
+        if call.name == "publish_artifact":
+            return (not current.attempt or current.attempt.owner != old.attempt.owner or current.stopped
+                    or current.publication != old.publication)
         if call.name == "request_input":
             return not current.question or not old.question or current.question["id"] != old.question["id"]
         if call.name == "close":
@@ -235,7 +238,7 @@ class Runtime:
                 self.journal.skip_call(call, "superseded by a confirmed task version")
                 return
             elif read.status != "absent" or uncertain and (
-                    call.name == "request_input" and task.ref.kind == TaskKind.REVIEW
+                    call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW
                     or task.ref.kind in {TaskKind.MEMBER, TaskKind.PLAN} and not executor):
                 self.journal.defer_call(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
                 return

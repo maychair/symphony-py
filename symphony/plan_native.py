@@ -294,7 +294,13 @@ class NativePlans:
             old = saved.observation.source_data.get("plan", {}) if saved and saved.observation else {}
             facts = {k: old[k] for k in ("peers", "controls", "epochs", "epoch", "revision", "inputs") if k in old}
             facts.update(gap=str(exc), work=identity)
-        return obs.model_copy(update={"source_data": {**obs.source_data, "plan": facts}, "routed": False,
+        watches = list(obs.source_data.get("watches", []))
+        for artifact in (facts.get("candidate") or {}).get("artifacts", []):
+            if artifact["kind"] in {"mr", "pr"}:
+                number = platform.change_number(artifact["url"])
+                if number:
+                    watches.append([platform.change_kind, str(number)])
+        return obs.model_copy(update={"source_data": {**obs.source_data, "plan": facts, "watches": watches}, "routed": False,
                                       "agreement": None, "decisions": []})
 
     async def effect(self, platform, call, *, write):

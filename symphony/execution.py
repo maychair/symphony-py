@@ -296,7 +296,8 @@ os.replace(tmp,marker)
                     canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
                                    publish_results=self.platform.policy.publish_results,
                                    result_command=self.raw["tracker"]["provider"]["review_lane"].get("result_command"))) +
-                    "\nUse workflow_submit with the exact final comment and native URL. You may use publish_evidence "
+                    "\nUse review_context for the pinned files and diff from the registered repository. If the native identity "
+                    "cannot be verified stop the Review. Use workflow_submit with the exact final comment and native URL. Use publish_evidence "
                     "to publish the final marked comment when enabled. Report source acquisition failure as "
                     "status failed, failure_kind worktree_acquire and its reason. Do not request project evidence for it.")
         template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(self.prompt)
@@ -331,6 +332,8 @@ os.replace(tmp,marker)
         if current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
             raise ValueError("The execution no longer owns a running task")
         review = task.ref.kind == TaskKind.REVIEW
+        if name == "review_context" and review:
+            return await self.platform.review_context(current)
         if task.ref.kind == TaskKind.MEMBER:
             from symphony.plan_worker import execute
             return await execute(self, current, name, args)
@@ -355,6 +358,15 @@ os.replace(tmp,marker)
         if name == "publish_evidence":
             if review and not self.platform.policy.publish_results:
                 raise ValueError("This Review permits local results only")
+            if review:
+                obs = await self.platform.read(task.ref.source)
+                body = args.get("body")
+                if (not isinstance(body, str) or not obs.assigned_review or obs.review_revision != task.attempt.input_version
+                        or not body.rstrip().endswith("\n\n" + obs.review_marker)):
+                    raise ValueError("A final Review must bind the current revision and end with the exact native marker")
+                if obs.marked_comments:
+                    url, saved = next(iter(obs.marked_comments.items()))
+                    return {"url": url, "body": saved, "already_published": True}
             if not review and not current.agreement:
                 raise ValueError("Publishing an Issue delivery requires its current agreement")
             return await self._artifact(task, "review" if review else "report", args.get("body"))
@@ -443,6 +455,9 @@ os.replace(tmp,marker)
                             and previous.get("host") == task.attempt.host and previous.get("backend") == task.attempt.backend)
             native = self._transport(task, cwd, previous if reusable else {})
             native.tools.extend(getattr(self.platform, "agent_tools", []))
+            if task.ref.kind == TaskKind.REVIEW:
+                native.tools.append({"name": "review_context", "description": "Read the native fixed revision and changed files.",
+                                     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}})
             if task.ref.kind == TaskKind.MEMBER:
                 from symphony.plan_worker import tools_for
                 native.tools = tools_for(task.attempt.role)

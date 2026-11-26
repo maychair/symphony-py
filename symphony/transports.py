@@ -280,6 +280,9 @@ class OmpNative(JsonProcess):
         self.thread, self.transcript = state["sessionId"], state["sessionFile"]
         model = state.get("model") or {}
         self.model = model.get("id") if isinstance(model, dict) else model
+        self.effort = state.get("thinkingLevel") or ""
+        if self.previous and self.previous.get("model") and self.model != self.previous["model"]:
+            raise ProtocolError("OMP resumed with a different native model")
 
     async def launch(self, prompt, goal):
         if goal:
@@ -314,10 +317,15 @@ class OmpNative(JsonProcess):
 
     async def halt(self):
         await self.rpc("abort_and_restore_queue")
-        state = await self.rpc("get_state")
-        if state.get("isSettled") is not True or state.get("sessionId") != self.thread:
-            raise ProtocolError("OMP stop is unconfirmed")
+        async with asyncio.timeout(20):
+            while True:
+                state = await self.rpc("get_state")
+                if state.get("sessionId") != self.thread or state.get("sessionFile") != self.transcript:
+                    raise ProtocolError("OMP stop no longer identifies the same native session")
+                if state.get("isSettled") is True:
+                    break
+                await asyncio.sleep(0.15)
         await self.end()
         path = Path(state["sessionFile"])
         return {"native_state": "settled", "thread": self.thread, "turn": self.turn, "backend": "omp",
-                "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "model": self.model}

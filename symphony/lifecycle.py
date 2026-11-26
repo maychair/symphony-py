@@ -315,6 +315,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     elif event.kind == EventKind.CLAIM:
         if before.phase != Phase.READY or not task.stopped or data.get("version") != before.version or not event.owner or not event.attempt_id:
             return None
+        if not task.started and task.observation.routing_removal:
+            task.last_removal = task.observation.routing_removal.ref
         task.generation += 1
         task.started = True
         task.last_error = ""
