@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -60,6 +61,7 @@ class GitLabPlatform(RepositoryPlatform):
                        author=str(item["author"]["id"]),
                        reviewers=[str(r["id"]) for r in reviewers], approved=approved,
                        reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
+                       merged_at=item.get("merged_at"),
                        merged_version=(item.get("merge_commit_sha") or item.get("squash_commit_sha") or item.get("sha") or "")
                        if item["state"] == "merged" else "")
         return obj
@@ -157,6 +159,11 @@ class GitLabPlatform(RepositoryPlatform):
             refs.extend(self.source("mr", x["iid"]) for x in await self.api.pages("/merge_requests?" + urlencode(filters)))
         return refs
 
+    async def merged_refs(self, since):
+        updated = datetime.fromtimestamp(since // 1_000_000, UTC).isoformat()
+        query = urlencode({"state": "merged", "updated_after": updated})
+        return [self.source("mr", item["iid"]) for item in await self.api.pages("/merge_requests?" + query)]
+
     async def notes(self, ref):
         if ref.kind == "mr":
             discussions = await self.api.pages(self.route(ref) + "/discussions")
@@ -246,6 +253,7 @@ class GitHubPlatform(RepositoryPlatform):
                        author=str(item["user"]["id"]), reviewers=[str(r["id"]) for r in reviewers],
                        reviewer_login=next((r["login"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
                        state="merged" if item.get("merged") else item["state"], approved=False,
+                       merged_at=item.get("merged_at"),
                        merged_version=item.get("merge_commit_sha") if item.get("merged") else "")
         return obj
 
@@ -262,6 +270,26 @@ class GitHubPlatform(RepositoryPlatform):
             refs.extend(self.source("pr", x["number"]) for x in items
                         if watch_merges or any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
         return refs
+
+    async def merged_refs(self, since):
+        refs = []
+        page = 1
+        while True:
+            items = await self.api.request(f"/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+            if not isinstance(items, list):
+                raise ValueError("Native closed pull request list must be an array")
+            for item in items:
+                updated = timestamp_us(item.get("updated_at"))
+                if not updated:
+                    raise ValueError("Native closed pull request has no valid updated_at")
+                if updated < since:
+                    return refs
+                merged = timestamp_us(item.get("merged_at"))
+                if merged >= since:
+                    refs.append(self.source("pr", item["number"]))
+            if len(items) < 100:
+                return refs
+            page += 1
 
     async def change_evidence(self, ref, change):
         head = change["head"]

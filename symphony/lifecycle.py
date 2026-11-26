@@ -391,9 +391,9 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                                and task.stopped and obs.native_state == "merged"):
             return None
         task.observation = obs
-        if (task.ref.kind == TaskKind.REVIEW and not task.merge_cleanup and old
-                and old.native_state != "merged" and obs.native_state == "merged"
-                and obs.source_data.get("merge_cleanup_enabled") is True):
+        if (task.ref.kind == TaskKind.REVIEW and not task.merge_cleanup and obs.native_state == "merged"
+                and obs.source_data.get("merge_cleanup_enabled") is True
+                and (old and old.native_state != "merged" or obs.source_data.get("merge_cleanup_scan") is True)):
             task.merge_cleanup = "pending"
         if task.ref.kind == TaskKind.MEMBER:
             facts = obs.source_data.get("plan") or {}
