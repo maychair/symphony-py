@@ -1,12 +1,12 @@
 # Symphony 的任务模型、状态机与平台接口
 
-设计基线为 `maychair/symphony-py` 的 `7ab0086`。同一种任务在本地、GitLab 和 GitHub 上遵循相同的业务规则。接入新平台时实现平台接口，增加任务类型时定义它的启动条件、交付证据和回调。
+设计基线为 `maychair/symphony-py` 的 `7ab0086`。Symphony 定义任务、维护状态机并注册任务管理平台。GitLab、本地文件和 GitHub 分别继承同一个 `TaskPlatform` 基类。每个平台自己监听来源变化，向 Symphony 提交任务事件，并为任务状态提供回调。增加任务类型时定义业务规则，接入新平台时实现基类并注册实例。
 
 当前 fork 只有 GitLab Issue 轮询。`Issue` 强制包含 `iid`，命令行直接构造 `GitLabClient`，调度器按标签派工，worker 正常退出后还会安排续跑。这几个位置是后续开发的入口。[现有模型](../../../symphony/models.py) · [命令行](../../../symphony/cli.py) · [调度器](../../../symphony/orchestrator.py)
 
 ### 生产兼容基线（2026-11-26）
 
-北京时间 10:22 核对时，`maychair/symphony` 远端 `main` 为 `842caa8`。生产 `/api/v1/state` 返回的 `source_sha256` 为 `f2c163dc4fc851948f10b6f8f89f0862a3e1812d37c9a4fda9d2fa826137d1e4`，与其直接后继提交 `64208c8` 的构建输入一致。该提交修复了移除就绪标签后的恢复。以下迁移验收包含这项修复，Python 接口与 SQLite 存储是设计目标。
+北京时间 10:22 核对时，`maychair/symphony` 远端 `main` 为 `842caa8`。生产 `/api/v1/state` 返回的 `source_sha256` 为 `f2c163dc4fc851948f10b6f8f89f0862a3e1812d37c9a4fda9d2fa826137d1e4`，与其直接后继提交 `64208c8` 的构建输入一致。该提交修复了移除就绪标签后的恢复。以下迁移验收包含这项修复，平台基类、本地文件平台和 SQLite 调度日志是 Python 设计目标。
 
 | 当时生效的配置 | 迁移时要保持的行为 |
 | --- | --- |
@@ -22,9 +22,10 @@
 
 | 对象 | 必要信息 | 用途 |
 | --- | --- | --- |
-| `SourceRef` 来源 | 平台、实例、项目的稳定 ID、原生对象类型、原生对象键 | 精确读回对象。GitLab 可用项目 ID 和 IID，GitHub 可用仓库 ID 和编号，本地可用任务库 UUID 和对象 UUID。标题、URL 和目录名仅用于展示。 |
+| `SourceRef` 来源 | 注册的平台实例 ID、来源范围的稳定 ID、原生对象类型、原生对象键 | 精确读回对象并找到负责回调的实例。GitLab 用项目 ID 和 IID，GitHub 用仓库 ID 和编号，本地用已注册的任务目录 ID 和文件内稳定的任务 ID。路径仅用于定位文件，改名沿用原任务。 |
 | `Task` 任务 | `key = (source_ref, task_kind)`、目标、约定版本、依赖、业务阶段、结论、限制集合、任务版本 | 区分普通 Issue 工作、独立 Review、父计划和计划成员。普通工作的研究、开发、混合类型属于验收约定。负责人、任务类型标签或 head 的变化都能追溯到原任务。 |
 | `Observation` 来源事实 | 正文版本、原生开闭、指派、带操作者与版本时间的标签和评论、交付物引用 | 工作流据此判断能否开工、恢复或验收。Review 另固定 base、head、目标分支和工作流指令摘要，签名代发的评论分别保留原生发布者和获授权人。 |
+| `TaskEvent` 任务事件 | 来源引用、事件 ID、来源版本与证据引用、事件种类和内容，来源可验证时附操作者与发生顺序 | 平台把标签增删、评论回复或文件编辑翻译成任务能理解的事实。例如回复事件包含所答问题和答复版本，是否可以恢复由状态机判断。 |
 | `Attempt` 一次执行 | 轮次、角色及代次、固定输入、执行所有者、工作区、后端与主机、thread/turn、预算消耗和停止凭证 | 一个任务可保留多轮历史，同时至多一位有效执行所有者。开发者和独立验证者分代执行。停止事实与业务结论分开记录。 |
 | 交付与限制 | 各验收项对应的 MR 版本或报告摘要、检查凭证、清单版本，以及限制的原因、作用范围、来源和解除记录 | 暂停、问题、依赖、预算与授权撤回都能独立存在。一次回复只改变它所回答的事项。业务结论、原生关闭、原生停止、资源归还分别可查。 |
 
@@ -32,7 +33,28 @@
 
 ## 2. 再定义状态机
 
-核心接口是纯函数 `advance(task, event, workflow) -> (next_task, effects)`。同一任务版本、同一事件和同一工作流版本产生同一决定。回调在状态决定落盘后执行，其结果以带任务键、轮次和凭证的事件返回。例如，本地用户批准开工、GitLab 或 GitHub 用户加就绪标签，经来源回读与工作流核验，都生成同一种 `Authorized(task_key, evidence_ref)` 事件。
+核心接口是纯函数 `advance(task, event, workflow) -> Transition | None`。工作流依据事件证据、约定和已有任务状态判断是否转移。`Transition` 记录变更前后的任务、变化字段和触发事件。阶段、阻塞项、交付证据和执行所有权都属于任务状态。没有有效变化时返回 `None`，只确认事件已消费。
+
+Symphony 用转换后的任务阶段查找所属平台注册的回调，再用前后状态的差异匹配其触发条件。匹配到的回调和新任务版本在同一事务登记，提交后才执行。结果携带操作 ID 和凭证，作为新事件返回。比如答复解除了一个问题，但任务仍有人工暂停，状态机只更新阻塞项。只有取得执行权并进入或获准恢复 `running`，才触发对应的执行动作。
+
+```mermaid
+sequenceDiagram
+    participant P as 任务所属平台
+    participant S as Symphony
+    participant J as 调度日志
+    P->>S: 监听来源、回读事实并提交 TaskEvent
+    S->>S: 状态机计算 Transition
+    alt 任务状态发生变化
+        S->>J: 原子确认事件已消费、保存状态和待执行回调
+        J-->>S: 提交成功
+        opt 本次转换需要平台动作
+            S->>P: 调用该状态下匹配本次变化的回调
+            P-->>S: 返回执行凭证，作为新事件处理
+        end
+    else 任务状态相同
+        S->>J: 仅记录事件已消费
+    end
+```
 
 ```mermaid
 stateDiagram-v2
@@ -114,48 +136,85 @@ stateDiagram-v2
 2. 依赖边明确要求 `verified`、`delivered` 或 `published`。下游只消费该阶段可取回的固定产物，并记录消费者引用。合并改变提交时，验证实际交付版本及其与候选的关系。成员 Issue 的关闭时间不能替代这些证据。[依赖证据](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/docs/workflow-lifecycle.md#native-dependency-evidence)
 3. 父清单汇总全部成员及集成结果，人的验收只绑定该版清单。拒绝时按原验收项定位受影响的成员与消费者，对原 Issue 核对后重开，沿用剩余预算。归属不唯一时请求澄清。原生发布和重开使用持久化意图及回读。整条路径仍需真实平台验证。现版保留已有产物和所有者凭证，自动回收产物、自动接管失联的 Review 和对非 Git 候选执行受监督命令仍待开发。[父清单与局部返工](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/docs/workflow-lifecycle.md#parent-manifest-acceptance-and-scoped-rework) · [运行与恢复边界](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/docs/workflow-lifecycle.md#live-review-cancellation)
 
-## 3. 平台只实现同一份契约
+## 3. 平台基类、监听与状态回调
 
-以下是后续实现的接口草图。每个 `TaskPlatform` 实例绑定一个来源范围和身份。启动入口从配置建立注册表，调度器接收统一的任务事件。
+`TaskPlatform` 是所有任务管理平台共用的抽象基类。一个实例负责一个已配置的来源范围。它监听外部变化、读回任务所需的事实，并提供状态回调的具体实现。Symphony 持有平台注册表、任务和状态机。状态机只处理 `TaskEvent`，转换规则可以直接用于三个平台。
 
 ```python
-class TaskPlatform(Protocol):
-    async def discover(self, cursor: Cursor | None) -> Page[ChangeHint]: ...
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+
+EventSink = Callable[[Sequence[TaskEvent], Cursor | None], Awaitable[None]]
+
+
+@dataclass(frozen=True)
+class StateCallback:
+    name: str
+    matches: Callable[[Transition], bool]
+    run: Callable[[CallbackInvocation], Awaitable[Receipt]]
+
+
+class TaskPlatform(ABC):
+    platform_id: str
+
+    @abstractmethod
+    async def listen(self, cursor: Cursor | None, emit: EventSink) -> None: ...
+
+    @abstractmethod
     async def read(self, ref: SourceRef) -> Observation: ...
-    async def apply(self, ref: SourceRef, action: PlatformAction,
-                    operation_id: str) -> Receipt: ...
-    async def readback(self, ref: SourceRef, expected: ExpectedEffect) -> Readback: ...
+
+    @abstractmethod
+    def state_callbacks(self) -> Mapping[TaskPhase, Sequence[StateCallback]]: ...
+
+    @abstractmethod
+    async def readback(self, call: CallbackInvocation) -> Readback: ...
 ```
 
-- `discover` 用于启用发现扫描的范围，支持分页和续读。事件模式走 `ChangeHint → read(ref)`，轮询模式把发现结果送入同一个决定入口。已记录的任务、待处理提示及配置的计划根在重启时核对。事件模式中从未记录的新对象需由原生投递或重放唤醒。
-- `read` 返回规范化事实，包含作出决定所需的评论、决策历史或原生证据引用。分别报告暂时不可读、权限不足和确认对象消失。读取失败时保留已知状态。若一个平台无法证明标签操作者或相邻事件的顺序，版本化工作流要求显式绑定版本的决定，调度器只消费经核对的语义事件。
-- `apply` 承接获授权的评论、状态和关闭操作。`readback` 区分已匹配、确定未生效、仍未知，凭证包含原生对象、评论或状态版本。独立 Review 的最终评论由 Agent 工作流发布，引擎只回读该结果。引擎自己发送的缺证据通知有独立的操作 ID 和回读凭证。工作流启用前核对该平台声明的能力，例如 Issue 评论、独立 Review、关闭对象。
-- 运行环境通过 `start_attempt`、`resume_attempt`、`stop_attempt` 和 `release_workspace` 接收回调。平台负责原生读写，执行器负责 Codex 和工作区，任务工作流负责解释证据。三者通过状态机交换事件。
+**注册。** 启动入口按配置创建具体子类，调用 `symphony.register_platform(instance)`。例如同一服务可以同时注册以下实例。
 
-| 平台实现 | 发现和定向读取 | 原生操作及凭证 |
+```python
+symphony.register_platform(GitLabPlatform(gitlab_project))
+symphony.register_platform(LocalFilePlatform(task_directory))
+symphony.register_platform(GitHubPlatform(github_repository))
+```
+
+注册时核对实例 ID、来源范围是否唯一，以及所启用工作流需要的平台回调是否齐备。启动后，每个实例从自己的游标运行 `listen`，关闭时停止监听并保留已接收的工作。入站的 `emit` 绑定该实例的来源范围，出站回调按任务的 `SourceRef` 找回同一实例。新增平台的改动集中在子类和启动注册处。
+
+**监听。** webhook、轮询或文件通知由平台自己接收。平台定位对象，调用 `read` 取得来源版本和决策证据，再把统一事件交给 `emit`。例如就绪标签增删分别产生 `ReadinessChanged(true/false)`，针对某个问题的回复产生 `ReplyRecorded`。事件描述发生了什么，是否构成授权、能否解除限制由工作流判断。`emit(events, next_cursor)` 在本批事件和该实例的下一游标一同落盘后返回，无游标的投递传 `None`。需快速应答的 webhook 先保存原生提示，再异步读取并投递事件。已记录对象和未处理提示可按引用重新核对。暂时读取失败时保留待办与已知状态。
+
+**回调。** 每个平台按任务阶段提供 `StateCallback` 列表。每项的 `name` 在该实例和阶段内唯一且跨重启稳定，`matches` 只检查转换的前后值，`run` 执行平台操作。比如在 `running` 注册 `sync_status`，进入该阶段时 GitLab 更新引擎标签，本地文件平台写入状态输出。在 `waiting_input` 注册 `request_input`，仅当工作流新增了需要通知的问题时调用。在同一阶段处理旧问题时，其他暂停仍生效。重复观察同一状态不登记新回调。`CallbackInvocation` 包含已提交的转换、动作目标和稳定的 `operation_id`。涉及关闭、发布等操作时，回调沿用该转换记录的业务授权。
+
+`start_attempt`、`resume_attempt`、`stop_attempt`、`release_workspace` 由共用执行器处理。一次已提交的转换可以分别要求执行器启动一轮工作、要求所属平台同步状态，两项动作各有一个归属和回执。独立 Review 的最终评论仍由已获授权的 Agent 工作流发布，平台回读其结果。缺证据通知有独立的状态回调。`readback` 区分已匹配、确定未生效和结果未知。
+
+| 具体子类 | 它监听什么、如何形成事件 | 它如何执行状态回调 |
 | --- | --- | --- |
-| 本地 | 建议使用独立的 SQLite 任务库。CLI 或本地界面创建对象并记录操作者，按递增的变更序号补读，按 UUID 取任务、评论和交付物引用。 | 就绪、回复、验收、关闭、Review 结果均有可读记录。写入与操作 ID 在一个事务内提交，凭证带本地对象 ID 和版本。 |
-| GitLab | 延续 Issue 轮询，增加 Issue、Note、MR 投递。按实例、项目 ID、IID 和对象类型读回 Issue 或 MR、指派、标签事件及讨论。 | 通过绑定仓库身份的受保护 `glab` 执行，身份核验失败即停止该操作。Issue 关闭和 MR 评论分别回读，结果绑定原生对象或 note 链接。[GitLab 事件](https://docs.gitlab.com/user/project/integrations/webhook_events/) |
-| GitHub | 将 Issue、PR、评论和 Review 事件转换为提示，通过仓库 ID 和编号读回。区分普通 Issue 评论与 PR 评论，保留原生 reviewer 请求和 PR 版本。 | 通过配置的 GitHub 身份执行。关闭 Issue 回读其状态，Review 回读支持的评论或 Review 链接。[GitHub 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads) |
+| `GitLabPlatform` | 按仓库接收 Issue、Note 和 MR webhook，或使用已有轮询。按原生对象及标签事件、评论版本读回，保留操作者和可证明的顺序。 | 按仓库绑定身份通过受保护的 `glab` 同步引擎标签、发布问题或按授权关闭当前 Issue，回读标签、note 或关闭凭证。[GitLab 事件](https://docs.gitlab.com/user/project/integrations/webhook_events/) |
+| `LocalFilePlatform` | 监听注册目录中任务文件的创建、修改和改名。按文件内任务 ID 读回就绪声明、问题回复、验收决定或交付物版本，转换为与远端相同的事件。用户可直接编辑文件。 | 把引擎状态、待答问题或交付回执写入该任务独立的输出文件，采用原子替换并回读任务 ID、操作 ID 与版本。用户编写的任务内容保留在输入文件。 |
+| `GitHubPlatform` | 监听 Issue、PR、评论、Review，或按配置轮询。按仓库 ID 与编号读回，保留 reviewer 请求、PR 版本及原生事件证据。 | 通过配置的 GitHub 身份更新相应对象、提问或按授权关闭，回读状态、评论或 Review 链接。[GitHub 事件](https://docs.github.com/en/webhooks/webhook-events-and-payloads) |
 
-本 fork 已有的 GitLab Issue 读取迁入 GitLab 实现。现版 Elixir 还注册了 Linear、Jira、Asana 和内存 tracker。迁移时沿用同一接口，分别映射各自的任务 ID、状态、评论和操作。内存实现可供临时使用。旧规格中描述的 Beads 扩展未列入现版适配器注册表。上表的 SQLite 是 Python 方案新增的本地持久任务来源。[现版 tracker 注册表](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/lib/symphony_elixir/tracker.ex)
+以等待答复为例，GitLab 平台读回 Issue 的新评论，本地文件平台读回针对同一问题的答复字段。两者都发出带问题 ID 和答复版本的 `ReplyRecorded`。同一份工作流检查答复人和剩余阻塞项。符合恢复条件时，所属平台收到同步状态的回调，共用执行器收到恢复动作。核心规则里只出现问题、答复和执行权。
+
+文件系统通知只负责唤醒本地平台。相同内容连续保存、编辑器临时文件和引擎输出回写都不会产生新的用户决定。改名保留原任务 ID，重启时按目录补读。普通编辑与最近确认的内容比较，需逐次消费的决定按稳定的决定 ID 区分，允许用户合法地把内容改回旧值。涉及授权先后次序时，使用文件中可核对的决定记录。单次快照及文件修改时间只证明当前可见的版本。工作流要求验证操作者时，使用该来源配置的身份凭证。GitLab、GitHub 同样保留各自可核实的事件历史。
+
+现版 Elixir 还注册了 Linear、Jira、Asana 和内存 tracker，后续按相同基类接入。旧规格中的 Beads 扩展未列入现版适配器注册表。本地文件是 Python 方案的持久任务来源。[现版 tracker 注册表](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/lib/symphony_elixir/tracker.ex)
 
 ### 仓库路由与事件
 
 服务启动入口读取 `SERVICE.md` 的 `repositories` 清单，为每个仓库装配独立的 Workflow 缓存、平台身份、队列、并发额度、Review 监听器、工作区和日志目录。仓库内的 Issue、Review 和已配置的计划成员共用容量。原生范围与存储目录需能唯一归属。工作流内容更新失败时继续使用最后一次有效配置，更改仓库成员、身份环境、存储范围或事件模式通过重启生效。聚合接口用 `?repository=ID` 定位仓库，归属不唯一时返回明确错误。[多仓执行](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/README.md#multiple-repositories-in-one-service)
 
-保留 `POST /api/v1/webhooks/gitlab`。原生范围和密钥校验通过后，Issue 与 Issue Note 路由到 Issue 工作流，MR 与 MR Note 路由到 Review，合并事件还能唤醒绑定的交付或清理。将目标持久化后再应答，事件模式只回读点名的对象和已记录依赖。现版 Issue/Review 读取失败按配置周期最多重试三次，保留提示供新事件或重启重放。计划成员结果及跨仓事件也能精确唤醒相应计划。空闲监听和 worker 看门狗都避免全库扫描。[事件路由与重放](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/README.md#gitlab-webhook-routing)
+保留 `POST /api/v1/webhooks/gitlab`。公共 HTTP 入口将请求交给已注册范围的 GitLab 平台实例。该实例校验项目和密钥，持久化目标后应答，再把 Issue、Issue Note、MR 和 MR Note 转成相应任务事件。合并事实还能唤醒已绑定的交付或资源归还。事件模式只回读点名的对象和已记录依赖。现版 Issue/Review 读取失败按配置周期最多重试三次，保留提示供新事件或重启重放。计划成员结果及跨仓事件也能精确唤醒相应计划。空闲监听和 worker 看门狗都避免全库扫描。[事件路由与重放](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/README.md#gitlab-webhook-routing)
 
 GitLab 身份由受保护入口按仓库绑定。人授权、引擎写状态、可选受托代发是不同权限。平台原生工具采用宿主凭据，Codex 新建与恢复会话均隔离 tracker 凭据环境，沿用配置的 sandbox、审批和工具范围。创建原生 Issue、推送交付、批准和合并分别经过项目既有入口和授权。上述限制同样适用于本地任务引用的远端仓库。[原生工具与身份边界](https://github.com/maychair/symphony/blob/842caa8f838bce3e164536b5bad36107bd6a4564/elixir/docs/repository-issues.md)
 
 ## 4. 重复投递、并发和重启
 
-建议用 SQLite 持久化任务状态、执行所有者、已消费事件、待执行回调及其凭证。本地任务库提供面向用户的来源事实，调度日志保存 Symphony 的决定，两者职责独立。
+SQLite 用作调度日志，保存任务状态、执行所有者、接收与消费的事件、待执行回调及凭证。本地用户编辑的任务事实保存在已注册目录，远端任务事实由相应平台回读。
 
-1. 收到提示后原生回读。按平台、来源范围和投递 ID 识别重复投递。同一变化也可能被轮询发现，业务去重还要核对任务、适用输入与证据。游标在相应提示持久化后推进。
-2. 在一个事务内校验任务版本、应用状态转移并登记待执行回调。每项操作有唯一持久化的 `operation_id`，同一意图的重试沿用该 ID。任务键上的所有权约束防止两个 worker 同时开工。回调带轮次与所有者，旧 worker 的迟到结果不能覆盖新一轮。
-3. 回调成功后保存原生凭证。发布超时或进程在响应前退出时，先按稳定标记或原生凭证回读，结果未知就保留待核对记录。重复 webhook 和重启均走同一路径。已确认的历史凭证用于审计，后续调度仍检查当前来源事实。
-4. 重启时恢复待执行回调，核对原会话、工作区归属和停止凭证，再决定接续、重试或收尾。迁入现网时需要识别现有 Issue 执行记录和 Review 日志，按仓库交接唯一执行所有者。
+1. 平台按实例、来源对象和原生变更标识去重。webhook、轮询或重启可能发现同一次变化，状态机还要核对任务当前版本和证据。相应提示或事件持久化后才推进监听游标。
+2. 在一个事务内校验任务版本、标记事件已消费，并为有效转换保存新状态和待执行回调。版本竞争时基于最新状态重算。每个逻辑动作以任务键、转换版本、处理者、动作和目标确定唯一的 `operation_id`。回调的重试沿用原 ID，迟到的旧轮回执只核对原操作。
+3. 调度器只派发已提交的回调。执行前核对动作是否仍适用及执行所有权。发布结果不明时，先用原操作 ID、稳定标记或原生引用回读。已匹配则补记凭证，仍未知则保留待核对。平台将自己写入的状态标签或输出文件识别为回执，同一批通知中人的修改照常处理。引擎标签漂移时按已提交状态修复显示，独立 Review 标记的变动继续按第 2.2 节判定。
+4. 重启时恢复各实例的监听和待执行回调，核对原会话、工作区归属和停止凭证，再决定接续、重试或收尾。待办仍绑定原平台实例。迁入现网时识别现有 Issue 执行记录和 Review 日志，按仓库交接唯一执行所有者。
 
 ### 执行、预算与资源回调
 
@@ -177,11 +236,15 @@ GitLab 身份由受保护入口按仓库绑定。人授权、引擎写状态、�
 
 ## 6. 后续开发的交付边界
 
-先把现有 GitLab 轮询接到 `TaskPlatform`，让本地对象和 GitLab Issue 走通同一个 `pending → ready → running` 入口。保留 `tracker.kind: gitlab`、原模板的 `issue` 变量和状态查询入口。迁移生产时先验 Review 单通道，再验版本化 Issue 从授权到收尾、GitHub Issue 轮询和多仓共存。跨仓父计划、其他 tracker 和可选后端分别声明能力，通过相应场景后启用。
+先把现有 GitLab 轮询封装进 `GitLabPlatform.listen`，与 `LocalFilePlatform` 一起注册。两者经同一状态机走通 `pending → ready → running`，再注册 `GitHubPlatform`。保留 `tracker.kind: gitlab`、原模板的 `issue` 变量和状态查询入口。迁移生产时先验 Review 单通道，再验版本化 Issue 从授权到收尾、GitHub Issue 轮询和多仓共存。跨仓父计划、其他 tracker 和可选后端分别声明能力，通过相应场景后启用。
 
 | 核对场景 | 应观察到的结果 |
 | --- | --- |
 | 本地任务、GitLab Issue、GitHub Issue 获得等价授权，同一提示重复到达 | 相同的状态转移，每个任务只有一个有效执行 |
+| 已注册的 GitLab 和本地任务分别通过 Issue 评论、任务文件回复同一个待答问题 | 相同的 `ReplyRecorded` 语义和状态转换。回调各自送回来源实例，只有满足恢复条件的任务才触发一次恢复动作 |
+| 编辑器以改名方式保存文件、重复保存相同内容，随后收到平台自身的输出写入通知 | 原任务 ID 保持稳定，只有有效输入变化可产生转换。重复通知及回写都不会新增业务回调 |
+| 状态事务提交前中断，或已提交但回调回执丢失后重启 | 前者可重放事件，只有提交后才能发出回调。后者按原操作 ID 找到所属平台，回读已有动作并记录结果 |
+| 再注册一个来源范围不同的同类平台，或一个实现同一基类的新平台 | 各实例独立监听，回调只路由到任务所属实例，任务定义和状态机规则可以原样使用 |
 | 同一 GitLab 项目中 Issue 和 MR 同号，或不同 GitHub 仓库的 Issue 同号 | 分别定位和持有工作区，评论与关闭指向正确对象 |
 | MR/PR 已有匹配标记，或发布后响应丢失再重启 | 原生回读已有评论，重复投递不增发。编辑或删除标记后按现有资格重新判断 |
 | 本机无可用或干净的 worktree，或审查确需对方补充项目证据 | 本机失败记录含仓库、MR、轮次和原因，初次、重试、重放旧记录均产生零条远端评论或讨论。真实缺证据的 GitLab 发布轮次保留一条指向负责人的状态讨论 |
