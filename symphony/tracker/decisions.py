@@ -253,6 +253,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
     owner_ready = ("symphony:ready" in labels and last_ready[2].get("action") == "add"
                    and str((last_ready[2].get("user") or {}).get("id")) == owner)
     issue_version = digest(body)
+    valid_draft = draft is not None and _current_authorization(
+        draft, issue_version, types, baseline, owner, "draft") is not None
 
     def usable_proposal(latest):
         if len(latest) != 1:
@@ -296,7 +298,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 decisions.append(Decision(action=LABELS[name], actor=str(raw_actor), ref=ref, at=at,
                                           contract=payload.get("contract") or "",
                                           data={**payload["data"], "_binding": note_ref(candidate)}))
-            elif (name == "symphony:ready" and str(raw_actor) == owner and draft and not baseline
+            elif (name == "symphony:ready" and str(raw_actor) == owner and valid_draft and not baseline
                   and ready_body_since and implicit_ready_since is not None and at >= implicit_ready_since
                   and (owner_ready and (at, raw_id) == last_ready[:2]
                        or ref == retained_agreement and (owner_ready or name not in labels))
@@ -347,7 +349,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
                                          data={"question": question["id"], "native_id": note["id"], "body": text}))
     proposal = None
-    if draft:
+    if valid_draft:
         if agreement and agreement.source_version == digest([draft, "issue-body"]):
             if draft not in summaries:
                 proposal = {"action": "summarize", "data": draft}
