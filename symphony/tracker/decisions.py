@@ -141,11 +141,21 @@ def _candidate(candidates: list, action: str, at: int) -> tuple | None:
     return (note, payload) if timestamp_us(note["created_at"]) == timestamp_us(note["updated_at"]) else None
 
 
+def ready_scope(history: list[dict], body_since: int) -> tuple[tuple[int, int], int]:
+    type_change = max(((timestamp_us(label.get("created_at")), label["id"]) for label in history
+                       if (label.get("label") or {}).get("name") in TYPE_LABELS
+                       and type(label.get("id")) is int), default=(0, 0))
+    # A comment and a type label from the same clock tick have no common
+    # ordering. A proposal must be strictly newer than the type change.
+    type_at = type_change[0]
+    return type_change, max(body_since, type_at + bool(type_at))
+
+
 def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
-                    implicit_ready_since: int = 0
+                    implicit_ready_since: int | None = 0
                     ) -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner)
@@ -197,10 +207,9 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             manifests.append((note, decision))
         else:
             decisions.append(decision)
-    last_type_change = max(((timestamp_us(label.get("created_at")), label["id"]) for label in history
-                            if (label.get("label") or {}).get("name") in TYPE_LABELS
-                            and type(label.get("id")) is int), default=(0, 0))
-    scope_since = max(ready_body_since, last_type_change[0])
+    last_type_change, scope_since = ready_scope(history, ready_body_since)
+    ready_candidates = [(note, payload) for note, payload in candidates
+                        if not (created := timestamp_us(note.get("created_at"))) or created >= scope_since]
     last_ready = max(((timestamp_us(label.get("created_at")), label["id"], label) for label in history
                       if (label.get("label") or {}).get("name") == "symphony:ready"
                       and type(label.get("id")) is int), default=(0, 0, {}), key=lambda row: row[:2])
@@ -230,10 +239,10 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 continue
             # Resolve the historical proposal before checking its revision. Otherwise
             # restoring older text can rebind the label to an older proposal.
-            bound = _candidate(candidates, LABELS[name], at)
+            applicable = ready_candidates if name == "symphony:ready" else candidates
+            bound = _candidate(applicable, LABELS[name], at)
             matching = bound and (name != "symphony:ready" or (
-                timestamp_us(bound[0].get("created_at")) >= scope_since
-                and bound[1]["data"].get("issue_version") == issue_version
+                bound[1]["data"].get("issue_version") == issue_version
                 and len(types) == 1 and bound[1]["data"].get("type") in tuple(types)))
             if matching:
                 candidate, payload = bound
@@ -241,12 +250,12 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                                           contract=payload.get("contract") or "",
                                           data={**payload["data"], "_binding": note_ref(candidate)}))
             elif (name == "symphony:ready" and str(raw_actor) == owner and draft and not baseline
-                  and ready_body_since and at >= implicit_ready_since
+                  and ready_body_since and implicit_ready_since is not None and at >= implicit_ready_since
                   and (owner_ready and (at, raw_id) == last_ready[:2]
                        or ref == retained_agreement and (owner_ready or name not in labels))
                   and not any(payload["action"] in {"authorize", "unknown"}
-                              and scope_since <= timestamp_us(note.get("created_at")) <= at
-                              and payload.get("data") != draft for note, payload in candidates)):
+                              and timestamp_us(note.get("created_at")) <= at
+                              and payload.get("data") != draft for note, payload in applicable)):
                 decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
                                           data={**draft, "_binding": "issue-body"}))
     agreement = None
