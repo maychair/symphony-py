@@ -1,0 +1,403 @@
+"""Pure task reducer. Source transports and effect implementations live elsewhere."""
+from __future__ import annotations
+
+from symphony.domain import (
+    Agreement, Attempt, Decision, Delivery, EventKind, NATIVE_EVENTS, Observation, Phase,
+    Policy, Restriction, Task, TaskEvent, TaskKind, Transition,
+)
+from symphony.plan import plan_phase
+
+
+def _hold(task: Task, key: str, kind: str, source: str, at: int, message: str = "",
+          criteria: list[str] | None = None) -> None:
+    current = task.restrictions.get(key)
+    if current and current.source == source and current.message == message:
+        return
+    task.restrictions[key] = Restriction(kind=kind, source=source, at=at, message=message, criteria=criteria or [])
+
+
+def _release(task: Task, key: str) -> None:
+    task.restrictions.pop(key, None)
+
+
+def _valid_manifest(contract: Agreement, data: dict) -> list[Delivery] | None:
+    if data.get("contract") != contract.ref or not isinstance(data.get("items"), list):
+        return None
+    try:
+        items = [Delivery.model_validate(item) for item in data["items"]]
+    except ValueError:
+        return None
+    declared = {x["id"]: x["kind"] for x in contract.deliverables}
+    if len(items) != len(declared) or {x.id: x.kind for x in items} != declared:
+        return None
+    if any(not x.version or not x.url or not x.criteria for x in items):
+        return None
+    if set(contract.criteria) != {c for item in items for c in item.criteria}:
+        return None
+    for declared_item in contract.deliverables:
+        if "criteria" in declared_item and set(next(x.criteria for x in items if x.id == declared_item["id"])) != set(declared_item["criteria"]):
+            return None
+    return items
+
+
+def _decision(task: Task, d: Decision, obs: Observation) -> None:
+    c = task.agreement
+    if c is None or d.contract != c.ref:
+        return
+    actor, data = d.actor, d.data
+    if d.action == "reply":
+        q = task.question
+        if (q and q.get("kind") != "review" and obs.assignees == [actor]
+                and q.get("notice_ref") and (d.at, data.get("native_id", 0)) > (q["at"], q.get("native_id", 0))
+                and data.get("question") == q["id"]):
+            task.question = None
+            _release(task, "question")
+        return
+    if d.action == "manifest" and actor in {c.authorizer, c.acceptor, obs.source_data.get("publisher")}:
+        items = _valid_manifest(c, data)
+        if items is not None:
+            task.manifest = items
+            task.manifest_ref = d.ref
+            task.accepted_ref = task.acceptance_source = ""
+            _release(task, "delivery_changed")
+            task.question = task.intermediate = None
+            _release(task, "question")
+        return
+    if d.action == "accept" and actor == c.acceptor and task.manifest_ref and data.get("manifest") == task.manifest_ref:
+        task.accepted_ref, task.acceptance_source = task.manifest_ref, d.ref
+        return
+    if d.action == "rework" and actor in {c.acceptor, *c.reviewers}:
+        criteria = data.get("criteria")
+        if not isinstance(criteria, list) or not criteria or not set(criteria).issubset(c.criteria) or data.get("changes") != []:
+            _hold(task, "scope", "decision", d.ref, d.at, "Rework requires existing acceptance criteria")
+            return
+        task.manifest_ref = task.accepted_ref = task.acceptance_source = ""
+        task.manifest = []
+        task.question = None
+        _release(task, "question")
+        if task.stopped:
+            task.incident = task.last_error = ""
+        return
+    if actor != c.authorizer:
+        return
+    if d.action in {"pause", "restrict"}:
+        ident = data.get("restriction") or d.ref
+        if not isinstance(ident, str):
+            return
+        scope = data.get("scope", [])
+        if not isinstance(scope, list) or not all(isinstance(x, str) and x in c.criteria for x in scope):
+            scope = []
+        _hold(task, ident, "pause" if d.action == "pause" else "decision", d.ref, d.at,
+              str(data.get("reason", "")), [] if d.action == "pause" else scope)
+    elif d.action in {"release", "resume"}:
+        keys = data.get("restrictions", [])
+        if not isinstance(keys, list):
+            return
+        if data.get("release_earlier_pauses"):
+            keys = keys + [k for k, r in task.restrictions.items() if r.kind == "pause"]
+        for key in keys:
+            if not isinstance(key, str):
+                continue
+            rest = task.restrictions.get(key)
+            if rest and d.at > rest.at and (key != "external_routing" or obs.routed):
+                _release(task, key)
+                if key == "question":
+                    task.question = None
+        if task.stopped and task.incident and "incident" in keys and d.at > int(task.incident.rpartition("@")[2] or 0) * 1000:
+            task.incident = task.last_error = ""
+    elif d.action == "budget" and type(data.get("add_ms")) is int and data["add_ms"] > 0:
+        task.budget_ms += data["add_ms"]
+    elif d.action == "cancel" and isinstance(data.get("reason"), str) and data["reason"].strip():
+        task.cancelled_ref = d.ref
+
+
+def _issue_observed(task: Task, obs: Observation, old: Observation | None, policy: Policy, at: int) -> None:
+    if old and old.closed_at and not obs.closed_at:
+        _hold(task, "reopen", "decision", old.closed_at, at, "Confirm reopened task")
+    if policy.versioned:
+        new = obs.agreement
+        if new and new != task.agreement:
+            previous = task.agreement
+            if previous is None or previous.authorizer == new.authorizer:
+                task.agreement = new
+                if previous is None and not task.started and new.budget_ms:
+                    task.budget_ms = new.budget_ms
+                task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
+                task.manifest = []
+        if new is None or new != task.agreement:
+            _hold(task, "agreement", "decision", obs.source.key, at, "Confirm the current task agreement")
+        else:
+            _release(task, "agreement")
+        if task.started:
+            removal = obs.routing_removal
+            if removal and removal.ref != task.last_removal:
+                task.last_removal = removal.ref
+                _hold(task, "external_routing", "decision", removal.ref, removal.at,
+                      "Release external_routing under the current agreement")
+            elif not obs.routed and "external_routing" not in task.restrictions:
+                _hold(task, "external_routing", "decision", f"observed:{at}", at * 1000,
+                      "Release external_routing under the current agreement")
+        if new and new == task.agreement:
+            known = set(task.consumed)
+            for d in sorted(obs.decisions, key=lambda x: (x.at, x.ref)):
+                if d.ref not in known:
+                    _decision(task, d, obs)
+                    task.consumed.append(d.ref)
+                    known.add(d.ref)
+            declared = {str(x["id"]): x for x in new.dependencies}
+            for key in list(task.restrictions):
+                if key.startswith("dependency:") and key[11:] not in declared:
+                    _release(task, key)
+            for key, dep in declared.items():
+                if key in obs.dependencies_met:
+                    _release(task, "dependency:" + key)
+                else:
+                    _hold(task, "dependency:" + key, "dependency", new.ref, at,
+                          criteria=dep.get("scope", []))
+        refs = {d.ref for d in obs.decisions}
+        if task.manifest_ref and task.manifest_ref not in refs:
+            _hold(task, "manifest_source", "decision", task.manifest_ref, at, "Verify changed delivery manifest")
+        else:
+            _release(task, "manifest_source")
+        if task.acceptance_source and task.acceptance_source not in refs:
+            task.accepted_ref = task.acceptance_source = ""
+        if task.cancelled_ref and task.cancelled_ref not in refs:
+            _hold(task, "cancel_source", "decision", task.cancelled_ref, at)
+        else:
+            _release(task, "cancel_source")
+    if task.intermediate:
+        url = task.intermediate.get("url")
+        if (task.intermediate.get("continue_after") == "merged" and url in obs.delivered
+                and obs.versions.get(url) == task.intermediate.get("version")):
+            task.intermediate = None
+            task.question = None
+            _release(task, "question")
+    if task.manifest:
+        if old and old != obs and task.manifest_ref and any(
+                old.versions.get(item.url) == item.version and obs.versions.get(item.url) != item.version for item in task.manifest):
+            _hold(task, "delivery_changed", "decision", task.manifest_ref, at * 1000, "Confirm a new manifest for the changed delivery")
+            task.accepted_ref = task.acceptance_source = ""
+        task.delivery_ready = all(
+            obs.artifact_kinds.get(item.url) == item.kind and obs.versions.get(item.url) == item.version and item.url in obs.delivered
+            and (item.kind == "report" or (item.checks and item.review))
+            for item in task.manifest
+        )
+    else:
+        task.delivery_ready = False
+
+
+def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
+    obs = task.observation
+    if not obs:
+        return Phase.PENDING
+    contract = task.agreement
+    owner_ok = not policy.assignee or obs.assignees == [policy.assignee] or (
+        len(obs.assignees) == 1 and obs.source_data.get("owner_login") == policy.assignee)
+    if task.started and not owner_ok:
+        _hold(task, "owner", "decision", obs.source.key, at)
+    else:
+        _release(task, "owner")
+    if task.started and task.used_ms >= task.budget_ms:
+        _hold(task, "budget", "budget", "budget", at, "Execution budget exhausted")
+    else:
+        _release(task, "budget")
+    if contract and contract.deadline is not None and at >= contract.deadline:
+        _hold(task, "deadline", "decision", contract.ref, at)
+    if obs.closed_at and task.stopped and task.attempt and policy.issue_cleanup and task.cleanup_done != obs.closed_at:
+        task.cleanup_due = obs.closed_at
+    else:
+        task.cleanup_due = ""
+    closed = obs.native_state == "closed"
+    valid = owner_ok and not any(k in task.restrictions for k in (
+        "agreement", "reopen", "manifest_source", "cancel_source", "conclusion_conflict"))
+    merged = bool(contract and contract.acceptance_mode == "merge" and len(task.manifest) == 1
+                  and task.manifest[0].kind == "mr")
+    accepted = task.delivery_ready and (merged or (task.accepted_ref and task.accepted_ref == task.manifest_ref))
+    accepted = accepted and all(r.kind in {"pause", "budget", "review", "acceptance"} for r in task.restrictions.values())
+    if valid and task.cancelled_ref and accepted:
+        _hold(task, "conclusion_conflict", "decision", task.cancelled_ref, at)
+        return Phase.WAITING_INPUT
+    if valid and (task.cancelled_ref or accepted):
+        if closed and task.stopped:
+            return Phase.CANCELLED if task.cancelled_ref else Phase.COMPLETED
+        return Phase.FINALIZING
+    if closed:
+        if not policy.versioned:
+            return Phase.COMPLETED if task.stopped else Phase.FINALIZING
+        return Phase.WAITING_INPUT
+    if task.incident:
+        return Phase.FAILED if task.stopped else Phase.FINALIZING
+    if task.stopped and task.retry_at > at:
+        return Phase.WAITING_CONDITION
+    if not policy.issue_enabled or not owner_ok or not obs.routed:
+        return Phase.WAITING_INPUT if task.started else Phase.PENDING
+    restrictions = list(task.restrictions.values())
+    human = any(not r.criteria and r.kind != "dependency" for r in restrictions)
+    if human:
+        return Phase.WAITING_INPUT if task.started or task.question else Phase.PENDING
+    blocked = {c for r in restrictions for c in r.criteria}
+    if (task.intermediate or any(not r.criteria and r.kind == "dependency" for r in restrictions)
+            or (contract and set(contract.criteria).issubset(blocked))):
+        return Phase.WAITING_CONDITION
+    if task.manifest:
+        return Phase.AWAITING_ACCEPTANCE if task.delivery_ready else Phase.WAITING_CONDITION
+    if task.question:
+        return Phase.WAITING_INPUT
+    return Phase.READY if task.stopped else Phase.RUNNING
+
+
+def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) -> Phase:
+    obs = task.observation
+    if not obs:
+        return Phase.PENDING
+    changed = bool(old and (old.review_revision != obs.review_revision or not old.assigned_review and obs.assigned_review))
+    marker_removed = bool(old and old.marked_comments and not obs.marked_comments)
+    superseded = bool(task.attempt and task.attempt.input_version != obs.review_revision)
+    if (changed or marker_removed or superseded) and task.started:
+        if not task.stopped:
+            return Phase.FINALIZING
+        task.question = task.review_result = None
+        task.last_error = task.incident = task.review_url = ""
+    own_publication = task.publication and task.publication.get("kind") == "review" and not task.stopped
+    if obs.marked_comments and not (own_publication and not task.review_result):
+        task.review_url = next(iter(obs.marked_comments))
+        return Phase.COMPLETED if task.stopped else Phase.FINALIZING
+    eligible = (policy.review_enabled and obs.assigned_review and obs.native_state in {"open", "opened"}
+                and (not obs.prior_review or own_publication and obs.marked_comments))
+    if not eligible:
+        if not task.stopped:
+            return Phase.FINALIZING
+        return Phase.CANCELLED if task.started else Phase.PENDING
+    if task.incident or task.last_error:
+        return Phase.FAILED if task.stopped else Phase.FINALIZING
+    result = task.review_result
+    if result and task.stopped:
+        if result.get("status") == "completed":
+            if not policy.publish_results:
+                return Phase.COMPLETED
+            url, body = result.get("url", ""), result.get("body", "")
+            if url and body and obs.marked_comments.get(url) == body:
+                task.review_url = url
+                return Phase.COMPLETED
+            if task.phase != Phase.COMPLETED:
+                return Phase.FINALIZING
+        elif result.get("status") == "needs_input":
+            if result.get("missing") and not task.question:
+                task.question = {"id": task.attempt.id, "kind": "evidence", "at": at * 1000,
+                                 "missing": result["missing"], "confirmed": result.get("confirmed", [])}
+    if task.question:
+        return Phase.WAITING_INPUT
+    if result and not task.stopped:
+        return Phase.FINALIZING
+    return Phase.READY if task.stopped else Phase.RUNNING
+
+
+def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None:
+    if event.task != before.ref:
+        raise ValueError("event belongs to another task")
+    task = before.model_copy(deep=True)
+    task.budget_ms = task.budget_ms or policy.budget_ms
+    at = event.at
+    data = event.data
+    old = task.observation
+    attempt = task.attempt
+    if event.kind in NATIVE_EVENTS:
+        obs = Observation.model_validate(data)
+        if obs.source != task.ref.source:
+            raise ValueError("observation belongs to another source")
+        if obs == old:
+            return None
+        task.observation = obs
+        if task.ref.kind == TaskKind.MEMBER and not task.started:
+            task.budget_ms = (obs.source_data.get("plan") or {}).get("budget_ms") or task.budget_ms
+        if task.ref.kind == TaskKind.WORK:
+            _issue_observed(task, obs, old, policy, at)
+    elif event.kind == EventKind.CLAIM:
+        if before.phase != Phase.READY or not task.stopped or data.get("version") != before.version or not event.owner or not event.attempt_id:
+            return None
+        task.generation += 1
+        task.started = True
+        task.last_error = ""
+        task.retry_at = 0
+        task.publication = None
+        task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
+                               input_version=event.source_version, role=task.ref.kind.value,
+                               backend=policy.backend, host=data.get("host", policy.host))
+        if task.ref.kind == TaskKind.MEMBER:
+            task.attempt.role = task.observation.source_data["plan"]["role"]
+    elif event.kind == EventKind.CLOCK:
+        if task.clock_at == at:
+            return None
+    elif event.kind == EventKind.RECEIPT:
+        if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
+            task.cleanup_done = task.cleanup_due
+        elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
+            task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
+        else:
+            return None
+    else:
+        if not attempt or attempt.id != event.attempt_id or attempt.owner != event.owner or attempt.stopped:
+            return None
+        if event.kind == EventKind.ALLOCATING:
+            attempt.allocation_intent = True
+            attempt.workspace = data["workspace"]
+        elif event.kind == EventKind.SESSION:
+            if attempt.thread and data.get("thread") != attempt.thread:
+                return None
+            attempt.thread = data["thread"]
+            attempt.turn = data.get("turn", attempt.turn)
+            attempt.model = data.get("model", attempt.model)
+            attempt.effort = data.get("effort", attempt.effort)
+            if "tokens" in data:
+                attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}
+        elif event.kind == EventKind.HANDOFF:
+            task.question = {"id": data["id"], "kind": data["kind"], "message": data["message"], "at": at * 1000}
+            _hold(task, "question", "decision", data["id"], at * 1000, data["message"])
+            if data.get("continue_after") == "merged":
+                task.intermediate = {k: data[k] for k in ("url", "version", "continue_after")}
+        elif event.kind == EventKind.PUBLICATION:
+            task.publication = data
+        elif event.kind == EventKind.SUBMITTED:
+            attempt.submitted = data
+            if task.ref.kind == TaskKind.REVIEW:
+                task.review_result = data
+        elif event.kind == EventKind.UNCERTAIN:
+            task.incident = f"native_stop_unconfirmed@{at}"
+            task.last_error = str(data.get("reason", "Native execution state is unknown"))
+        elif event.kind == EventKind.ERROR:
+            attempt.error = str(data.get("reason", "Execution failed"))
+            task.last_error = attempt.error
+        elif event.kind == EventKind.STOPPED:
+            if not event.evidence:
+                return None
+            attempt.stopped = True
+            attempt.stop_evidence = event.evidence
+            if attempt.error:
+                task.failures += 1
+                if task.ref.kind == TaskKind.REVIEW or task.failures > 1 or not data.get("transient"):
+                    task.incident = f"execution_failed@{at}"
+                else:
+                    task.retry_at = at + policy.retry_backoff_ms
+            elif (task.ref.kind == TaskKind.WORK and not task.question and not task.manifest and before.phase == Phase.RUNNING
+                  and not data.get("scheduled_stop")):
+                task.last_error = "Execution stopped without a handoff or delivery"
+                task.incident = f"missing_handoff@{at}"
+    if at < task.clock_at and event.kind == EventKind.CLOCK:
+        _hold(task, "clock", "decision", "clock", task.clock_at, "Clock moved backwards")
+    if task.charging:
+        task.used_ms += max(0, at - task.clock_at)
+    task.clock_at = max(at, task.clock_at)
+    if task.ref.kind == TaskKind.REVIEW:
+        task.phase = _review_phase(task, old, policy, at)
+    elif task.ref.kind == TaskKind.WORK:
+        task.phase = _issue_phase(task, policy, at)
+    else:
+        task.phase = plan_phase(task)
+    task.charging = task.started and (not task.stopped or (
+        task.phase in {Phase.READY, Phase.WAITING_CONDITION} and not task.manifest and not task.intermediate))
+    changed = [name for name in type(task).model_fields if name not in {"version", "clock_at"}
+               and getattr(before, name) != getattr(task, name)]
+    if not changed:
+        return None
+    task.version += 1
+    return Transition(before=before, after=task, event=event, changed=changed)

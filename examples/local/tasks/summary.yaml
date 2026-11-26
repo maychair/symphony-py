@@ -1,0 +1,18 @@
+id: example-summary
+title: Write a short introduction to the local workflow
+assignee: local-owner
+todo: true
+ready: false
+agreement:
+  type: research
+  criteria: [summary]
+  deliverables:
+    - id: summary
+      kind: report
+  acceptor: local-owner
+  close_on_conclusion: true
+authorization:
+  id: confirm-1
+  agreement: a89f4966bcb60dcf1d828a515d708f70c3d4fba5dc2a3be3ad3872400e6e3756
+replies: []
+decisions: []

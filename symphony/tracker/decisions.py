@@ -1,0 +1,234 @@
+"""Convert native label history and versioned notes into source-bound decisions."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+from datetime import datetime
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from symphony.domain import Agreement, Decision, canonical, digest
+
+
+MARKER = "<!-- symphony-engine-notice -->"
+BLOCK = re.compile(r"(?:^|\n)<!-- symphony-(contract|candidate|workflow)\s+(\{.*?\})\s*-->", re.S)
+LABELS = {"symphony:ready": "authorize", "symphony:rework": "rework", "symphony:accept": "accept"}
+PAUSE = re.compile(r"(?:请)?暂停(?:这个任务|任务|执行)[。.!！]?|(?:please )?pause (?:this task|execution)[.!]?", re.I)
+RESUME = re.compile(r"(?:请)?(?:恢复|继续)(?:这个任务|任务|执行)[。.!！]?|(?:please )?resume (?:this task|execution)[.!]?", re.I)
+
+
+def timestamp_us(value) -> int:
+    if type(value) is int:
+        return max(0, value)
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return 0
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        return 0
+    return int(value.timestamp()) * 1_000_000 + value.microsecond
+
+
+def note_ref(note: dict) -> str:
+    fields = {k: note[k] for k in ("body", "created_at", "updated_at") if k in note}
+    fields["actor"] = (note.get("author") or {}).get("id")
+    return f"note:{note['id']}@{digest(fields)}"
+
+
+def trailer(kind: str, data: dict) -> str:
+    return f"<!-- symphony-{kind}\n{canonical(data)}\n-->"
+
+
+def parse_block(body: str, kinds: set[str], *, final: bool) -> tuple[str, dict] | None:
+    tags = sum(body.count("<!-- symphony-" + k) for k in kinds)
+    if not tags:
+        return None
+    matches = [m for m in BLOCK.finditer(body) if m[1] in kinds]
+    if tags == 1 and len(matches) == 1 and (not final or not body[matches[0].end():].strip()):
+        try:
+            payload = json.loads(matches[0][2])
+            if isinstance(payload, dict):
+                return matches[0][1], payload
+        except (ValueError, RecursionError):
+            pass
+    return "invalid", {}
+
+
+def checked_contract(body: str) -> dict | None:
+    block = parse_block(body, {"contract"}, final=False)
+    if block and block[0] == "contract":
+        data = dict(block[1])
+        checksum = data.pop("contract_sha", None)
+        if checksum == digest(data):
+            return {**data, "contract_sha": checksum, "issue_version": digest(body)}
+    return None
+
+
+def draft_contract(body: str, labels: list[str], owner: str) -> dict | None:
+    """Keep human-authored criteria intact; a draft never grants execution or closure."""
+    if "<!-- symphony-" in body:
+        return checked_contract(body)
+    kinds = {name.removeprefix("type:") for name in labels if name in {"type:development", "type:research", "type:mixed"}}
+    if len(kinds) != 1 or not body.strip() or not owner:
+        return None
+    criteria = [m.group(1).strip() for m in re.finditer(r"(?m)^\s*[-*]\s+\[[ xX]\]\s+(.+)$", body)]
+    if not criteria:
+        criteria = [body.strip()]
+    kind = kinds.pop()
+    outputs = {"development": [("code", "mr")], "research": [("report", "report")],
+               "mixed": [("code", "mr"), ("report", "report")]}[kind]
+    scope = {"type": kind, "criteria": list(dict.fromkeys(criteria)), "acceptor": owner,
+             "deliverables": [{"id": ident, "kind": typ} for ident, typ in outputs]}
+    return {**scope, "contract_sha": digest(scope), "issue_version": digest(body)}
+
+
+def verified_actor(note: dict, payload: dict, policy: dict, repository: str, issue: int, owner: str) -> str:
+    native_id = (note.get("author") or {}).get("id")
+    if type(native_id) is not int or native_id <= 0:
+        return ""
+    if "authority" not in payload:
+        return str(native_id)
+    authority = payload["authority"]
+    try:
+        grant = authority["grant"]
+        issued = grant["issued_at"]
+        created = timestamp_us(note["created_at"]) // 1_000_000
+        evidence = grant["evidence"]
+        request = evidence["request"]
+        decision = {k: v for k, v in payload.items() if k != "authority"}
+        if not (type(grant["schema"]) is int and grant["schema"] == 1 and owner
+                and grant["principal"] == owner == policy["principal"]
+                and grant["publisher"] == str(native_id) == str(policy["publisher"]) and str(native_id) != owner
+                and grant["repository"] == repository and type(grant["issue"]) is int and grant["issue"] == issue
+                and canonical(grant["decision"]) == canonical(decision)
+                and type(issued) is int and created and issued - 60 <= created <= issued + 300
+                and note["created_at"] == note["updated_at"]
+                and evidence["kind"] == "codex-user-request" and timestamp_us(evidence["at"])
+                and re.fullmatch(r"[0-9a-f-]{36}", evidence["session"]) and isinstance(request, str) and request
+                and hashlib.sha256(request.encode()).hexdigest() == evidence["request_sha256"]):
+            return ""
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(policy["public_key"], validate=True))
+        key.verify(base64.b64decode(authority["signature"], validate=True), canonical(grant).encode())
+        return owner
+    except (AttributeError, KeyError, TypeError, ValueError, InvalidSignature):
+        return ""
+
+
+def _candidate(candidates: list, action: str, at: int) -> tuple | None:
+    preceding = []
+    for note, payload in candidates:
+        if payload.get("action") not in (action, "unknown"):
+            continue
+        time = timestamp_us(note.get("created_at"))
+        updated = timestamp_us(note.get("updated_at"))
+        if (not time or not updated or type(note.get("id")) is not int
+                or type((note.get("author") or {}).get("id")) is not int or time == at):
+            return None
+        if time < at:
+            if time != updated or payload["action"] == "unknown":
+                return None
+            preceding.append((time, note, payload))
+    preceding.sort(key=lambda record: record[0])
+    if not preceding or (len(preceding) > 1 and preceding[-2][0] == preceding[-1][0]):
+        return None
+    return preceding[-1][1:]
+
+
+def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
+                    owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
+                    pins: dict | None = None) -> tuple[Agreement | None, list[Decision], Decision | None, dict]:
+    baseline = checked_contract(body)
+    types = {s[5:] for s in labels if s in {"type:research", "type:development", "type:mixed"}}
+    candidates, decisions, prose = [], [], []
+    signed = dict(pins or {})
+    removal = None
+    for note in sorted(notes, key=lambda n: n.get("id", 0)):
+        if note.get("system") or type(note.get("id")) is not int:
+            continue
+        text = note.get("body") or ""
+        block = parse_block(text, {"candidate", "workflow"}, final=True)
+        if block is None:
+            if text.strip() and text.rstrip().splitlines()[-1] != MARKER:
+                prose.append(note)
+            continue
+        kind, payload = block
+        action = payload.get("action")
+        data = payload.get("data")
+        if not isinstance(action, str) or not isinstance(data, dict):
+            candidates.append((note, {"action": "unknown"}))
+            continue
+        if kind == "candidate":
+            candidates.append((note, payload if action in {"authorize", "rework"} else {"action": "unknown"}))
+            continue
+        ref = note_ref(note)
+        if action == "manifest":
+            candidates.append((note, {"action": "accept", "contract": payload.get("contract"), "data": {"manifest": ref}}))
+        actor = verified_actor(note, payload, delegation, repo, number, owner)
+        at = timestamp_us(note.get("updated_at"))
+        if not actor or not at:
+            continue
+        if "authority" in payload:
+            grant = digest(payload["authority"]["grant"])
+            if signed.setdefault(grant, ref) != ref:
+                continue
+        decisions.append(Decision(action=action, ref=ref, actor=actor, at=at,
+                                  contract=payload.get("contract") or "", data=data))
+    for label in history:
+        raw_id = label.get("id")
+        raw_actor = (label.get("user") or {}).get("id")
+        name = (label.get("label") or {}).get("name")
+        when = label.get("created_at")
+        at = timestamp_us(when)
+        if not at or type(raw_id) is not int or type(raw_actor) is not int or not raw_actor or not raw_id:
+            continue
+        ref = f"label:{raw_id}@{raw_actor}@{when}"
+        if label.get("action") == "remove" and name == "symphony:ready":
+            if not removal or at > removal.at:
+                removal = Decision(action="withdraw_ready", actor=str(raw_actor), ref=ref, at=at)
+        elif label.get("action") == "add" and name in LABELS:
+            bound = _candidate(candidates, LABELS[name], at)
+            if bound:
+                candidate, payload = bound
+                decisions.append(Decision(action=LABELS[name], actor=str(raw_actor), ref=ref, at=at,
+                                          contract=payload.get("contract") or "",
+                                          data={**payload["data"], "_binding": note_ref(candidate)}))
+    agreement = None
+    authorized_at = 0
+    for d in sorted(decisions, key=lambda d: (d.at, d.ref)):
+        if d.actor != owner or d.action != "authorize":
+            continue
+        data = {k: v for k, v in d.data.items() if k != "_binding"}
+        if data.get("issue_version") != digest(body) or types != {data.get("type")}:
+            continue
+        if (baseline and data != baseline) or ("<!-- symphony-contract" in body and not baseline):
+            continue
+        schema = {k: v for k, v in data.items() if k not in {"issue_version", "contract_sha"}}
+        if data.get("contract_sha") != digest(schema):
+            continue
+        try:
+            agreement = Agreement(**schema, ref=d.ref, source_version=digest([data, d.data.get("_binding")]),
+                                  authorizer=d.actor)
+            authorized_at = d.at
+        except ValueError:
+            continue
+    relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
+    if agreement:
+        for note in prose:
+            actor = verified_actor(note, {}, {}, repo, number, owner)
+            at = timestamp_us(note.get("created_at"))
+            if actor != owner or at < authorized_at or not at or note.get("created_at") != note.get("updated_at"):
+                continue
+            text, ref = note["body"].strip(), note_ref(note)
+            if PAUSE.fullmatch(text):
+                relevant.append(Decision(ref=ref, action="pause", actor=actor, at=at, contract=agreement.ref))
+            elif RESUME.fullmatch(text):
+                relevant.append(Decision(ref=ref, action="resume", actor=actor, at=at, contract=agreement.ref,
+                                         data={"release_earlier_pauses": True}))
+            elif question and question.get("notice_ref") and (at, note["id"]) > (question["at"], question.get("native_id", 0)):
+                relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
+                                         data={"question": question["id"], "native_id": note["id"]}))
+    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed

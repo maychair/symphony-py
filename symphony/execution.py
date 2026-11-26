@@ -1,0 +1,576 @@
+"""Durable workspace ownership, role-specific worker sessions and verified resource return."""
+from __future__ import annotations
+
+import asyncio
+import fcntl
+import json
+import os
+import re
+import shlex
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+import jinja2
+
+from symphony.domain import EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.lifecycle import _valid_manifest
+from symphony.logging_ import get_logger
+from symphony.platform import invocation, now_ms
+from symphony.tracker.decisions import trailer
+from symphony.tracker.files import write_atomic
+from symphony.transports import CodexNative, OmpNative, ProtocolError
+
+log = get_logger(__name__)
+_GAP = re.compile(r"no available slot for project |no (?:clean )?available [\w.-]+ (?:worktree|pool) slot\b|"
+                  r"no (?:available|free|clean) worktree slots?\b|缺少可(?:领取|用)的干净(?:审查)?槽位|"
+                  r"worktree\s+名额已用满|slot-\d+ 有受保护的未提交改动，无法检出固定版本", re.I)
+
+
+def workspace_failure(result):
+    if result.get("failure_kind") == "worktree_acquire":
+        return str(result.get("reason") or "No clean workspace available")
+    if result.get("status") == "needs_input":
+        lines = [result.get("reason")]
+        for axis in (result.get("axes") or {}).values():
+            if isinstance(axis, dict) and isinstance(axis.get("gaps"), list):
+                lines.extend(axis["gaps"])
+        return next((s for s in lines if isinstance(s, str) and _GAP.search(s)), None)
+    return None
+
+
+def read_record(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+@contextmanager
+def file_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as file:
+        fcntl.flock(file, fcntl.LOCK_EX)
+        yield
+
+
+class WorkspacePool:
+    def __init__(self, root, limit):
+        self.root = Path(root).expanduser().resolve()
+        self.limit = limit
+        self.ledger = self.root / ".symphony-ownership"
+
+    def lease_path(self, task):
+        return self.ledger / (task.ref.key + ".json")
+
+    def acquire(self, task, previous):
+        with file_lock(self.ledger / "lock"):
+            path = self.lease_path(task)
+            row = read_record(path)
+            if row and row.get("task") != task.ref.key:
+                raise ValueError("Workspace owner record mismatch")
+            if row and not row.get("returned") and row["owner"] != task.attempt.owner:
+                if not previous or not previous.get("stop") or previous["owner"] != row["owner"]:
+                    raise ValueError("Workspace is reserved by an unconfirmed execution")
+            if self.limit is not None and (not row or row.get("returned")):
+                occupied = sum(not read_record(p).get("returned") for p in self.ledger.glob("*.json"))
+                if occupied >= self.limit:
+                    raise ValueError("No free clean workspace slot")
+            name = task.ref.kind.value + "-" + task.ref.key
+            if task.ref.kind == TaskKind.MEMBER:
+                name += f"-{task.attempt.role}-{task.generation}"
+            elif task.ref.kind == TaskKind.REVIEW:
+                name += f"-{task.generation}"
+            directory = self.root / name
+            if directory.is_symlink() or directory.exists() and (not directory.is_dir() or not row and any(directory.iterdir())):
+                raise ValueError("Cannot acquire a clean task directory")
+            directory.mkdir(parents=True, exist_ok=True)
+            write_atomic(path, {"task": task.ref.key, "owner": task.attempt.owner, "path": str(directory),
+                                "generation": task.generation, "returned": False})
+            return directory
+
+    def release(self, task, closure):
+        with file_lock(self.ledger / "lock"):
+            path = self.lease_path(task)
+            row = read_record(path)
+            if not row and not task.attempt:
+                return
+            if not row or not task.attempt or row["owner"] != task.attempt.owner or row["task"] != task.ref.key:
+                raise ValueError("Cannot return another task's workspace")
+            write_atomic(path, {**row, "returned": True, "closure": closure})
+
+
+class WorkerExecution:
+    def __init__(self, runtime, platform, raw, prompt, directory, environment, instructions=""):
+        self.runtime, self.platform, self.raw = runtime, platform, raw
+        self.prompt, self.directory = prompt, Path(directory)
+        self.instructions = instructions
+        workspace = raw.get("workspace") or {}
+        self.pool = WorkspacePool(workspace.get("root", self.directory / "workspaces"), workspace.get("max_workspaces"))
+        self.jobs = {}
+        self.sessions = {}
+        self.signals = {}
+        self.cleanup_lock = asyncio.Lock()
+        self.environment = dict(environment)
+        self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
+        from symphony.config import HooksConfig, WorkspaceConfig
+        from symphony.workspace import WorkspaceManager
+        self.hooks = WorkspaceManager(WorkspaceConfig(root=self.pool.root), HooksConfig(**(raw.get("hooks") or {})),
+                                      environment=self._env())
+
+    def _record(self, task):
+        return self.directory / task.ref.key / (task.attempt.id + ".json")
+
+    def _previous(self, task):
+        records = (read_record(path) for path in self._record(task).parent.glob("*.json"))
+        return max((r for r in records if r.get("generation", 0) < task.generation),
+                   key=lambda r: r.get("generation", 0), default={})
+
+    def _save(self, task, **fields):
+        path = self._record(task)
+        record = read_record(path)
+        if record and record.get("owner") != task.attempt.owner:
+            raise ValueError("Execution journal owner mismatch")
+        record.update(fields, owner=task.attempt.owner, repository=task.ref.source.platform_id,
+                      key=task.ref.source.key, role=task.attempt.role, generation=task.generation,
+                      host=task.attempt.host, backend=task.attempt.backend)
+        write_atomic(path, record)
+        return record
+
+    def event(self, task, kind, data=None, evidence="", ident=""):
+        self.runtime.internal(TaskEvent(task=task.ref, kind=kind, at=now_ms(), id=ident or uuid4().hex,
+                              evidence=evidence, owner=task.attempt.owner, attempt_id=task.attempt.id, data=data or {}))
+        self.runtime.reduce()
+
+    def actions(self, change):
+        task, before = change.after, change.before
+        calls = []
+        def put(name, target):
+            calls.append(invocation(change, "@execution", name, target))
+        if change.event.kind == EventKind.CLAIM and task.attempt and task.phase == Phase.RUNNING:
+            put("start", task.attempt.id)
+        if not task.stopped and (before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
+                                 or task.restrictions != before.restrictions and task.started):
+            put("stop", task.attempt.id)
+        if task.cleanup_due and task.cleanup_due != before.cleanup_due:
+            put("release_workspace", task.cleanup_due)
+        if task.ref.kind in {TaskKind.REVIEW, TaskKind.MEMBER} and not before.stopped and task.stopped and task.attempt.workspace:
+            put("return_execution_workspace", task.attempt.owner)
+        if task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command"):
+            obs, old = task.observation, before.observation
+            if obs and task.stopped and obs.native_state == "merged" and (not old or old.native_state != "merged" or not before.stopped):
+                put("merge_cleanup", obs.source_data.get("merged_version") or obs.review_revision)
+        return calls
+
+    def _receipt_path(self, call):
+        return self.directory / "receipts" / (call.id + ".json")
+
+    async def readback(self, call):
+        saved = read_record(self._receipt_path(call))
+        if saved:
+            return Readback(status="matched", receipt=Receipt.model_validate(saved))
+        task = call.transition.after
+        if call.name == "start":
+            record = read_record(self._record(task))
+            if record:
+                return Readback(status="matched", receipt=Receipt(native_ref=self._record(task).as_uri(),
+                                version=task.attempt.id))
+        return Readback(status="absent")
+
+    async def run(self, call):
+        task = call.transition.after
+        current = self.runtime.journal.get(task.ref)
+        if call.name == "start":
+            if current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
+                if not current.stopped and current.attempt.owner == task.attempt.owner:
+                    self.event(task, EventKind.STOPPED, evidence="unallocated:" + call.id)
+                return Receipt(native_ref="unallocated:" + call.id, version=str(current.version))
+            self._save(task, stage="scheduled", op=call.id)
+            self._spawn(task)
+        elif call.name == "stop":
+            signal = self.signals.get(task.attempt.id)
+            if signal:
+                signal.set()
+            elif not current.stopped and current.attempt.owner == task.attempt.owner:
+                await self.recover(current)
+        elif call.name in {"release_workspace", "merge_cleanup"}:
+            return await self._cleanup(call)
+        elif call.name == "return_execution_workspace":
+            if not task.stopped or not task.attempt.stop_evidence:
+                raise ValueError("Workspace return lacks a native stop")
+            lease = read_record(self.pool.lease_path(task))
+            if lease.get("owner") == task.attempt.owner:
+                self.pool.release(task, task.attempt.stop_evidence)
+            elif not current.attempt or current.attempt.generation <= task.attempt.generation:
+                raise ValueError("Workspace ownership changed before return")
+        else:
+            raise ValueError("Unknown execution operation")
+        receipt = Receipt(native_ref=self._record(task).as_uri(), version=task.attempt.id)
+        write_atomic(self._receipt_path(call), receipt.model_dump())
+        return receipt
+
+    def _spawn(self, task):
+        ident = task.attempt.id
+        if ident not in self.jobs:
+            self.signals[ident] = asyncio.Event()
+            self.jobs[ident] = asyncio.create_task(self._work(task))
+            self.jobs[ident].add_done_callback(lambda _: self.jobs.pop(ident, None))
+
+    def _env(self):
+        allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL", "CODEX_HOME",
+                   "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY"}
+        env = {k: v for k, v in os.environ.items() if k in allowed}
+        env["AGENT_GITLAB_REQUIRED"] = "1"
+        return env
+
+    def _transport(self, task, cwd, previous):
+        agent = self.raw.get("agent") or {}
+        model_cfg = self.raw.get("codex") or {}
+        review = ((self.raw.get("tracker") or {}).get("provider") or {}).get("review_lane") or {}
+        settings = (review.get("model_settings") or {}) if task.ref.kind == TaskKind.REVIEW else agent.get("model_settings", {})
+        model = settings.get("model", "gpt-6.2-astra" if task.ref.kind == TaskKind.REVIEW else "gpt-6.2-sol")
+        effort = settings.get("reasoning_effort", settings.get("effort", "high" if task.ref.kind == TaskKind.REVIEW else "medium"))
+        if task.attempt.backend == "omp":
+            if task.attempt.host != "local" or agent.get("goal_mode"):
+                raise ValueError("OMP supports local ordinary turns")
+            return OmpNative(self.raw.get("omp") or {}, cwd, self._env(), model=model, effort=effort,
+                             sessions=self._record(task).parent / "omp-sessions", previous=previous.get("stop"))
+        remote = self.raw.get("worker") or {}
+        remote_cwd = str(Path(remote.get("workspace_root", self.pool.root)) / cwd.name) if task.attempt.host != "local" else None
+        return CodexNative(model_cfg, cwd, self._env(), model=model, effort=effort, host=task.attempt.host,
+                           remote_cwd=remote_cwd, ssh_config=remote.get("ssh_config"))
+
+    async def _remote_owner(self, task, native, previous):
+        if task.attempt.host == "local":
+            return
+        script = """import json,os,pathlib,sys
+path=pathlib.Path(sys.argv[1])
+if not path.is_absolute() or path.resolve()!=path:
+    raise ValueError('remote workspace is not a canonical path')
+path.mkdir(parents=True,exist_ok=True)
+marker=path/'.symphony-executor'
+if marker.is_symlink():
+    raise ValueError('remote owner is a symlink')
+if marker.exists():
+    old=json.loads(marker.read_text())
+    if old.get('task')!=sys.argv[2] or old.get('owner') not in (sys.argv[3],sys.argv[4]):
+        raise ValueError('remote workspace owner differs')
+elif any(path.iterdir()):
+    raise ValueError('remote workspace is occupied')
+tmp=path/('.owner-'+sys.argv[3])
+with tmp.open('x') as out:
+    json.dump(dict(task=sys.argv[2],owner=sys.argv[3]),out)
+    out.flush()
+    os.fsync(out.fileno())
+os.replace(tmp,marker)
+"""
+        remote = self.raw.get("worker") or {}
+        options = ["-F", str(remote["ssh_config"])] if remote.get("ssh_config") else []
+        command = shlex.join(["python3", "-c", script, native.native_cwd, task.ref.key, task.attempt.owner,
+                              previous.get("owner", "") if previous.get("stop") else ""])
+        proc = await asyncio.create_subprocess_exec("ssh", "-o", "BatchMode=yes", *options, "--", task.attempt.host, command,
+                                                   stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        try:
+            async with asyncio.timeout(30):
+                _, _ = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode:
+            raise ValueError("Remote workspace ownership could not be confirmed")
+
+    def _prompt(self, task):
+        obs = task.observation
+        issue = {"identifier": f"{task.ref.source.platform_id}#{obs.source.key}", "id": task.ref.key,
+                 "iid": obs.source.key, "title": obs.title, "description": obs.description, "url": obs.url,
+                 "state": obs.native_state, "labels": obs.source_data.get("labels", []), "assignees": obs.assignees}
+        if task.ref.kind == TaskKind.MEMBER:
+            facts = obs.source_data["plan"]
+            role = task.attempt.role
+            instructions = (facts["policy"].get("role_instructions") or {})
+            if isinstance(instructions, dict):
+                instructions = instructions.get(role, "")
+            return (f"Act only as this plan member's {role}. Read task_context for the fixed inputs, "
+                    "scope, prior findings and allowed checks. Use the bound role tools to submit your result.\n"
+                    + str(instructions) + "\n" + canonical(facts["scope"]))
+        if task.ref.kind == TaskKind.REVIEW:
+            return (self.instructions + "\n\nReview only this native change request. Fixed input:\n" +
+                    canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
+                                   publish_results=self.platform.policy.publish_results,
+                                   result_command=self.raw["tracker"]["provider"]["review_lane"].get("result_command"))) +
+                    "\nUse workflow_submit with the exact final comment and native URL. You may use publish_evidence "
+                    "to publish the final marked comment when enabled. Report source acquisition failure as "
+                    "status failed, failure_kind worktree_acquire and its reason. Do not request project evidence for it.")
+        template = jinja2.Environment(undefined=jinja2.StrictUndefined, autoescape=False).from_string(self.prompt)
+        rendered = template.render(issue=issue, task=task.model_dump(mode="json"), attempt=task.generation,
+                                   repository_id=self.platform.platform_id)
+        return (rendered + "\n\nTask and current agreement:\n" + canonical(issue) + "\n" + canonical(task.agreement) +
+                "\nUse task_handoff for a concrete question or intermediate review. Use publish_evidence for a report "
+                "and workflow_submit for the complete delivery. Human control decisions belong to the assignee.")
+
+    async def _artifact(self, task, kind, body, **extra):
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("Publication requires a body")
+        key = digest([task.attempt.id, kind, body])
+        event_id = "publish:" + key
+        self.event(task, EventKind.PUBLICATION, {"key": key, "kind": kind, "body": body, **extra}, ident=event_id)
+        async with asyncio.timeout(60):
+            while True:
+                rows = self.runtime.journal.lookup(
+                    "SELECT id,status,receipt,error FROM outbox WHERE task=? AND json_extract(body,'$.target')=?",
+                    (task.ref.key, key))
+                if rows:
+                    row = rows[0]
+                    if row["status"] == "done":
+                        receipt = Receipt.model_validate_json(row["receipt"])
+                        return {"url": receipt.native_ref, "version": receipt.version}
+                    if row["status"] in {"uncertain", "obsolete"}:
+                        raise ValueError("Publication awaiting native verification: " + row["id"])
+                await asyncio.sleep(0.1)
+
+    async def _tool(self, task, name, args):
+        current = self.runtime.journal.get(task.ref)
+        if current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
+            raise ValueError("The execution no longer owns a running task")
+        review = task.ref.kind == TaskKind.REVIEW
+        if task.ref.kind == TaskKind.MEMBER:
+            from symphony.plan_worker import execute
+            return await execute(self, current, name, args)
+        if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
+            return await self.platform.native_tool(args)
+        if name == "task_handoff" and not review:
+            kind, message = args.get("kind"), args.get("message") or args.get("reason")
+            if kind not in {"decision", "review", "blocked"} or not isinstance(message, str) or not message.strip():
+                raise ValueError("A concrete handoff kind and question are required")
+            data = {"id": digest([task.attempt.id, kind, message]), "kind": kind, "message": message}
+            if args.get("continue_after") == "merged":
+                url, sha = args.get("url", ""), args.get("version", "")
+                change_number = getattr(self.platform, "change_number", lambda _: "")(url)
+                if not change_number or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+                    raise ValueError("Intermediate delivery requires a scoped change request and fixed revision")
+                native = await self.platform.object(self.platform.source(self.platform.change_kind, change_number))
+                if native["head"] != sha:
+                    raise ValueError("Intermediate delivery revision changed")
+                data.update(continue_after="merged", url=url, version=sha)
+            self.event(task, EventKind.HANDOFF, data)
+            return {"handoff": data["id"]}
+        if name == "publish_evidence":
+            if review and not self.platform.policy.publish_results:
+                raise ValueError("This Review permits local results only")
+            if not review and not current.agreement:
+                raise ValueError("Publishing an Issue delivery requires its current agreement")
+            return await self._artifact(task, "review" if review else "report", args.get("body"))
+        if name != "workflow_submit":
+            raise ValueError("Unknown task tool")
+        if set(args) == {"result"} and isinstance(args["result"], dict):
+            args = args["result"]
+        if current.attempt.submitted:
+            raise ValueError("This execution already submitted its result")
+        if review:
+            reason = workspace_failure(args)
+            status = args.get("status")
+            if reason or status == "failed":
+                self._error(task, reason or str(args.get("reason") or "Review failed"))
+            elif status == "needs_input":
+                axes = args.get("axes") or {}
+                missing = [g for axis in axes.values() if isinstance(axis, dict) for g in axis.get("gaps", [])
+                           if isinstance(g, str) and g.strip()]
+                if not missing:
+                    raise ValueError("needs_input requires specific project evidence gaps")
+                confirmed = [f if isinstance(f, str) else str(f.get("criterion", "")) for f in args.get("findings", [])]
+                self.event(task, EventKind.SUBMITTED, {**args, "missing": sorted(set(missing)), "confirmed": confirmed})
+            elif status == "completed":
+                if self.platform.policy.publish_results:
+                    url = args.get("url") or next((a.get("url") for a in args.get("artifacts", []) if a.get("url")), "")
+                    fresh = await self.platform.read(task.ref.source)
+                    if fresh.marked_comments.get(url) != (args.get("body") or "").rstrip() or not url:
+                        raise ValueError("Submitted Review does not match the final native comment and marker")
+                    args = {**args, "url": url, "body": args["body"].rstrip()}
+                self.event(task, EventKind.SUBMITTED, args)
+            else:
+                raise ValueError("Unsupported Review status")
+        elif current.agreement:
+            manifest = {"contract": current.agreement.ref, "items": args.get("items")}
+            if not _valid_manifest(current.agreement, manifest):
+                raise ValueError("Manifest does not cover the authorized deliverables and criteria")
+            note = {"action": "manifest", "contract": current.agreement.ref, "data": manifest}
+            items = "\n".join("- " + x["url"] for x in manifest["items"])
+            action = "合并已审查的交付。" if current.agreement.acceptance_mode == "merge" else "核对交付后添加 symphony:accept，或说明需要返工的验收项。"
+            body = "交付清单\n\n" + items + "\n\n需要你做什么\n\n" + action + "\n\n" + trailer("workflow", note)
+            result = await self._artifact(task, "manifest", body, manifest=manifest)
+            self.event(task, EventKind.SUBMITTED, {"manifest": result})
+        else:
+            self.event(task, EventKind.SUBMITTED, args)
+        self.signals[task.attempt.id].set()
+        return {"recorded": True}
+
+    def _error(self, task, reason):
+        self._save(task, error=reason)
+        log.error("execution.local_error", repository=task.ref.source.platform_id, kind=task.ref.source.kind,
+                  key=task.ref.source.key, round=task.generation, owner=task.attempt.owner, reason=reason)
+        self.event(task, EventKind.ERROR, {"reason": reason})
+
+    async def _work(self, task):
+        native = None
+        cwd = None
+        transient = False
+        watch = command = None
+        ident = task.attempt.id
+        try:
+            previous = self._previous(task)
+            new_workspace = not self.pool.lease_path(task).exists()
+            cwd = self.pool.acquire(task, previous)
+            self._save(task, stage="workspace", workspace=str(cwd))
+            self.event(task, EventKind.ALLOCATING, {"workspace": str(cwd)})
+            if task.ref.kind == TaskKind.WORK:
+                if new_workspace and not await self.hooks.run_after_create(cwd):
+                    raise ValueError("after_create workspace hook failed")
+                if not await self.hooks.run_before_run(cwd):
+                    raise ValueError("before_run workspace hook failed")
+            if task.ref.kind == TaskKind.MEMBER:
+                from symphony.plan_worker import materialize_inputs
+                materialize_inputs(self, task, cwd)
+            versions = dict(await self.platform.read_tasks(task.ref.source))
+            fresh = versions[task.ref]
+            self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
+            if fresh != task.observation:
+                from symphony.platform import observation_event
+                self.runtime.internal(observation_event(task.ref, fresh, task.observation, "admission:" + ident))
+                self.runtime.reduce()
+            current = self.runtime.journal.get(task.ref)
+            if current.phase != Phase.RUNNING or self.signals[ident].is_set():
+                return
+            prompt = self._prompt(current)
+            reusable = bool(previous.get("stop") and previous.get("thread") and task.ref.kind == TaskKind.WORK
+                            and previous.get("host") == task.attempt.host and previous.get("backend") == task.attempt.backend)
+            native = self._transport(task, cwd, previous if reusable else {})
+            native.tools.extend(getattr(self.platform, "agent_tools", []))
+            if task.ref.kind == TaskKind.MEMBER:
+                from symphony.plan_worker import tools_for
+                native.tools = tools_for(task.attempt.role)
+            self.sessions[ident] = native
+            await self._remote_owner(task, native, previous)
+            await native.connect()
+            self._save(task, stage="allocation_intent", pid=native.proc.pid)
+            await native.bind(previous.get("thread", "") if reusable else "")
+            self._save(task, stage="thread", thread=native.thread, model=native.model, effort=native.effort)
+            self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
+            if self.signals[ident].is_set():
+                return
+            goal = bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK)
+            await native.launch(prompt, goal)
+            def record(data):
+                if "command" in data:
+                    path = self._record(task).with_suffix(".events.jsonl")
+                    with path.open("a", encoding="utf8") as f:
+                        f.write(canonical({**data, "thread": native.thread, "turn": native.turn}) + "\n")
+                    return
+                if delta := data.pop("delta_tokens", None):
+                    old = self.runtime.journal.get(task.ref).attempt.tokens
+                    data["tokens"] = {k: old.get(k, 0) + v for k, v in delta.items()}
+                self._save(task, thread=native.thread, turn=native.turn, **{k: v for k, v in data.items() if k != "turn"})
+                self.event(task, EventKind.SESSION, {"thread": native.thread, "turn": native.turn, **data})
+            record({})
+            watch = asyncio.create_task(self.signals[ident].wait())
+            command = asyncio.create_task(native.consume(lambda name, args: self._tool(task, name, args), record))
+            seconds = min(task.budget_ms - task.used_ms, (self.raw.get("codex") or {}).get("turn_timeout_ms", 3600000)) / 1000
+            done, _ = await asyncio.wait([watch, command], timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                raise TimeoutError("Execution exceeded its remaining budget")
+            if command in done:
+                await command
+        except Exception as exc:
+            transient = isinstance(exc, (ProtocolError, TimeoutError, ConnectionError))
+            self._error(task, str(exc) or type(exc).__name__)
+        finally:
+            for job in (watch, command):
+                if job:
+                    job.cancel()
+            await asyncio.gather(*(x for x in (watch, command) if x), return_exceptions=True)
+            try:
+                if native and native.thread:
+                    stopped = await native.halt()
+                elif native and native.allocated:
+                    raise ProtocolError("Allocation was requested without a confirmed native identity")
+                else:
+                    stopped = {"native_state": "unallocated"}
+                self._save(task, stage="stopped", stop=stopped)
+                self.event(task, EventKind.STOPPED, {"transient": transient, "scheduled_stop": self.signals[ident].is_set()},
+                           evidence=self._record(task).as_uri())
+            except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
+                self._save(task, stage="uncertain", reason=str(exc))
+                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+            finally:
+                if native:
+                    await native.end()
+                if cwd and task.ref.kind == TaskKind.WORK:
+                    await self.hooks.run_after_run(cwd)
+                self.sessions.pop(ident, None)
+                self.signals.pop(ident, None)
+                self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
+
+    async def recover(self, task):
+        record = read_record(self._record(task))
+        if not record:
+            return
+        if record["owner"] != task.attempt.owner:
+            raise ValueError("Persisted execution owner mismatch")
+        if record.get("stop"):
+            self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
+        elif record.get("stage") in {"scheduled", "workspace"}:
+            self._spawn(task)
+        elif record.get("thread") and record.get("workspace") and task.ref.kind != TaskKind.REVIEW and record["backend"] == "codex":
+            native = self._transport(task, Path(record["workspace"]), {})
+            try:
+                await native.connect()
+                native.thread = record["thread"]
+                native.goal = bool(self.raw.get("agent", {}).get("goal_mode"))
+                stopped = await native.halt()
+                self._save(task, stage="stopped", stop=stopped)
+                self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
+            except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
+                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+            finally:
+                await native.end()
+        else:
+            self.event(task, EventKind.UNCERTAIN, {"reason": "Unconfirmed native ownership requires reconciliation"})
+
+    async def _cleanup(self, call):
+        task = call.transition.after
+        fresh = await self.platform.read(task.ref.source)
+        current = self.runtime.journal.get(task.ref)
+        release = call.name == "release_workspace"
+        if release and (not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions):
+            raise ValueError("Current closure, owner or source evidence changed")
+        if not release and fresh.native_state != "merged":
+            raise ValueError("Merge cleanup lacks native merge")
+        key = "issue_cleanup_command" if release else "merge_cleanup_command"
+        hint = {"provider": getattr(self.platform, "provider", "local"), "project": getattr(self.platform, "slug", self.platform.scope),
+                "iid": task.ref.source.key, "url": fresh.url}
+        hint.update({"closed_at": fresh.closed_at} if release else {"merged_version": call.target})
+        workspace = self.raw.get("workspace", {})
+        async with self.cleanup_lock:
+            command = workspace.get(key)
+            if command:
+                env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": call.id,
+                       "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
+                proc = await asyncio.create_subprocess_exec("bash", "-c", command, call.name, canonical(hint),
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
+                try:
+                    async with asyncio.timeout(self.tick_timeout):
+                        await proc.communicate()
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                if proc.returncode:
+                    raise RuntimeError(f"{key} exited {proc.returncode}")
+            if release:
+                self.pool.release(current, call.target)
+            receipt = Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
+            write_atomic(self._receipt_path(call), receipt.model_dump())
+            return receipt
+
+    async def shutdown(self):
+        for signal in list(self.signals.values()):
+            signal.set()
+        if self.jobs:
+            await asyncio.gather(*list(self.jobs.values()), return_exceptions=True)

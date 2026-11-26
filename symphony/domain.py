@@ -1,0 +1,295 @@
+"""Provider-independent task identity, source facts and execution history."""
+from __future__ import annotations
+
+import hashlib
+import json
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def canonical(value: Any) -> str:
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode("utf-8")).hexdigest()
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Phase(StrEnum):
+    PENDING = "pending"
+    READY = "ready"
+    RUNNING = "running"
+    WAITING_INPUT = "waiting_input"
+    WAITING_CONDITION = "waiting_condition"
+    AWAITING_ACCEPTANCE = "awaiting_acceptance"
+    FINALIZING = "finalizing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class SourceRef(Record):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    platform_id: str = Field(min_length=1)
+    scope: str = Field(min_length=1)
+    kind: str = Field(min_length=1)
+    key: str = Field(min_length=1)
+
+
+class TaskKind(StrEnum):
+    WORK = "work"
+    REVIEW = "review"
+    PLAN = "plan"
+    MEMBER = "member"
+
+
+class TaskRef(Record):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    source: SourceRef
+    kind: TaskKind = TaskKind.WORK
+
+    @property
+    def key(self) -> str:
+        return digest(self)
+
+
+class Restriction(Record):
+    kind: str
+    source: str
+    at: int
+    criteria: list[str] = Field(default_factory=list)
+    message: str = ""
+
+
+class Decision(Record):
+    """A source binding. Only the adapter supplies native identity and time."""
+    action: str
+    ref: str = Field(min_length=1)
+    actor: str
+    at: int
+    contract: str = ""
+    data: dict = Field(default_factory=dict)
+
+
+class Delivery(Record):
+    id: str
+    kind: Literal["mr", "report"]
+    version: str
+    url: str
+    criteria: list[str]
+    checks: bool = False
+    review: bool = False
+
+
+class Agreement(Record):
+    ref: str
+    source_version: str
+    authorizer: str
+    acceptor: str
+    type: Literal["development", "research", "mixed"]
+    criteria: list[str]
+    deliverables: list[dict]
+    reviewers: list[str] = Field(default_factory=list)
+    acceptance_mode: Literal["separate", "merge"] = "separate"
+    close_on_conclusion: bool = False
+    dependencies: list[dict] = Field(default_factory=list)
+    budget_ms: int | None = Field(default=None, gt=0)
+    deadline: int | None = None
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        if not all((self.ref, self.source_version, self.authorizer, self.acceptor)):
+            raise ValueError("Agreement requires a version, authorizer and acceptor")
+        if not self.criteria or not all(self.criteria) or len(set(self.criteria)) != len(self.criteria):
+            raise ValueError("Criteria require unique nonempty IDs")
+        expected = {"development": {"mr"}, "research": {"report"}, "mixed": {"mr", "report"}}
+        if {d.get("kind") for d in self.deliverables} != expected[self.type]:
+            raise ValueError("Deliverable kinds do not match task type")
+        for group in (self.deliverables, self.dependencies):
+            ids = [d.get("id") for d in group]
+            if not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids):
+                raise ValueError("Deliverables and dependencies require unique nonempty IDs")
+        if self.acceptance_mode == "merge" and (self.type != "development" or len(self.deliverables) != 1):
+            raise ValueError("Merge acceptance requires one development MR")
+        for dep in self.dependencies:
+            scope = dep.get("scope", [])
+            if (dep.get("kind") not in {"mr", "issue"} or type(dep.get("number")) is not int
+                    or dep["number"] < 1 or not isinstance(scope, list)
+                    or not all(isinstance(c, str) and c in self.criteria for c in scope)):
+                raise ValueError("Invalid dependency")
+        return self
+
+
+class Observation(Record):
+    """The current native snapshot. It makes no decision about execution."""
+    source: SourceRef
+    title: str = ""
+    description: str = ""
+    url: str = ""
+    native_state: str = "open"
+    closed_at: str | None = None
+    assignees: list[str] = Field(default_factory=list)
+    board_member: bool = False
+    routed: bool = False
+    routing_removal: Decision | None = None
+    agreement: Agreement | None = None
+    decisions: list[Decision] = Field(default_factory=list)
+    versions: dict[str, str] = Field(default_factory=dict)
+    artifact_kinds: dict[str, str] = Field(default_factory=dict)
+    delivered: list[str] = Field(default_factory=list)
+    dependencies_met: list[str] = Field(default_factory=list)
+    assigned_review: bool = False
+    prior_review: bool = False
+    review_marker: str = ""
+    marked_comments: dict[str, str] = Field(default_factory=dict)
+    review_revision: str = ""
+    review_inputs: dict = Field(default_factory=dict)
+    source_data: dict = Field(default_factory=dict)
+
+
+class EventKind(StrEnum):
+    OBSERVED = "observed"
+    READINESS_CHANGED = "readiness_changed"
+    REPLY_RECORDED = "reply_recorded"
+    EVIDENCE_CHANGED = "evidence_changed"
+    CLAIM = "claim"
+    ALLOCATING = "allocating"
+    SESSION = "session"
+    HANDOFF = "handoff"
+    PUBLICATION = "publication"
+    SUBMITTED = "submitted"
+    STOPPED = "stopped"
+    ERROR = "error"
+    UNCERTAIN = "uncertain"
+    CLOCK = "clock"
+    RECEIPT = "receipt"
+
+
+NATIVE_EVENTS = frozenset({
+    EventKind.OBSERVED, EventKind.READINESS_CHANGED, EventKind.REPLY_RECORDED, EventKind.EVIDENCE_CHANGED,
+})
+
+
+class TaskEvent(Record):
+    task: TaskRef
+    kind: EventKind
+    id: str = Field(min_length=1)
+    at: int = Field(ge=0)
+    source_version: str = ""
+    evidence: str = ""
+    actor: str = ""
+    attempt_id: str = ""
+    owner: str = ""
+    data: dict = Field(default_factory=dict)
+
+
+class Attempt(Record):
+    id: str
+    owner: str
+    generation: int
+    input_version: str
+    role: str
+    backend: str
+    host: str
+    workspace: str = ""
+    thread: str = ""
+    turn: str = ""
+    allocation_intent: bool = False
+    stopped: bool = False
+    stop_evidence: str = ""
+    error: str = ""
+    submitted: dict | None = None
+    model: str = ""
+    effort: str = ""
+    tokens: dict[str, int] = Field(default_factory=dict)
+
+
+class Policy(Record):
+    assignee: str = ""
+    versioned: bool = True
+    issue_enabled: bool = True
+    review_enabled: bool = False
+    publish_results: bool = True
+    budget_ms: int = Field(default=21600000, gt=0)
+    backend: str = "codex"
+    host: str = "local"
+    hosts: list[str] = Field(default_factory=list)
+    host_slots: int | None = Field(default=None, gt=0)
+    issue_cleanup: bool = False
+    retry_backoff_ms: int = Field(default=1000, ge=0)
+
+
+class Task(Record):
+    ref: TaskRef
+    version: int = 0
+    phase: Phase = Phase.PENDING
+    observation: Observation | None = None
+    agreement: Agreement | None = None
+    restrictions: dict[str, Restriction] = Field(default_factory=dict)
+    consumed: list[str] = Field(default_factory=list)
+    attempt: Attempt | None = None
+    generation: int = 0
+    failures: int = 0
+    retry_at: int = 0
+    used_ms: int = 0
+    budget_ms: int = 0
+    clock_at: int = 0
+    charging: bool = False
+    started: bool = False
+    last_removal: str = ""
+    manifest_ref: str = ""
+    manifest: list[Delivery] = Field(default_factory=list)
+    accepted_ref: str = ""
+    acceptance_source: str = ""
+    cancelled_ref: str = ""
+    intermediate: dict | None = None
+    question: dict | None = None
+    delivery_ready: bool = False
+    review_url: str = ""
+    review_result: dict | None = None
+    publication: dict | None = None
+    last_error: str = ""
+    incident: str = ""
+    cleanup_due: str = ""
+    cleanup_done: str = ""
+
+    @property
+    def stopped(self) -> bool:
+        return self.attempt is None or self.attempt.stopped
+
+
+class Transition(Record):
+    before: Task
+    after: Task
+    event: TaskEvent
+    changed: list[str]
+
+    def entered(self, phase: Phase) -> bool:
+        return self.after.phase == phase and self.before.phase != phase
+
+
+class Receipt(Record):
+    native_ref: str
+    version: str
+    data: dict = Field(default_factory=dict)
+
+
+class Readback(Record):
+    status: Literal["matched", "absent", "unknown"]
+    receipt: Receipt | None = None
+
+
+class Invocation(Record):
+    id: str
+    handler: str
+    name: str
+    target: str
+    transition: Transition

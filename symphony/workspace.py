@@ -22,9 +22,10 @@ _MAX_HOOK_OUTPUT = 4096
 class WorkspaceManager:
     """Manages per-issue workspace directories and lifecycle hooks."""
 
-    def __init__(self, config: WorkspaceConfig, hooks: HooksConfig) -> None:
+    def __init__(self, config: WorkspaceConfig, hooks: HooksConfig, *, environment=None) -> None:
         self._root = config.root.resolve()
         self._hooks = hooks
+        self._environment = environment
 
     @staticmethod
     def sanitize_key(identifier: str) -> str:
@@ -104,6 +105,9 @@ class WorkspaceManager:
             return True
         return await self._run_hook("before_run", self._hooks.before_run, workspace_path)
 
+    async def run_after_create(self, path: Path) -> bool:
+        return not self._hooks.after_create or await self._run_hook("after_create", self._hooks.after_create, path)
+
     async def run_after_run(self, workspace_path: Path) -> None:
         """Run after_run hook (best-effort, failures logged and ignored)."""
         if self._hooks.after_run:
@@ -120,6 +124,7 @@ class WorkspaceManager:
                 cwd=str(cwd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=self._environment,
             )
         except OSError as e:
             log.error("hook.spawn_failed", hook=name, error=str(e))
