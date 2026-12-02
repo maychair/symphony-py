@@ -2,6 +2,8 @@
 
 Symphony 是一个用 Python 编写的任务调度服务。它监听 GitLab、GitHub 和本地文件中的变化，用同一套状态机调度编码任务、代码审查和跨仓计划。负责人可以在原 Issue 或任务文件里回复问题、验收交付。代码审查结果会发布到对应的 MR 或 PR。
 
+维护入口：[架构文档](docs/architecture.md) · [架构决策记录](ADRs.md) · [仓库指引](AGENTS.md)
+
 ## 在本地跑一个任务
 
 在仓库根目录运行以下命令。安装需要 Python 3.12 或更高版本和 `uv`。先通过环境变量 `SYMPHONY_EXECUTION_CONFIG` 指定部署端的执行配置文件（见下文）。
