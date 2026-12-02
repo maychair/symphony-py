@@ -14,9 +14,10 @@ from symphony.execution_adapter import CommandAdapter, ProtocolError
 
 
 class CursorNative:
-    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None):
+    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False):
         self.review = review
         self.member_role = member_role
+        self.research = research
         self.submission_tools = {
             "developer": ("task_candidate",),
             "verifier": ("task_verification",),
@@ -44,7 +45,7 @@ class CursorNative:
     async def connect(self):
         if not self.argv:
             raise ValueError("Cursor CLI command is empty")
-        if not self.review and self.member_role is None and not (self.cwd / ".git").exists():
+        if not self.review and not self.research and self.member_role is None and not (self.cwd / ".git").exists():
             raise ValueError("Cursor development requires a Git checkout prepared by Symphony's workspace hook")
 
     async def bind(self, previous=""):
@@ -62,6 +63,8 @@ class CursorNative:
         if self.review or self.member_role == "verifier":
             args.extend(("--mode", "ask"))
             instructions = "Verify the supplied fixed inputs. Use read-only tools. Symphony owns checks and publication."
+        elif self.research:
+            instructions = "Research the authorized questions and return a report body. Symphony owns publication."
         else:
             instructions = ("Develop in this Symphony-owned checkout. Use local workers only and wait for them. "
                             "Do not start a persistent process or create another checkout. "
@@ -176,8 +179,8 @@ class CursorAdapter(CommandAdapter):
     final_response = True
 
     def validate(self, hosts, goal, hooks):
-        if any(host != "local" for host in hosts) or not hooks.get("after_create"):
-            raise ValueError("Cursor requires a local worker and an after_create checkout hook")
+        if any(host != "local" for host in hosts):
+            raise ValueError("Cursor requires a local worker")
 
     def can_resume(self, previous, cwd):
         return previous["stop"].get("resumable") and previous.get("workspace") == str(cwd)
@@ -188,4 +191,7 @@ class CursorAdapter(CommandAdapter):
         model = self.options.get("model")
         if review:
             model = self.options.get("review_model", model)
-        return CursorNative(self.options, request.cwd, request.env, model=model, review=review, member_role=role)
+        agreement = request.task.agreement
+        research = request.task.ref.kind == TaskKind.WORK and agreement is not None and agreement.type == "research"
+        return CursorNative(self.options, request.cwd, request.env, model=model, review=review, member_role=role,
+                            research=research)

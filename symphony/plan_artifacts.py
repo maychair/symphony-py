@@ -11,7 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from symphony.domain import canonical, digest
+from symphony.check_runner import input_snapshot
+from symphony.domain import digest
 from symphony.plan import PlanGap, require
 from symphony.platform import now_ms
 from symphony.tracker.files import write_atomic
@@ -22,12 +23,17 @@ def sha(data):
 
 
 def root_for(root, identity, version):
+    return retained_directory(root, digest(identity), version)
+
+
+def retained_directory(root, producer, version):
+    require(isinstance(producer, str) and re.fullmatch(r"[0-9a-f]{64}", producer), "Invalid artifact producer")
     require(isinstance(version, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", version), "Invalid artifact version")
-    return root / digest(identity) / version
+    return root / producer / version
 
 
 def git(directory, *cmd, binary=False):
-    args = ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-C", str(directory), *cmd]
+    args = ["/usr/bin/git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", str(directory), *cmd]
     res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
                          env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"})
     if res.returncode:
@@ -118,6 +124,70 @@ def pin(root, identity, artifact, owner):
     write_atomic(directory / "consumers" / (digest(owner) + ".json"), owner)
 
 
+def tracked_files(repository, version):
+    tree = git(repository, "ls-tree", "-rz", version, binary=True).split(b"\0")[:-1]
+    require(len(tree) <= 10000, "Unsupported Git dependency tree")
+    with subprocess.Popen(
+        ["/usr/bin/git", "--no-replace-objects", "-C", str(repository), "cat-file", "--batch"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"},
+    ) as proc:
+        for entry in tree:
+            head, name = entry.split(b"\t", 1)
+            mode, kind, object_id = head.split()
+            require(kind == b"blob" and mode in (b"100644", b"100755", b"120000"),
+                    "Unsupported Git dependency entry")
+            name = name.decode("utf-8")
+            require(all(part not in ("", ".", "..") for part in name.split("/")), "Invalid Git dependency path")
+            proc.stdin.write(object_id + b"\n")
+            proc.stdin.flush()
+            header = proc.stdout.readline().split()
+            require(len(header) == 3 and header[:2] == [object_id, b"blob"] and header[2].isdigit(),
+                    "Unreadable Git dependency blob")
+            size = int(header[2])
+            data = proc.stdout.read(size)
+            require(len(data) == size and proc.stdout.read(1) == b"\n", "Truncated Git dependency blob")
+            yield "source/" + name, mode.decode("ascii"), data
+
+
+def materialize_check_inputs(root, directory, dependencies, binding, generation):
+    packages = []
+    directory.mkdir()
+    for dep in dependencies:
+        retained = retained_directory(root, dep["producer"], dep["version"])
+        require(not retained.is_symlink(), "Unexpected artifact symlink")
+        report, repository = retained / "report.md", retained / "source.git"
+        if report.is_file() and not report.is_symlink():
+            body = report.read_bytes()
+            require(sha(body) == dep["version"], "Retained report content changed")
+            entries = [("report.md", "100644", body)]
+        else:
+            require(repository.is_dir() and not repository.is_symlink()
+                    and git(repository, "cat-file", "-t", dep["version"]) == "commit", "Retained Git revision unavailable")
+            entries = tracked_files(repository, dep["version"])
+        package = digest(dep)
+        dest = directory / package
+        dest.mkdir()
+        files, links = [], []
+        for name, mode, data in entries:
+            path = dest / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            item = dict(path=name, mode=mode, size=len(data), sha256=sha(data))
+            if mode == "120000":
+                item["target"] = data.decode("utf-8")
+                path.symlink_to(item["target"])
+                links.append(path)
+            else:
+                path.write_bytes(data)
+                path.chmod(0o555 if mode == "100755" else 0o444)
+            files.append(item)
+        require(all(path.resolve().is_relative_to(dest.resolve()) for path in links), "Git dependency symlink leaves its package")
+        packages.append(dict(input=dep, path=package, files=files))
+    manifest = directory / "manifest.json"
+    write_atomic(manifest, dict(binding=binding, generation=generation, packages=packages))
+    return manifest
+
+
 async def run_check(root, task, facts, check_id, workspace, journal, *, override_revision=None):
     candidate = facts["candidate"]
     check = facts["policy"]["checks"].get(check_id)
@@ -130,6 +200,8 @@ async def run_check(root, task, facts, check_id, workspace, journal, *, override
     rev = override_revision or facts["binding"].get("revisions", {}).get(artifact["id"], artifact["version"])
     fixed = verify_retained(root, facts["work"], {**artifact, "version": rev})
     require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", rev), "Invalid check revision")
+    dependencies = facts["binding"].get("inputs") or []
+    require(dependencies == (facts.get("inputs") or []), "Check inputs do not match the execution binding")
     ident = digest([task.attempt.id, facts["binding_sha"], check_id, rev])
     directory = journal / "checks" / ident
     directory.mkdir(parents=True, exist_ok=True)
@@ -143,11 +215,13 @@ async def run_check(root, task, facts, check_id, workspace, journal, *, override
         git(checkout, "checkout", "--detach", rev)
         budget = task.budget_ms - task.used_ms
         require(budget > 0, "Check budget exhausted")
+        manifest = materialize_check_inputs(root, directory / "inputs", dependencies, facts["binding"], task.generation)
         spec = dict(id=ident, binding=facts["binding"], generation=task.generation, check=check_id,
                     revision=rev, command=check["command"], workspace=str(checkout), git_directory=str(git_dir),
                     timeout_ms=min(budget, check["timeout_ms"]), deadline_ms=now_ms() + budget, max_output_bytes=1048576,
                     candidate=candidate["digest"], policy_sha=digest(facts["policy"]), path=check.get("path", ["/usr/bin","/bin"]),
-                    read_roots=check.get("read_roots", []))
+                    read_roots=check.get("read_roots", []), input_manifest=str(manifest),
+                    inputs_sha=digest(dependencies), workspace_sha=sha(manifest.read_bytes()))
         write_atomic(specfile, spec)
         proc = await asyncio.create_subprocess_exec(sys.executable, str(Path(__file__).with_name("check_runner.py")), str(specfile),
                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
@@ -159,8 +233,18 @@ async def run_check(root, task, facts, check_id, workspace, journal, *, override
                 await proc.wait()
     require(receiptfile.exists(), "Supervisor stop or receipt is unconfirmed")
     receipt = json.loads(receiptfile.read_text())
+    spec = json.loads(specfile.read_text())
+    require(spec.get("binding") == facts["binding"] and spec.get("generation") == task.generation,
+            "Supervisor check binding changed")
+    if spec.get("input_manifest") is not None or dependencies:
+        require(spec.get("input_manifest") == str(directory / "inputs" / "manifest.json")
+                and spec.get("inputs_sha") == receipt.get("inputs_sha") == digest(dependencies)
+                and spec.get("workspace_sha") == receipt.get("workspace_sha")
+                and (not receipt.get("snapshot_valid") or input_snapshot(spec)),
+                "Supervisor dependency receipt mismatch")
     require(receipt.get("id") == ident and receipt.get("candidate") == candidate["digest"]
             and receipt.get("revision") == rev and receipt.get("command") == check["command"]
+            and receipt.get("policy_sha") == digest(facts["policy"])
             and receipt["output_sha"] == sha((directory / "output").read_bytes()), "Supervisor receipt mismatch")
     return {"id": check_id, "kind": "command", "receipt": receipt, "passed": receipt.get("exit_code") == 0
             and receipt.get("reason") == "completed" and receipt.get("snapshot_valid") and receipt.get("native_stop_confirmed")}

@@ -95,6 +95,13 @@ class Ingress:
                             "X-Hub-Signature-256": "sha256=" + signature})
         response = await client.post(f"http://127.0.0.1:{port}/api/v1/webhooks/{provider}", headers=headers, content=body)
         response.raise_for_status()
+        try:
+            acknowledgment = response.json()
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"Webhook destination gave an invalid acknowledgment for {repository}") from exc
+        if (not isinstance(acknowledgment, dict) or acknowledgment.get("accepted") is not True
+                or acknowledgment.get("repository", repository) != repository):
+            raise ValueError(f"Webhook destination did not acknowledge delivery for {repository}")
         with closing(self.connect()) as db, db:
             db.execute("UPDATE delivery SET destination=?,body=NULL WHERE seq=? AND destination IS NULL", (port, seq))
 

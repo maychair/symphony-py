@@ -205,12 +205,15 @@ class Service:
             raise ValueError(f"{name}: webhook secret is missing")
         provider["webhook_secret"] = provider.get("webhook_secret") or review.get("webhook_secret")
         inputs = [Path(f).expanduser().read_text() for f in review.get("instruction_files", [])]
+        policy_inputs = [inputs, review.get("result_command")]
+        provider["review_policy_inputs"] = policy_inputs
+        provider["previous_review_policy"] = digest([*policy_inputs, review.get("model_settings")])
         provider["legacy_review_policy"] = digest(inputs) if inputs else ""
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform
         platform = cls(name, str(project_id), policy, host=native_host, slug=slug, api=api, provider=provider,
                        interval_ms=interval, web_base=f"{url.scheme}://{native_host}/{slug}",
-                       instructions=digest([inputs, review.get("result_command"), policy.backend]))
+                       instructions=digest(policy_inputs))
         return platform, instructions
 
     def make_runtime(self, *, shadow=False):
@@ -223,7 +226,8 @@ class Service:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)
-            runtime.register_platform(repo.platform, slots, worker)
+            runtime.register_platform(repo.platform, slots, worker,
+                                      state_slots=(repo.raw.get("agent") or {}).get("max_concurrent_agents_by_state"))
         from symphony.plan_native import NativePlans
         runtime.plans = NativePlans(runtime, self.repositories)
         return runtime

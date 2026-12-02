@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from symphony.domain import (
     Attempt, Decision, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
-    Policy, Restriction, Task, TaskEvent, TaskKind, Transition,
+    Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
 from symphony.plan import plan_phase
 
@@ -174,6 +174,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                     task.budget_ms = new.budget_ms
                 task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
                 task.manifest = []
+                task.publication = None
         if new is None or new != task.agreement:
             _hold(task, "agreement", "decision", obs.source.key, time_us, "Confirm the current task agreement")
         else:
@@ -262,6 +263,9 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     if not obs:
         return Phase.PENDING
     contract = task.agreement
+    if (policy.versioned and not task.stopped
+            and (obs.agreement != contract or not task.attempt.bound_to(contract))):
+        return Phase.FINALIZING
     owner_ok = not policy.assignee or obs.assignees == [policy.assignee] or (
         len(obs.assignees) == 1 and obs.source_data.get("owner_login") == policy.assignee)
     if task.started and not owner_ok:
@@ -422,6 +426,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             task.attempt.role = task.observation.source_data["plan"]["role"]
         elif task.ref.kind == TaskKind.REVIEW:
             task.attempt.review_inputs = dict(task.observation.review_inputs)
+        elif task.ref.kind == TaskKind.WORK and task.agreement:
+            task.attempt.agreement_version = digest(task.agreement)
     elif event.kind == EventKind.CLOCK:
         if task.clock_at == at:
             return None
@@ -442,6 +448,10 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             return None
     else:
         if not attempt or attempt.id != event.attempt_id or attempt.owner != event.owner or attempt.stopped:
+            return None
+        if (task.ref.kind == TaskKind.WORK and policy.versioned
+                and event.kind in {EventKind.HANDOFF, EventKind.PUBLICATION, EventKind.SUBMITTED}
+                and (task.observation.agreement != task.agreement or not attempt.bound_to(task.agreement))):
             return None
         if event.kind == EventKind.ALLOCATING:
             attempt.allocation_intent = True

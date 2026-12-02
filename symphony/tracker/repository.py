@@ -22,6 +22,23 @@ _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "sympho
 _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- symphony-engine-notice -->\Z")
 
 
+def review_result(submission: dict) -> dict | None:
+    """Read a flat verdict or its older publication envelope."""
+    if "result" not in submission:
+        return submission
+    verdict = submission["result"]
+    if not isinstance(verdict, dict):
+        return None
+    if any(k in submission and submission[k] != verdict.get(k) for k in ("protocol", "head", "base", "policy_sha")):
+        return None
+    status = submission.get("status", verdict.get("status"))
+    if status != verdict.get("status") and not (
+            status == "completed" and verdict.get("status") in {"passed", "changes_requested"}):
+        return None
+    publication = {k: submission[k] for k in ("body", "url", "comment_url", "artifacts") if k in submission}
+    return {**verdict, **publication}
+
+
 class NativeRequestError(RuntimeError):
     def __init__(self, route: str, method: str, status: int | None, identity_failure: bool, *, retry_at: int = 0):
         detail = f"rate limited until {retry_at // 1000}" if retry_at else str(status or "transport/identity")
@@ -150,6 +167,8 @@ class RepositoryPlatform(TaskPlatform):
         self.delegation = provider.get("delegated_authority") or {}
         self.instructions = instructions
         self.legacy_review_policy = provider.get("legacy_review_policy", "")
+        self._review_policy_inputs = provider.get("review_policy_inputs")
+        self._previous_review_policy = provider.get("previous_review_policy")
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
@@ -296,6 +315,34 @@ class RepositoryPlatform(TaskPlatform):
     def wants(self, ref: SourceRef) -> bool:
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
                                       else (self.policy.review_enabled or self.enable_merge_cleanup))
+
+    def stopped_review_result(self, attempt, fixed):
+        if not (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
+                and attempt.review_inputs == fixed and attempt.submitted):
+            return None
+        result = review_result(attempt.submitted)
+        if not (result and result.get("protocol") == 3 and result.get("status") == "passed"
+                and result.get("head") == fixed["head"] and result.get("base") == fixed["base"]):
+            return None
+        policy_sha = result.get("policy_sha")
+        if not isinstance(policy_sha, str) or not policy_sha:
+            return None
+        policies = {self.instructions}
+        if self._previous_review_policy:
+            policies.add(self._previous_review_policy)
+        if self._review_policy_inputs is not None:
+            policies.add(digest([*self._review_policy_inputs, attempt.backend]))
+        if attempt.legacy:
+            # Imported Elixir evidence retains its rules digest and is also bound
+            # to the Python Review policy that admitted it to the journal.
+            if self._review_policy_inputs is not None:
+                policies.add(digest([*self._review_policy_inputs, self.policy.backend]))
+            if policy_sha == self.legacy_review_policy and any(
+                    attempt.input_version == digest([fixed, policy]) for policy in policies):
+                return result
+        elif policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
+            return result
+        return None
 
     async def review_context(self, task):
         """Read the pinned native diff with the repository's verified tracker identity."""
@@ -477,6 +524,8 @@ class RepositoryPlatform(TaskPlatform):
                  "owner_login": obj.get("owner_login")}
         if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
+        if obj.get("priority") is not None:
+            facts["priority"] = obj["priority"]
         if proposal and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
             facts["candidate"] = proposal
         versions = {n["url"]: digest(n["body"]) for n in notes if not n.get("system") and n.get("url")
@@ -659,6 +708,9 @@ class RepositoryPlatform(TaskPlatform):
             expected = task.publication["body"] if name == "publish_artifact" else self._text(call)
             for note in await self.notes(ref):
                 if not note.get("system") and (note.get("body") or "").rstrip() == expected.rstrip():
+                    if (name == "publish_artifact" and task.ref.kind == TaskKind.WORK and self.delivery_publisher
+                            and str((note.get("author") or {}).get("id")) != self.delivery_publisher):
+                        continue
                     if task.ref.kind == TaskKind.MEMBER and name == "publish_artifact":
                         from symphony.plan_native import native_fact
                         if not native_fact(note, task.observation.source_data["plan"]["policy"]["engine_actor"]):
@@ -690,6 +742,10 @@ class RepositoryPlatform(TaskPlatform):
         if call.name == "publish_artifact":
             obs = dict(await self.read_tasks(ref))[target.ref]
             body = target.publication["body"]
+            if (target.ref.kind == TaskKind.WORK and self.policy.versioned
+                    and (not obs.agreement or not target.attempt.bound_to(obs.agreement)
+                         or obs.agreement != target.agreement)):
+                raise ValueError("Issue publication lost its authorized agreement")
             if ref.kind != "issue":
                 if (not self.policy.publish_results or not obs.assigned_review or obs.source_data.get("plan_owners")
                         or obs.review_revision != target.attempt.input_version):

@@ -110,10 +110,12 @@ def projection(task):
     return "ready", "Todo"
 
 
-def card(task):
+def card(task, *, workspace_migration=""):
     obs = task.observation
     logical, column = projection(task)
     next_action = (task.question or {}).get("message") or task.last_error
+    if workspace_migration:
+        logical, column, next_action = "waiting", "Human Review", workspace_migration
     if not next_action:
         next_action = next((r.message for r in task.restrictions.values() if r.message), "")
     if not next_action and logical == "waiting" and obs.closed_at:
@@ -150,12 +152,14 @@ def issue_identifier(task):
     return source.key
 
 
-def runtime_entry(task):
+def runtime_entry(task, *, workspace_migration=""):
     attempt = task.attempt
-    return {**card(task), "issue_id": task.ref.source.key, "issue_identifier": issue_identifier(task),
+    return {**card(task, workspace_migration=workspace_migration),
+            "issue_id": task.ref.source.key, "issue_identifier": issue_identifier(task),
             "issue_url": task.observation.url,
             "worker_host": attempt.host if attempt else None, "workspace_path": attempt.workspace if attempt else None,
-            "session_id": (attempt.thread or None) if attempt else None, "error": task.last_error or None}
+            "session_id": (attempt.thread or None) if attempt else None,
+            "error": workspace_migration or task.last_error or None}
 
 
 class Views:
@@ -163,7 +167,7 @@ class Views:
         self.runtime = runtime
 
     def card(self, task):
-        result = card(task)
+        result = card(task, workspace_migration=self.runtime.workspace_migration(task))
         if task.ref.kind != TaskKind.REVIEW:
             return result
         rounds = {}
@@ -211,20 +215,23 @@ class Views:
     def snapshot(self, owner=None):
         tasks = self.runtime.journal.list_tasks(owner)
         visible = [t for t in tasks if t.observation]
+        migrations = {t.ref.key: reason for t in visible if (reason := self.runtime.workspace_migration(t))}
         working = [runtime_entry(t) for t in visible if not t.stopped]
         retrying = [{**runtime_entry(t), "attempt": t.failures,
                      "due_at": datetime.fromtimestamp(t.retry_at / 1000, UTC).isoformat() if t.retry_at else None}
-                    for t in visible if t.stopped and t.failures == 1
+                    for t in visible if t.stopped and t.failures == 1 and t.ref.key not in migrations
                     and t.phase in {Phase.READY, Phase.WAITING_CONDITION} and t.retry_at]
         blocked = [runtime_entry(t) for t in visible if t.started and t.stopped
                    and (t.incident or t.question or t.restrictions) and t.phase in {Phase.WAITING_INPUT, Phase.FAILED}]
+        blocked.extend(runtime_entry(t, workspace_migration=migrations[t.ref.key])
+                       for t in visible if t.ref.key in migrations)
         totals = {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}
         latest = {}
         for row in self.runtime.journal.lookup("SELECT h.body FROM history h JOIN tasks t ON t.key=h.task "
                 "WHERE json_extract(h.body,'$.attempt.tokens') IS NOT NULL AND (? IS NULL OR t.platform=?) ORDER BY h.version", (owner, owner)):
             att = json.loads(row[0])["attempt"]
-            # Older snapshots identified per-attempt counters only by the legacy backend.
-            per_attempt = att.get("attempt_token_counts", att["backend"] == "omp")
+            # Older OMP snapshots may have acquired a false default while being saved again.
+            per_attempt = att["backend"] == "omp" or att.get("attempt_token_counts", False)
             session = att["id"] if per_attempt else att["thread"] or att["id"]
             key = (att["backend"], att["host"], session)
             counters = latest.setdefault(key, {})

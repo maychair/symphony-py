@@ -50,6 +50,8 @@ class GitLabPlatform(RepositoryPlatform):
         obj = dict(title=item["title"], description=item.get("description") or "", state=item["state"], url=url,
                    labels=item.get("labels", []), closed_at=item.get("closed_at"),
                    assignees=[str(a["id"]) for a in item.get("assignees") or []], created_at=item.get("created_at"))
+        if ref.kind == "issue" and type(item.get("weight")) is int:
+            obj["priority"] = item["weight"]
         if len(item.get("assignees") or []) == 1:
             obj["owner_login"] = item["assignees"][0]["username"]
         if ref.kind == "mr":
@@ -119,21 +121,11 @@ class GitLabPlatform(RepositoryPlatform):
         if not reviews:
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
             attempt = reviewed.attempt if reviewed else None
-            result = attempt.submitted if attempt and attempt.submitted else {}
             fixed = {key: change[key] for key in ("head", "base", "target")}
-            legacy = bool(attempt and attempt.legacy)
-            verdict = result if legacy and "result" not in result else result.get("result")
-            policy_sha = self.legacy_review_policy if legacy else self.instructions
-            passed = (isinstance(verdict, dict) and bool(policy_sha)
-                      and result.get("status") in {"completed", "passed"} and verdict.get("protocol") == 3
-                      and verdict.get("status") == "passed" and verdict.get("head") == fixed["head"]
-                      and verdict.get("base") == fixed["base"] and verdict.get("policy_sha") == policy_sha)
-            if (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
-                    and attempt.review_inputs == fixed and attempt.input_version == digest([fixed, self.instructions])
-                    and passed):
+            if result := self.stopped_review_result(attempt, fixed):
                 if self.policy.publish_results:
                     candidates = [result.get("url")]
-                    if legacy:
+                    if attempt.legacy:
                         candidates.append(result.get("comment_url"))
                         if isinstance(result.get("artifacts"), list):
                             candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
@@ -145,7 +137,7 @@ class GitLabPlatform(RepositoryPlatform):
                         expected = body.rstrip()
                         # Older published records were verified before stable markers were introduced.
                         # Technical proof is bound by the stopped attempt and exact original comment.
-                        if legacy or expected.endswith(f"\n\n<!-- symphony-review: {marker} -->"):
+                        if attempt.legacy or expected.endswith(f"\n\n<!-- symphony-review: {marker} -->"):
                             reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
                                        and (note.get("body") or "").rstrip() == expected]
                 else:

@@ -367,3 +367,68 @@ async def test_cursor_plan_members_submit_host_bound_evidence(tmp_path, role):
         runtime.stop.set()
         await effects
         await worker.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_stop_evidence", [True, False])
+async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path, monkeypatch, has_stop_evidence):
+    from symphony.domain import SourceRef, digest
+    from symphony.tracker.files import LocalFilePlatform
+
+    directory = tmp_path / "tasks"
+    directory.mkdir()
+    agreement = {
+        "acceptor": "owner", "type": "research", "criteria": ["answer"],
+        "deliverables": [{"id": "report", "kind": "report", "criteria": ["answer"]}],
+    }
+    (directory / "survey.json").write_text(json.dumps({
+        "id": "survey", "assignee": "owner", "ready": True, "title": "Survey",
+        "agreement": agreement, "authorization": {"id": "ok", "agreement": digest(agreement)},
+    }))
+    cli = tmp_path / "research.py"
+    body = "Evidence and conclusion."
+    items = [{"id": "report", "kind": "report", "body": body, "criteria": ["answer"]}]
+    cli.write_text(FAKE_CLI.replace("{'items': []}", repr({"items": items})))
+    if not has_stop_evidence:
+        halt = CursorNative.halt
+
+        async def empty_halt(native):
+            await halt(native)
+            return {}
+
+        monkeypatch.setattr(CursorNative, "halt", empty_halt)
+    binding = execution_config(tmp_path, cli)
+    platform = LocalFilePlatform("example", directory, Policy(backend=binding.identity), principal="owner")
+    runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
+    worker = WorkerExecution(runtime, platform, {}, "{{ issue.title }}", tmp_path / "run", {}, binding)
+    runtime.register_platform(platform, 1, worker)
+    ref = TaskRef(source=SourceRef(platform_id="example", scope="example", kind="issue", key="survey"))
+    observation = await platform.read(ref.source)
+    runtime.internal(observation_event(ref, observation, None, "survey"))
+    runtime.reduce()
+    runtime.schedule(now_ms())
+    effects = asyncio.create_task(runtime._effects())
+    try:
+        async with asyncio.timeout(5):
+            while True:
+                task = runtime.journal.get(ref)
+                if task.attempt and task.attempt.submitted and (task.stopped or task.incident):
+                    break
+                await asyncio.sleep(0.02)
+        assert task.stopped is has_stop_evidence
+        if not has_stop_evidence:
+            assert task.incident.startswith("native_stop_unconfirmed@")
+            assert not task.attempt.stop_evidence
+            await worker.recover(task)
+            assert not runtime.journal.get(ref).stopped
+        fresh = await platform.read(ref.source)
+        manifest = next(decision for decision in fresh.decisions if decision.action == "manifest")
+        item, = manifest.data["items"]
+        assert item["url"] in fresh.delivered
+        assert item["version"] == fresh.versions[item["url"]] == digest(body)
+        assert manifest.contract == observation.agreement.ref
+        assert not (worker.pool.root / ("work-" + ref.key) / ".git").exists()
+    finally:
+        runtime.stop.set()
+        await effects
+        await worker.shutdown()

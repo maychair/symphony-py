@@ -257,6 +257,7 @@ class Attempt(Record):
     role: str
     backend: str
     host: str
+    agreement_version: str = ""
     workspace: str = ""
     thread: str = ""
     turn: str = ""
@@ -272,6 +273,16 @@ class Attempt(Record):
     review_inputs: dict = Field(default_factory=dict)
     attempt_token_counts: bool = False
     tokens: dict[str, int] = Field(default_factory=dict)
+
+    def bound_to(self, agreement: Agreement | None) -> bool:
+        return self.agreement_version == (digest(agreement) if agreement else "")
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_legacy_token_counts(cls, data):
+        if isinstance(data, dict) and data.get("backend") == "omp":
+            return {**data, "attempt_token_counts": True}
+        return data
 
 
 class Policy(Record):

@@ -98,7 +98,7 @@ def stop_children():
 def input_snapshot(spec):
     manifest_path = spec.get("input_manifest")
     if manifest_path is None:
-        return True
+        return not spec["binding"].get("inputs")
     try:
         path = pathlib.Path(manifest_path)
         if not stat.S_ISREG(path.lstat().st_mode):
@@ -109,13 +109,18 @@ def input_snapshot(spec):
         manifest = json.loads(body)
         if manifest["binding"] != spec["binding"] or manifest["generation"] != spec["generation"]:
             return False
+        inputs = manifest["binding"].get("inputs") or []
+        if [p["input"] for p in manifest["packages"]] != inputs:
+            return False
+        canonical_inputs = json.dumps(inputs, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if hashlib.sha256(canonical_inputs.encode()).hexdigest() != spec["inputs_sha"]:
+            return False
         expected = {str(pathlib.Path(package["path"]) / item["path"]): item
                     for package in manifest["packages"] for item in package["files"]}
         actual = []
         for directory, directories, names in os.walk(path.parent, followlinks=False):
             if pathlib.Path(directory) == path.parent:
-                directories[:] = [name for name in directories if name != "source"]
-                names = [name for name in names if name not in (".owner", "manifest.json")]
+                names = [name for name in names if name != path.name]
             for name in directories[:]:
                 if (pathlib.Path(directory) / name).is_symlink():
                     names.append(name)
@@ -199,6 +204,8 @@ def run(spec_path):
         "revision": spec["revision"],
         "timeout_ms": spec["timeout_ms"],
         "deadline_ms": spec["deadline_ms"],
+        "inputs_sha": spec.get("inputs_sha"),
+        "workspace_sha": spec.get("workspace_sha"),
         "exit_code": None,
         "reason": "launch_failed",
         "native_stop_confirmed": False,
@@ -211,6 +218,17 @@ def run(spec_path):
     size = 0
     process = None
     selector = selectors.DefaultSelector()
+    input_environment = {}
+    read_roots = spec["read_roots"] + spec["path"]
+    if spec.get("input_manifest") is not None:
+        inputs = str(pathlib.Path(spec["input_manifest"]).parent)
+        read_roots += [inputs]
+        input_environment = {
+            "SYMPHONY_TASK_INPUTS": inputs,
+            "SYMPHONY_TASK_INPUT_MANIFEST": spec["input_manifest"],
+            "SYMPHONY_TASK_INPUTS_SHA": spec["inputs_sha"],
+            "SYMPHONY_TASK_INPUT_MANIFEST_SHA": spec["workspace_sha"],
+        }
     try:
         with output_path.open("xb") as output:
             if not initial_snapshot:
@@ -224,12 +242,13 @@ def run(spec_path):
             process = subprocess.Popen(
                 ["/bin/sh", "-c", spec["command"]],
                 cwd=spec["workspace"],
-                env={"PATH": ":".join(spec["path"]), "LANG": "C.UTF-8", "TMPDIR": str(temporary), **spec.get("environment", {})},
+                env={"PATH": ":".join(spec["path"]), "LANG": "C.UTF-8", "TMPDIR": str(temporary),
+                     **spec.get("environment", {}), **input_environment},
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
-                preexec_fn=lambda: isolate(spec["workspace"], temporary, spec["git_directory"], spec["read_roots"] + spec["path"]),
+                preexec_fn=lambda: isolate(spec["workspace"], temporary, spec["git_directory"], read_roots),
             )
             atomic_json(directory / "native.json", {"supervisor_pid": os.getpid(), "command_pid": process.pid})
             os.set_blocking(process.stdout.fileno(), False)

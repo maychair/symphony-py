@@ -1,0 +1,163 @@
+import asyncio
+import shutil
+from types import SimpleNamespace
+
+import pytest
+
+from symphony.domain import Attempt, EventKind, Phase, TaskEvent, TaskKind, TaskRef, digest
+from symphony.execution import WorkerExecution
+from symphony.journal import Journal
+from symphony.platform import now_ms, observation_event
+from symphony.runtime import Runtime
+from symphony.settings import Service
+from symphony.tracker.decisions import trailer
+
+
+BASE = "a" * 40
+HEAD = "b" * 40
+FIXED = {"base": BASE, "head": HEAD, "target": "main"}
+TIME = "2026-03-01T00:00:"
+
+
+async def configured_platform(tmp_path, backend, *, command=None, publish=True, rules="Fixed review instructions"):
+    rules_file = tmp_path / "review-rules"
+    rules_file.write_text(rules)
+    service = object.__new__(Service)
+    service.binding = SimpleNamespace(identity=backend, adapter=SimpleNamespace(validate=lambda *_: None))
+    lane = {"enabled": True, "reviewer_id": 21, "publish_results": publish, "instruction_files": [str(rules_file)],
+            "result_command": command, "model_settings": {"effort": "low"}}
+    raw = {"tracker": {"kind": "gitlab", "assignee": 22, "provider": {
+        "project_path": "team/project", "repository_id": 1, "api_url": "https://gitlab.test",
+        "delivery_publisher": 22, "task_workflow": True, "review_lane": lane, "delivery_checks": {"tests": 25},
+    }}}
+    platform, _ = await service._platform("example", raw, {}, tmp_path / "WORKFLOW.md")
+    return platform, raw, service.binding
+
+
+@pytest.mark.asyncio
+async def test_review_policy_is_independent_of_execution_and_reads_verifiable_old_receipts(tmp_path):
+    first, _, _ = await configured_platform(tmp_path, "old-deployment", publish=False)
+    platform, _, _ = await configured_platform(tmp_path, "new-deployment", publish=False)
+    changed, _, _ = await configured_platform(tmp_path, "new-deployment", publish=False, command=["changed"])
+    assert first.instructions == platform.instructions
+    assert first.instructions != changed.instructions
+    policies = [
+        (first.instructions, first.instructions, False),
+        (digest([["Fixed review instructions"], None, "old-deployment"]),
+         digest([["Fixed review instructions"], None, "old-deployment"]), False),
+        (digest([["Fixed review instructions"], None, {"effort": "low"}]),
+         digest([["Fixed review instructions"], None, {"effort": "low"}]), False),
+        (digest(["Fixed review instructions"]), first.instructions, True),
+    ]
+    for policy_sha, pinned, legacy in policies:
+        verdict = {"protocol": 3, "status": "passed", "head": HEAD, "base": BASE, "policy_sha": policy_sha}
+        attempt = Attempt(id="a", owner="o", generation=1, role="review", host="local", backend="old-deployment",
+                          input_version=digest([FIXED, pinned]), review_inputs=FIXED, stopped=True,
+                          stop_evidence="confirmed stop", submitted={"status": "completed", "result": verdict}, legacy=legacy)
+        assert platform.stopped_review_result(attempt, FIXED) == verdict
+        assert changed.stopped_review_result(attempt, FIXED) is None
+        assert platform.stopped_review_result(attempt, {**FIXED, "target": "next"}) is None
+        assert platform.stopped_review_result(attempt.model_copy(update={"stop_evidence": ""}), FIXED) is None
+        bad = {"status": "failed", "result": verdict}
+        assert platform.stopped_review_result(attempt.model_copy(update={"submitted": bad}), FIXED) is None
+
+
+@pytest.mark.asyncio
+async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_path):
+    validator = tmp_path / "validate.py"
+    validator.write_text(
+        "import json,sys\n"
+        "with open(sys.argv[2]) as source: doc = json.load(source)\n"
+        "record = doc['record']\n"
+        "print(json.dumps({**{k: record[k] for k in ('base', 'head', 'policy_sha')},"
+        "'protocol': 3, 'status': 'passed', 'body': 'Verified.'}))\n"
+    )
+    platform, raw, binding = await configured_platform(tmp_path, "deployment", command=[shutil.which("python3"), str(validator)])
+    issue, change = platform.source("issue", 4), platform.source("mr", 7)
+    issue_url, change_url = platform.url(issue), platform.url(change)
+    change_state = "opened"
+    review_notes, issue_notes = [], []
+    labels = [{"id": 1, "action": "add", "label": {"name": "symphony:ready"},
+               "created_at": TIME + "01Z", "user": {"id": 22}}]
+
+    async def request(path):
+        if path == "/issues/4":
+            return {"project_id": 1, "iid": 4, "web_url": issue_url, "title": "Issue", "description": "Repair.",
+                    "state": "opened", "labels": ["symphony:ready"], "created_at": TIME + "00Z",
+                    "assignees": [{"id": 22, "username": "owner"}]}
+        if path == "/merge_requests/7/approvals":
+            return {"approved_by": []}
+        assert path == "/merge_requests/7"
+        return {"project_id": 1, "iid": 7, "web_url": change_url, "title": "Change", "state": change_state,
+                "sha": HEAD, "diff_refs": {"base_sha": BASE}, "target_branch": "main",
+                "author": {"id": 20}, "reviewers": [{"id": 21, "username": "reviewer"}]}
+
+    async def pages(path):
+        if path == "/issues/4/resource_label_events":
+            return labels
+        if path == "/issues/4/notes?order_by=created_at&sort=asc":
+            return issue_notes
+        if path == "/merge_requests/7/versions":
+            return []
+        if path == f"/repository/commits/{HEAD}/statuses?all=true":
+            return [{"id": 2, "name": "tests", "author": {"id": 25}, "sha": HEAD, "status": "success"}]
+        if path.endswith("/discussions"):
+            return [{"notes": review_notes}]
+        assert path.endswith("/diffs")
+        return [{"new_path": "file.py", "diff": "+show fixed behavior"}]
+
+    platform.api = SimpleNamespace(request=request, pages=pages)
+    runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"), shadow=True)
+    worker = WorkerExecution(runtime, platform, raw, "", tmp_path / "runs", {}, binding)
+    runtime.register_platform(platform, 1, worker)
+    review_ref, obs = (await platform.read_tasks(change))[0]
+    runtime.internal(observation_event(review_ref, obs, None, "review-in"))
+    runtime.reduce()
+    ready = runtime.journal.get(review_ref)
+    runtime.internal(TaskEvent(task=review_ref, kind=EventKind.CLAIM, at=now_ms(), id="claim",
+                               owner="owner", attempt_id="attempt", source_version=obs.review_revision,
+                               data={"version": ready.version}))
+    runtime.reduce()
+    task = runtime.journal.get(review_ref)
+    assert task.phase == Phase.RUNNING
+    worker.signals[task.attempt.id] = asyncio.Event()
+
+    async def publish(task, kind, body):
+        assert kind == "review"
+        review_notes.append({"id": 3, "body": body, "created_at": TIME + "02Z", "author": {"id": 21}})
+        return {"url": change_url + "#note_3"}
+    worker._artifact = publish
+
+    context = await platform.review_context(task)
+    await worker._submit_final_review(task, tmp_path, context, "workflow_submit", {"axes": {}})
+    persisted = runtime.journal.get(review_ref)
+    assert persisted.attempt.submitted["protocol"] == 3
+    assert persisted.attempt.submitted["url"] == change_url + "#note_3"
+
+    change_state = "merged"
+    issue_ref = TaskRef(source=issue, kind=TaskKind.WORK)
+    agreement = (await platform.read(issue)).agreement
+    manifest = {"contract": agreement.ref, "items": [{"id": "code", "kind": "mr", "version": HEAD,
+                                                      "url": change_url, "criteria": ["Repair."]}]}
+    issue_notes.append({"id": 10, "author": {"id": 22}, "created_at": TIME + "03Z", "updated_at": TIME + "03Z",
+                        "body": trailer("workflow", {"action": "manifest", "contract": agreement.ref, "data": manifest})})
+    labels.append({"id": 2, "action": "add", "label": {"name": "symphony:accept"},
+                   "created_at": TIME + "04Z", "user": {"id": 22}})
+
+    before = await platform.read(issue)
+    assert before.change_evidence[change_url] == {"head": HEAD, "checks": [2], "review": []}
+    runtime.internal(observation_event(issue_ref, before, None, "before-stop"))
+    runtime.reduce()
+    assert not runtime.journal.get(issue_ref).delivery_ready
+    worker.event(task, EventKind.STOPPED, evidence="verified worker exit")
+
+    after = await platform.read(issue)
+    assert after.change_evidence[change_url] == {"head": HEAD, "checks": [2], "review": [change_url + "#note_3"]}
+    runtime.internal(observation_event(issue_ref, after, before, "after-stop"))
+    runtime.reduce()
+    issue_task = runtime.journal.get(issue_ref)
+    assert issue_task.delivery_ready
+    assert issue_task.accepted_ref == issue_task.manifest_ref and issue_task.phase == Phase.FINALIZING
+
+    review_notes[0]["body"] = "Edited result"
+    assert not (await platform.read(issue)).change_evidence[change_url]["review"]
