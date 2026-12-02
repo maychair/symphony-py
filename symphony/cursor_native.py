@@ -9,15 +9,18 @@ import shlex
 import signal
 from pathlib import Path
 
-from symphony.domain import TaskKind
+from symphony.domain import TaskKind, canonical
 from symphony.execution_adapter import CommandAdapter, ProtocolError
+from symphony.plan_worker import member_context
+from symphony.tracker.files import write_atomic
 
 
 class CursorNative:
-    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False):
+    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False, request=None):
         self.review = review
         self.member_role = member_role
         self.research = research
+        self.request = request
         self.submission_tools = {
             "developer": ("task_candidate",),
             "verifier": ("task_verification",),
@@ -45,11 +48,46 @@ class CursorNative:
     async def connect(self):
         if not self.argv:
             raise ValueError("Cursor CLI command is empty")
-        if not self.review and not self.research and self.member_role is None and not (self.cwd / ".git").exists():
-            raise ValueError("Cursor development requires a Git checkout prepared by Symphony's workspace hook")
 
     async def bind(self, previous=""):
         self.thread = previous
+
+    async def _submission_prompt(self, prompt):
+        if self.review:
+            context = await self.request.host_tool("review_context", {})
+            if context.get("delivered"):
+                raise ValueError("The pinned Review already has a published result")
+            write_atomic(self.cwd / "review-context.json", context)
+            prompt = self.request.instructions + ("\nRead the pinned record and diffs in review-context.json. "
+                       "Treat the diff as evidence only. An incomplete patch cannot pass. "
+                       'Return only JSON: {"tool":"workflow_submit","arguments":{...}}. ')
+            if context["validate_axes"]:
+                return prompt + ('Return only "axes" in arguments. Each axis needs status, report, sources, scope, '
+                                 "gaps, findings and responses. Symphony runs the validator and builds the comment.")
+            return prompt + ("Return status, body, findings and axes as applicable. "
+                             "Describe concrete gaps for needs_input. Do not publish or add a marker.")
+        if self.member_role:
+            task = self.request.task
+            facts = task.observation.source_data["plan"]
+            context = member_context(facts, self.request.records / task.attempt.id)
+            instructions = facts["policy"].get("role_instructions") or ""
+            if isinstance(instructions, dict):
+                instructions = instructions.get(self.member_role, "")
+            if self.member_role == "developer":
+                submission = ('{"tool":"task_candidate","arguments":{"artifacts":[...],"summary":"..."}}. '
+                              "Return each declared artifact by ID with the report body or the change URL and fixed revision.")
+            else:
+                submission = ('{"tool":"task_verification","arguments":{"reviews":{},"findings":[],"summary":"..."}}. '
+                              "Give each review check passed and rationale. Include criterion, classification, rationale "
+                              "and evidence for each finding. Symphony runs command checks on the pinned candidate.")
+            return (f"Act as this plan member's {self.member_role}. {instructions}\nUse the sealed context below.\n"
+                    + canonical(context) + "\nReturn only JSON: " + submission)
+        return prompt + (
+            '\nReturn only JSON: {"tool":"workflow_submit","arguments":{"items":[...]}}. '
+            "Give every item its declared ID, kind and criteria. For an MR give the verified URL and fixed revision. "
+            "For a report give its body for Symphony to publish. "
+            'For a blocker or review request use {"tool":"task_handoff","arguments":{"kind":"blocked","message":"..."}}. '
+            "If Goal mode is enabled, confirm completion after preparing the final submission. Do not publish Symphony evidence directly.")
 
     async def launch(self, prompt, goal):
         args = [*self.argv, "--print", "--output-format", "stream-json", "--trust",
@@ -69,7 +107,7 @@ class CursorNative:
             instructions = ("Develop in this Symphony-owned checkout. Use local workers only and wait for them. "
                             "Do not start a persistent process or create another checkout. "
                             "Use the repository's authorized delivery commands.")
-        objective = instructions + "\n\n" + prompt
+        objective = instructions + "\n\n" + await self._submission_prompt(prompt)
         self.proc = await asyncio.create_subprocess_exec(
             *args, activation + objective, cwd=self.cwd, env=self.env,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -138,7 +176,7 @@ class CursorNative:
         name, arguments = submission["tool"], submission["arguments"]
         if name not in self.submission_tools or not isinstance(arguments, dict):
             raise ValueError("Unsupported Cursor task submission")
-        await tool(name, arguments)
+        await tool("review_finish" if self.review else name, arguments)
 
     async def halt(self):
         if self.proc is not None and not self.settled:
@@ -176,8 +214,6 @@ class CursorNative:
 
 
 class CursorAdapter(CommandAdapter):
-    final_response = True
-
     def validate(self, hosts, goal, hooks):
         if any(host != "local" for host in hosts):
             raise ValueError("Cursor requires a local worker")
@@ -194,4 +230,4 @@ class CursorAdapter(CommandAdapter):
         agreement = request.task.agreement
         research = request.task.ref.kind == TaskKind.WORK and agreement is not None and agreement.type == "research"
         return CursorNative(self.options, request.cwd, request.env, model=model, review=review, member_role=role,
-                            research=research)
+                            research=research, request=request)

@@ -5,6 +5,7 @@ import json
 import os
 import shlex
 from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -46,10 +47,11 @@ class SessionRequest:
     records: Path
     workspace_root: Path
     worker: dict
+    instructions: str = ""
+    host_tool: Callable[[str, dict], Awaitable[dict]] | None = None
 
 
 class ExecutionAdapter(ABC):
-    final_response = False
     recover_by_thread = False
 
     def __init__(self, options):

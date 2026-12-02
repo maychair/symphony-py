@@ -743,11 +743,13 @@ class RepositoryPlatform(TaskPlatform):
             obs = dict(await self.read_tasks(ref))[target.ref]
             body = target.publication["body"]
             if (target.ref.kind == TaskKind.WORK and self.policy.versioned
-                    and (not obs.agreement or not target.attempt.bound_to(obs.agreement)
+                    and (obs.closed_at or obs.native_state == "closed"
+                         or not obs.agreement or not target.attempt.bound_to(obs.agreement)
                          or obs.agreement != target.agreement)):
                 raise ValueError("Issue publication lost its authorized agreement")
             if ref.kind != "issue":
-                if (not self.policy.publish_results or not obs.assigned_review or obs.source_data.get("plan_owners")
+                if (obs.native_state not in {"open", "opened"} or not self.policy.publish_results
+                        or not obs.assigned_review or obs.source_data.get("plan_owners")
                         or obs.review_revision != target.attempt.input_version):
                     raise ValueError("Review publication is no longer authorized")
                 if obs.marked_comments or not body.rstrip().endswith("\n\n" + obs.review_marker):

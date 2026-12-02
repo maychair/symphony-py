@@ -236,7 +236,8 @@ class LocalFilePlatform(TaskPlatform):
             out["question"] = task.question
         elif call.name == "publish_artifact" and self.policy.versioned and task.ref.kind == TaskKind.WORK:
             fresh = await self.read(task.ref.source)
-            if (not fresh.agreement or not task.attempt.bound_to(fresh.agreement)
+            if (fresh.closed_at or fresh.native_state == "closed"
+                    or not fresh.agreement or not task.attempt.bound_to(fresh.agreement)
                     or fresh.agreement != task.agreement):
                 raise ValueError("Issue publication lost its authorized agreement")
         out["phase"] = task.phase.value

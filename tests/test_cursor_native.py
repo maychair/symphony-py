@@ -121,10 +121,10 @@ async def test_cursor_review_publishes_only_through_host(tmp_path):
     raw = {'tracker': {'provider': {'review_lane': {}}}}
     worker = WorkerExecution(None, platform, raw, '', tmp_path, {}, execution_config(tmp_path))
     context = {'files': [{'patch_available': True}], 'marker': '<!-- fixed review -->'}
+    platform.review_context = AsyncMock(return_value=context)
     worker._tool = AsyncMock(side_effect=[{'url': 'https://gitlab.test/mr/1#note_2'}, {'recorded': True}])
     task = object()
-    result = await worker._submit_final_review(task, tmp_path, context, 'workflow_submit',
-                                                {'status': 'passed', 'body': 'Checked fixed diff'})
+    result = await worker._finish_review(task, {'status': 'passed', 'body': 'Checked fixed diff'})
     assert result == {'recorded': True}
     body = 'Checked fixed diff\n\n<!-- fixed review -->'
     assert worker._tool.await_args_list == [
@@ -134,8 +134,7 @@ async def test_cursor_review_publishes_only_through_host(tmp_path):
     context['files'][0]['patch_available'] = False
     worker._tool.reset_mock()
     with pytest.raises(ValueError, match='unavailable patches'):
-        await worker._submit_final_review(task, tmp_path, context, 'workflow_submit',
-                                           {'status': 'passed', 'body': 'Incomplete'})
+        await worker._finish_review(task, {'status': 'passed', 'body': 'Incomplete'})
     worker._tool.assert_not_awaited()
 
 
@@ -202,8 +201,8 @@ async def test_gitlab_review_claim_runs_cursor_and_reads_back_comment(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('ready_actor', [21, 22])
-async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, ready_actor):
+@pytest.mark.parametrize('ready_actor,repair_checkout', [(21, False), (22, False), (21, True)])
+async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, ready_actor, repair_checkout):
     root = 'https://gitlab.test/team/project'
     head = 'b' * 40
     notes = []
@@ -238,7 +237,7 @@ async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, 
         assert path in {'/merge_requests/7/discussions', '/merge_requests/7/versions'}
         return []
 
-    platform = GitLabPlatform('example', '1', Policy(backend='cursor', versioned=True, assignee='21'),
+    platform = GitLabPlatform('example', '1', Policy(backend='cursor', versioned=True, assignee='21', retry_backoff_ms=5),
                               host='gitlab.test', slug='team/project', api=SimpleNamespace(request=request, pages=pages),
                               provider={'delivery_publisher': 22}, interval_ms=100, web_base=root, instructions='c' * 64)
     item = {'id': 'code', 'kind': 'mr', 'url': root + '/-/merge_requests/7', 'version': head,
@@ -246,7 +245,10 @@ async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, 
     cli = tmp_path / 'dev_cli.py'
     cli.write_text(FAKE_CLI.replace("{'items': []}", repr({'items': [item]})))
     runtime = Runtime(Journal(tmp_path / 'tasks.sqlite3'))
-    raw = {'agent': {'goal_mode': True}, 'hooks': {'after_create': 'git init -q'}}
+    after_create = 'git init -q'
+    if repair_checkout:
+        after_create = 'if test -f .git; then rm .git && git init -q; else touch .git; fi'
+    raw = {'agent': {'goal_mode': True}, 'hooks': {'after_create': after_create}}
     binding = execution_config(tmp_path, cli)
     platform.policy.backend = binding.identity
     worker = WorkerExecution(runtime, platform, raw, '{{ issue.title }}', tmp_path / 'run', {}, binding)
@@ -270,7 +272,11 @@ async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, 
                 task = runtime.journal.get(ref)
                 if task.stopped and task.attempt and task.attempt.submitted:
                     break
+                if repair_checkout and task.stopped and task.generation == 1:
+                    assert not json.loads(worker.pool.lease_path(task).read_text())["prepared"]
+                    runtime.schedule(now_ms())
                 await asyncio.sleep(0.05)
+        assert task.generation == (2 if repair_checkout else 1)
         assert task.attempt.backend == binding.identity
         assert task.attempt.goal is True
         assert task.attempt.stop_evidence
@@ -400,7 +406,9 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
     binding = execution_config(tmp_path, cli)
     platform = LocalFilePlatform("example", directory, Policy(backend=binding.identity), principal="owner")
     runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
-    worker = WorkerExecution(runtime, platform, {}, "{{ issue.title }}", tmp_path / "run", {}, binding)
+    hooks = {"after_create": "echo create >> hook.log", "before_run": "echo before >> hook.log",
+             "after_run": "echo after >> hook.log"}
+    worker = WorkerExecution(runtime, platform, {"hooks": hooks}, "{{ issue.title }}", tmp_path / "run", {}, binding)
     runtime.register_platform(platform, 1, worker)
     ref = TaskRef(source=SourceRef(platform_id="example", scope="example", kind="issue", key="survey"))
     observation = await platform.read(ref.source)
@@ -427,7 +435,10 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
         assert item["url"] in fresh.delivered
         assert item["version"] == fresh.versions[item["url"]] == digest(body)
         assert manifest.contract == observation.agreement.ref
-        assert not (worker.pool.root / ("work-" + ref.key) / ".git").exists()
+        cwd = worker.pool.root / ("work-" + ref.key)
+        assert not (cwd / ".git").exists()
+        if has_stop_evidence:
+            assert (cwd / "hook.log").read_text().splitlines() == ["create", "before", "after"]
     finally:
         runtime.stop.set()
         await effects

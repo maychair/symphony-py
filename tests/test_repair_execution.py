@@ -135,8 +135,7 @@ async def test_late_native_result_cannot_restore_an_old_agreement(tmp_path):
 @pytest.mark.asyncio
 async def test_mixed_scope_validates_all_items_before_publishing_report(tmp_path):
     task, _ = running_task()
-    worker = WorkerExecution(None, None, {}, "", tmp_path, {},
-                             SimpleNamespace(adapter=SimpleNamespace(final_response=True)))
+    worker = WorkerExecution(None, None, {}, "", tmp_path, {}, SimpleNamespace())
     scope = Agreement(
         ref="mixed", source_version="mixed", authorizer="owner", acceptor="owner",
         type="mixed", criteria=["explain", "change"],
@@ -156,3 +155,27 @@ async def test_mixed_scope_validates_all_items_before_publishing_report(tmp_path
     assert manifest["items"][0]["url"].endswith("#note_2")
     assert manifest["items"][1] == mr
     assert manifest["contract"] == "mixed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["workflow_submit", "publish_evidence", "task_handoff"])
+async def test_late_work_submission_is_rejected_after_native_close(tmp_path, name):
+    claimed, policy = running_task()
+    ref = claimed.ref
+    closed = claimed.observation.model_copy(update={"native_state": "closed", "closed_at": "now"})
+    current = claimed
+
+    def accept(event):
+        nonlocal current
+        current = advance(current, event, policy).after
+
+    runtime = SimpleNamespace(journal=SimpleNamespace(get=lambda _: current), internal=accept, reduce=lambda: None)
+    platform = SimpleNamespace(policy=policy, read_tasks=AsyncMock(return_value=[(ref, closed)]))
+    worker = WorkerExecution(runtime, platform, {}, "", tmp_path, {}, SimpleNamespace())
+    worker._artifact = AsyncMock()
+    with pytest.raises(ValueError, match="no longer owns a running task"):
+        await worker._tool(claimed, name, {"body": "Too late"})
+    worker._artifact.assert_not_awaited()
+    assert current.observation.closed_at == "now"
+    assert current.attempt.submitted is None
+    assert current.question is None

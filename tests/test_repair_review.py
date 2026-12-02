@@ -124,12 +124,13 @@ async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_
 
     async def publish(task, kind, body):
         assert kind == "review"
+        worker.event(task, EventKind.PUBLICATION, {"key": "verified", "kind": kind, "body": body})
         review_notes.append({"id": 3, "body": body, "created_at": TIME + "02Z", "author": {"id": 21}})
         return {"url": change_url + "#note_3"}
     worker._artifact = publish
 
-    context = await platform.review_context(task)
-    await worker._submit_final_review(task, tmp_path, context, "workflow_submit", {"axes": {}})
+    worker.pool.acquire(task, {})
+    await worker._tool(task, "review_finish", {"axes": {}})
     persisted = runtime.journal.get(review_ref)
     assert persisted.attempt.submitted["protocol"] == 3
     assert persisted.attempt.submitted["url"] == change_url + "#note_3"
