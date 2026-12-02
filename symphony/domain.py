@@ -164,6 +164,30 @@ class Agreement(Record):
         return self
 
 
+class JudgeQuestion(Record):
+    id: str
+    notice_ref: str
+    at: int
+    native_id: int = 0
+    message: str = ""
+
+    @classmethod
+    def from_task(cls, question: dict | None) -> JudgeQuestion | None:
+        if question and question.get("kind") != "review" and question.get("notice_ref"):
+            return cls(**{key: question[key] for key in cls.model_fields if key in question})
+        return None
+
+
+class JudgeComment(Record):
+    ref: str
+    actor: str
+    at: int
+    native_id: int
+    body: str
+    agreement_version: str
+    question: JudgeQuestion | None = None
+
+
 class Observation(Record):
     """The current native snapshot. It makes no decision about execution."""
     source: SourceRef
@@ -191,11 +215,16 @@ class Observation(Record):
     review_inputs: dict = Field(default_factory=dict)
     source_data: dict = Field(default_factory=dict)
 
+    @property
+    def judge_comments(self) -> list[JudgeComment]:
+        return [JudgeComment.model_validate(comment) for comment in self.source_data.get("judge_comments", ())]
+
 
 class EventKind(StrEnum):
     OBSERVED = "observed"
     READINESS_CHANGED = "readiness_changed"
     REPLY_RECORDED = "reply_recorded"
+    COMMENT_JUDGED = "comment_judged"
     EVIDENCE_CHANGED = "evidence_changed"
     MERGE_REQUESTED = "merge_requested"
     CLAIM = "claim"
@@ -329,6 +358,7 @@ class Task(Record):
     intermediate: dict | None = None
     question: dict | None = None
     last_reply: dict | None = None
+    judged_resume_at: int = 0
     delivery_ready: bool = False
     review_url: str = ""
     review_result: dict | None = None
