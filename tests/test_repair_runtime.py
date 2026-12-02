@@ -1,0 +1,218 @@
+import json
+from contextlib import closing
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from symphony.domain import Attempt, Phase, Policy, SourceRef, Task, TaskRef
+from symphony import ingress as ingress_module
+from symphony.ingress import Ingress
+from symphony.journal import Journal
+from symphony.legacy import import_task
+from symphony.observability import Views, task_app
+from symphony.runtime import Runtime
+from symphony.tracker.services import MemoryPlatform
+
+
+class Platform(MemoryPlatform):
+    event_driven = True
+    provider = "gitlab"
+    secret = "fixture-secret"
+
+    def hint(self, payload, event):
+        assert event == "Issue Hook"
+        return [source("1")] if self.records else []
+
+
+def source(key):
+    return SourceRef(platform_id="repo", scope="20", kind="issue", key=key)
+
+
+def scheduler(tmp_path, **registration):
+    platform = Platform("repo", "20", Policy(versioned=False), 30000,
+                        ["todo", "progress", "other", "opened"], ["closed"], [])
+    runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
+    runtime.register_platform(platform, 4, SimpleNamespace(actions=lambda change: []), **registration)
+    return runtime, platform
+
+
+def issue(platform, *, key, state="todo", labels=()):
+    platform.put({"id": key, "title": "Issue " + key, "state": state,
+                  "labels": ["symphony:todo", *labels], "assignee": "owner"})
+    return platform.records[key]
+
+
+def attempt(ident, *, backend="fixture", host="local", stopped=False, thread="", tokens=None):
+    return Attempt(id=ident, owner=ident, generation=1, input_version="input", role="work",
+                   backend=backend, host=host, stopped=stopped, thread=thread, tokens=tokens or {},
+                   stop_evidence="verified" if stopped else "")
+
+
+def seed(runtime, obs, *, previous=None, phase=Phase.READY):
+    task = Task(ref=TaskRef(source=obs.source), observation=obs, phase=phase, attempt=previous,
+                started=bool(previous), generation=previous.generation if previous else 0)
+    import_task(runtime.journal, task, "fixture", "seed", {})
+    return task.ref
+
+
+@pytest.mark.asyncio
+async def test_ingress_retries_ignored_live_destination(tmp_path, monkeypatch):
+    now = 100
+    monkeypatch.setattr(ingress_module, 'time', SimpleNamespace(time=lambda: now))
+    runtime, platform = scheduler(tmp_path)
+    route = tmp_path / "route"
+    route.write_text("8092")
+    directory = tmp_path / "ingress"
+    ingress = Ingress(directory, route, {platform.platform_id: platform}, 8093)
+    body = b'{"project":{"id":20},"object_kind":"issue"}'
+    ingress.accept(platform, "gitlab", "fixture-delivery", "Issue Hook", body)
+    delivery = ingress.pending()
+
+    transport = httpx.ASGITransport(app=task_app(runtime))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(ValueError, match="did not acknowledge"):
+            await ingress.forward(client, 8092, delivery)
+        assert runtime.journal.lookup("SELECT id FROM deliveries") == []
+        ingress = Ingress(directory, route, {platform.platform_id: platform}, 8093)
+        assert ingress.pending() is None
+        now += 1
+        assert ingress.pending() == delivery
+
+        issue(platform, key="1")
+        await ingress.forward(client, 8092, delivery)
+        assert ingress.pending() is None
+        assert runtime.journal.lookup("SELECT id FROM deliveries")[0][0] == "fixture-delivery"
+
+    with closing(ingress.connect()) as db:
+        assert db.execute("SELECT destination, body FROM delivery").fetchone() == (8092, None)
+
+
+@pytest.mark.asyncio
+async def test_ingress_retains_an_unreadable_acknowledgment(tmp_path):
+    _, platform = scheduler(tmp_path)
+    route = tmp_path / "route"
+    route.write_text("8092")
+    ingress = Ingress(tmp_path / "ingress", route, {platform.platform_id: platform}, 8093)
+    ingress.accept(platform, "gitlab", "fixture-delivery", "Issue Hook", b"{}")
+    delivery = ingress.pending()
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(202, text="not JSON"))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(ValueError, match="invalid acknowledgment"):
+            await ingress.forward(client, 8092, delivery)
+    with closing(ingress.connect()) as db:
+        assert db.execute("SELECT attempts, body FROM delivery").fetchone() == (1, b"{}")
+
+
+@pytest.mark.parametrize("limit", [0, 2])
+@pytest.mark.asyncio
+async def test_failed_webhook_has_durable_budget_and_does_not_block_other_repo(tmp_path, monkeypatch, limit):
+    now = 100
+    monkeypatch.setattr(ingress_module, "time", SimpleNamespace(time=lambda: now))
+    route = tmp_path / "route"
+    route.write_text("8092")
+    platforms = {name: SimpleNamespace(platform_id=name, provider="gitlab", event_driven=True, secret="fixture")
+                 for name in ("a", "b")}
+    directory = tmp_path / "ingress"
+    queue = Ingress(directory, route, platforms, 8093, limit)
+    for name, platform in platforms.items():
+        queue.accept(platform, "gitlab", name, "Issue Hook", name.encode())
+    calls = []
+
+    def respond(request):
+        name = request.content.decode()
+        calls.append(name)
+        return httpx.Response(202, json={"accepted": name == "b"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        for _ in range(limit + 2):
+            row = queue.pending()
+            if row[1] == "a":
+                with pytest.raises(ValueError, match="did not acknowledge"):
+                    await queue.forward(client, 8092, row)
+            else:
+                await queue.forward(client, 8092, row)
+            now += 1
+            queue = Ingress(directory, route, platforms, 8093, limit)
+    assert calls == ["a", "b"] + ["a"] * limit
+    queue.accept(platforms["a"], "gitlab", "a", "Issue Hook", b"a")
+    assert queue.pending() is None
+    with closing(queue.connect()) as db:
+        assert db.execute("SELECT body FROM delivery ORDER BY seq").fetchall() == [(b"a",), (None,)]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=queue.app()), base_url="http://test") as client:
+        status = (await client.get("/api/v1/ingress")).json()
+        assert (status["pending"], status["exhausted"]) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
+    runtime, platform = scheduler(tmp_path)
+    prior = attempt("retained-remote", host="worker-old", stopped=True)
+    retired = seed(runtime, issue(platform, key="1"), previous=prior)
+    runnable = seed(runtime, issue(platform, key="2"))
+
+    await runtime._admit(platform.platform_id)
+
+    task = runtime.journal.get(retired)
+    assert task.attempt == prior and task.phase == Phase.READY
+    blocked, = Views(runtime).snapshot()["blocked"]
+    assert blocked["identifier"] == "1"
+    assert "worker-old" in blocked["next_action"]
+    assert "Migrate the workspace manually" in Views(runtime).card(task)["next_action"]
+    assert runtime.journal.get(runnable).attempt.host == "local"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_labels", [False, True])
+async def test_admission_checks_the_fresh_state_against_its_limit(tmp_path, legacy_labels):
+    runtime, platform = scheduler(tmp_path, state_slots={"TOdO": 1})
+    if legacy_labels:
+        platform.legacy_states = ["Todo", "Progress", "Other"]
+        active_obs = issue(platform, key="1", state="opened", labels=("TODO",))
+        stale_obs = issue(platform, key="2", state="opened", labels=("Progress",))
+        other_obs = issue(platform, key="3", state="opened", labels=("Other",))
+    else:
+        active_obs = issue(platform, key="1", state="todo")
+        stale_obs = issue(platform, key="2", state="progress")
+        other_obs = issue(platform, key="3", state="other")
+    seed(runtime, active_obs, previous=attempt("existing"), phase=Phase.RUNNING)
+    saturated = seed(runtime, stale_obs)
+    allowed = seed(runtime, other_obs)
+    if legacy_labels:
+        issue(platform, key="2", state="opened", labels=("todo",))
+    else:
+        issue(platform, key="2", state="todo")
+
+    await runtime._admit(platform.platform_id)
+
+    assert runtime.journal.get(saturated).attempt is None
+    assert runtime.journal.get(saturated).observation == platform.records["2"]
+    assert runtime.journal.get(allowed).attempt is not None
+
+
+def test_legacy_omp_counters_stay_bound_to_attempt_after_resave(tmp_path):
+    runtime, platform = scheduler(tmp_path)
+    ref = seed(runtime, issue(platform, key="1"))
+    task = runtime.journal.get(ref)
+
+    def entry(ident, backend, count, marker):
+        att = attempt(ident, backend=backend, thread="reused-session", tokens={"inputTokens": count}).model_dump()
+        if marker is None:
+            att.pop("attempt_token_counts")
+        else:
+            att["attempt_token_counts"] = marker
+        return att
+
+    old = entry("first", "omp", 5, None)
+    assert Attempt.model_validate(old).model_dump()["attempt_token_counts"] is True
+    with runtime.journal.transaction() as db:
+        for version, att in enumerate((old, entry("first", "omp", 7, False),
+                                       entry("second", "omp", 11, True),
+                                       entry("first", "codex", 3, False),
+                                       entry("second", "codex", 4, False)), 2):
+            body = json.dumps({**task.model_dump(mode="json"), "attempt": att})
+            db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (ref.key, version, str(version), version, body))
+
+    usage = Views(runtime).snapshot()["codex_totals"]
+    assert usage["input_tokens"] == usage["total_tokens"] == 7 + 11 + 4
