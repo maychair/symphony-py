@@ -19,6 +19,16 @@ FIXED = {"base": BASE, "head": HEAD, "target": "main"}
 TIME = "2026-03-01T00:00:"
 
 
+@pytest.fixture
+def isolated_gitlab_cli(tmp_path, monkeypatch):
+    test_home = tmp_path / "home"
+    cli = test_home / ".local" / "bin" / "glab"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\necho 'Unexpected glab call in simulated GitLab test' >&2\nexit 1\n")
+    cli.chmod(0o700)
+    monkeypatch.setenv("HOME", str(test_home))
+
+
 async def configured_platform(tmp_path, backend, *, command=None, publish=True, rules="Fixed review instructions"):
     rules_file = tmp_path / "review-rules"
     rules_file.write_text(rules)
@@ -35,6 +45,7 @@ async def configured_platform(tmp_path, backend, *, command=None, publish=True, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
 async def test_review_policy_is_independent_of_execution_and_reads_verifiable_old_receipts(tmp_path):
     first, _, _ = await configured_platform(tmp_path, "old-deployment", publish=False)
     platform, _, _ = await configured_platform(tmp_path, "new-deployment", publish=False)
@@ -63,6 +74,7 @@ async def test_review_policy_is_independent_of_execution_and_reads_verifiable_ol
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
 async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_path):
     validator = tmp_path / "validate.py"
     validator.write_text(

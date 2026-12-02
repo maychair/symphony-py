@@ -517,8 +517,10 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                 return None
             attempt.thread = data["thread"]
             attempt.turn = data.get("turn", attempt.turn)
-            attempt.model = data.get("model", attempt.model)
-            attempt.effort = data.get("effort", attempt.effort)
+            if data.get("model") is not None:
+                attempt.model = data["model"]
+            if data.get("effort") is not None:
+                attempt.effort = data["effort"]
             if "tokens" in data:
                 attempt.attempt_token_counts = data.get("attempt_token_counts", attempt.attempt_token_counts)
                 attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}

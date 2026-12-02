@@ -4,21 +4,29 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import respx
 
-from symphony.domain import EventKind
+from symphony.domain import EventKind, Phase, Policy, TaskKind
 from symphony.execution import WorkerExecution
 from symphony.execution_adapter import ExecutionBinding
 from symphony.settings import Service
+from symphony.tracker.services import JiraPlatform
 
 
 @pytest.mark.asyncio
 async def test_service_injects_external_adapter(tmp_path, monkeypatch):
     module = tmp_path / "external_worker.py"
     module.write_text(
-        "from symphony.execution_adapter import ExecutionAdapter\n"
+        "from symphony.execution_adapter import ExecutionAdapter, Session\n"
+        "class ExternalSession(Session):\n"
+        "    def __init__(self, marker, env):\n"
+        "        self.model = marker\n"
+        "        self.effort = env['EXAMPLE_WORKER_ENV']\n"
+        "        self.pid = None\n"
+        "        self.can_halt = True\n"
         "class External(ExecutionAdapter):\n"
         "    def session(self, request):\n"
-        "        return self.options['marker'], request.env\n"
+        "        return ExternalSession(self.options['marker'], request.env)\n"
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     config = tmp_path / "execution.json"
@@ -33,11 +41,32 @@ async def test_service_injects_external_adapter(tmp_path, monkeypatch):
         runtime = service.make_runtime()
         worker = runtime.executors[repo["id"]]
         assert worker.binding.identity == repo["backend"]
-        result, env = worker.binding.session(SimpleNamespace(env={}))
-        assert result == "selected"
-        assert env == {"EXAMPLE_WORKER_ENV": "passed"}
+        request = SimpleNamespace(env={})
+        session = worker.binding.session(request)
+        assert request.env == {"EXAMPLE_WORKER_ENV": "passed"}
+        assert (session.model, session.effort, session.pid, session.can_halt) == ("selected", "passed", None, True)
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_jira_project_list_reaches_adapter_host_callback(tmp_path):
+    projects = [{"key": "OPS"}]
+    respx.get("https://jira.test/rest/api/3/project").respond(json=projects)
+    platform = JiraPlatform("jira", "OPS", Policy(), 1000, ["Open"], ["Done"], "https://jira.test")
+    try:
+        task = SimpleNamespace(ref=SimpleNamespace(kind=TaskKind.WORK, key="key"),
+                               attempt=SimpleNamespace(owner="worker", id="attempt"), stopped=False,
+                               phase=Phase.RUNNING, observation=SimpleNamespace(closed_at=None, native_state="Open"))
+        runtime = SimpleNamespace(journal=SimpleNamespace(get=lambda _: task))
+        binding = SimpleNamespace(session=lambda request: request)
+        worker = WorkerExecution(runtime, platform, {}, "", tmp_path, {}, binding)
+        request = worker._transport(task, tmp_path, {})
+        result = await request.host_tool("jira_rest", {"method": "GET", "path": "/rest/api/3/project"})
+        assert result == projects
+    finally:
+        await platform.close()
 
 
 def test_missing_configuration_has_no_default():

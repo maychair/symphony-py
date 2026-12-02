@@ -20,10 +20,13 @@ symphony = "symphony.cli:main"
 
 [dependency-groups]
 dev = [
+    "import-linter>=2.17",
+    "pyright>=1.1.414",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-httpx>=0.35",
     "respx>=0.22",
+    "ruff>=0.17.6",
 ]
 
 [build-system]
@@ -40,3 +43,54 @@ exclude = ["**/__pycache__/**", "**/*.pyc"]
 
 [tool.hatch.build.hooks.custom]
 path = "hatch_build.py"
+
+[tool.ruff.lint]
+# Syntax, invalid control flow, invalid comparisons and undefined names.
+select = ["E9", "F63", "F7", "F82"]
+extend-select = [
+    "S102", "S307", "TID251", "B009", "B010",  # dynamic code, imports, attribute access
+    "B006", "PLW0602", "PLW0603", "PLW0604", "RUF018",  # implicit shared state
+    "ANN401",  # explicit Any at function boundaries
+    "B024", "E731", "PLW0108",  # abstract classes, named functions and forwarding lambdas
+]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"types.new_class".msg = "Declare the class in its owning module so its fields and bases are visible."
+"importlib.import_module".msg = "Use a static import, or configure the adapter through ExecutionBinding.load (ADR-006)."
+"builtins.__import__".msg = "Use a static import, or configure the adapter through ExecutionBinding.load (ADR-006)."
+
+[tool.importlinter]
+root_package = "symphony"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Task transitions consume domain facts"
+type = "forbidden"
+source_modules = ["symphony.domain", "symphony.plan", "symphony.lifecycle"]
+forbidden_modules = [
+    "symphony.platform", "symphony.tracker", "symphony.runtime", "symphony.journal",
+    "symphony.execution", "symphony.execution_adapter", "symphony.judge",
+    "symphony.transports", "symphony.cursor_native", "symphony.agent", "httpx",
+]
+broken_contract_guidance = """
+Convert platform observations to TaskEvent before calling lifecycle.advance.
+Dispatch external actions in runtime.py (ADR-001, ADR-002, ADR-004).
+"""
+
+[[tool.importlinter.contracts]]
+name = "Execution host uses the deployment-selected session"
+type = "forbidden"
+source_modules = ["symphony.execution", "symphony.execution_adapter"]
+forbidden_modules = ["symphony.transports", "symphony.cursor_native", "symphony.agent"]
+broken_contract_guidance = """
+Use ExecutionBinding from execution_adapter.py to create the worker session.
+Select the concrete adapter through SYMPHONY_EXECUTION_CONFIG (ADR-006).
+"""
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+include = [
+    "symphony/domain.py", "symphony/platform.py", "symphony/execution_adapter.py",
+    "symphony/judge.py", "tests/typing_sessions.py",
+]
