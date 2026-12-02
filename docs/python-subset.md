@@ -8,7 +8,7 @@
 | 无状态的计算、转换、校验、决策 | 用模块级函数，依赖由参数传入，结果从返回值取得。业务决策使用已有领域对象；不为一组计算再创建 Manager 或 Factory。 | [摘要与领域类型](../symphony/domain.py)、[状态迁移](../symphony/lifecycle.py) |
 | 有身份、资源、可变状态或生命周期的行为 | 将所有权放在简单类中。复用其他组件时优先把对象传入；调用处应能看见装配位置。 | [SQLite Journal](../symphony/journal.py)、[服务装配](../symphony/settings.py) |
 | 结构化信息跨模块传递 | 固定字段优先复用已有模型、dataclass 或类型化协议。平台原生 JSON、可变扩展字段在边界保留字典，校验后再交给核心。 | [TaskEvent](../symphony/domain.py)、[SessionRequest](../symphony/execution_adapter.py)、[StateCallback](../symphony/platform.py) |
-| 调用具体执行工具 | 宿主依赖 ExecutionBinding / Session；具体实现由部署配置装配。增加另一种平台时，向状态机提供已有领域事件。 | [适配器接口](../symphony/execution_adapter.py)、[外部适配器装配测试](../tests/test_execution_adapter.py) |
+| 调用具体执行工具 | 宿主通过 ExecutionBinding 创建会话，按会话协议调用；具体实现由部署配置装配。增加另一种平台时，向状态机提供已有领域事件。 | [适配器接口](../symphony/execution_adapter.py)、[外部适配器装配测试](../tests/test_execution_adapter.py) |
 
 ## 已生效的规则与边界
 
@@ -53,4 +53,4 @@ make check
 - 对 lifecycle、plan、runtime 额外试跑 Pyright standard，分别报告 13、17、31 条诊断，包含可空值访问及参数类型等。此次未改写这些运行路径，也未屏蔽诊断；新代码若写在这三个文件里，同样不属于本轮必过的类型扫描范围。仍需通过源码和依赖检查。
 - `make check-static` 验证合法项目；`make check` 再运行 pytest。针对子集的样例逐项检查实际 Ruff 规则号，另验证 Pyright 会拒绝不匹配的回调返回类型，以及 Import Linter 会报告违规导入链。单独回放用 `uv run --locked pytest -q tests/test_python_subset.py`。
 
-本轮在 Python 3.12 和 3.13 下运行完整入口：Ruff 通过、Pyright 在配置范围内零错误、两条导入契约均通过，pytest 共 167 项通过（原有 147 项，子集用例 20 项）。
+子集规则首次落地时（`bbb002f`），本地 Python 3.12 和 3.13 的完整检查均通过，含 147 项原有测试和 20 项子集用例。

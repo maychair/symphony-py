@@ -218,8 +218,8 @@ class CursorAdapter(CommandAdapter):
         if any(host != "local" for host in hosts):
             raise ValueError("Cursor requires a local worker")
 
-    def can_resume(self, previous, cwd):
-        return previous["stop"].get("resumable") and previous.get("workspace") == str(cwd)
+    def can_resume(self, previous, cwd) -> bool:
+        return bool(previous["stop"].get("resumable")) and previous.get("workspace") == str(cwd)
 
     def session(self, request):
         review = request.task.ref.kind == TaskKind.REVIEW

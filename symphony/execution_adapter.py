@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from pydantic import JsonValue
+
 from symphony.domain import Task, digest
 
 
@@ -18,13 +20,36 @@ class ProtocolError(RuntimeError):
     pass
 
 
-class Session(Protocol):
+HostTool = Callable[[str, dict], Awaitable[JsonValue]]
+
+
+class _SessionLifecycle(Protocol):
     thread: str
     turn: str
     goal: bool
     allocated: bool
     native_cwd: str
     tools: list
+
+    async def connect(self) -> None: ...
+    async def bind(self, previous: str) -> None: ...
+    async def launch(self, prompt: str, goal: bool) -> None: ...
+    async def consume(self, submit: HostTool, record: Callable[[dict], None], /) -> None: ...
+    async def halt(self) -> dict: ...
+    async def end(self) -> None: ...
+
+
+class Session(_SessionLifecycle, Protocol):
+    """Writable metadata for adapters that explicitly inherit the session protocol."""
+
+    model: str | None
+    effort: str | None
+    pid: int | None
+    can_halt: bool
+
+
+class SessionView(_SessionLifecycle, Protocol):
+    """The worker also accepts sessions that compute these fields on access."""
 
     @property
     def model(self) -> str | None: ...
@@ -38,14 +63,6 @@ class Session(Protocol):
     @property
     def can_halt(self) -> bool: ...
 
-    async def connect(self) -> None: ...
-    async def bind(self, previous: str) -> None: ...
-    async def launch(self, prompt: str, goal: bool) -> None: ...
-    async def consume(self, submit: Callable[[str, dict], Awaitable[dict]],
-                      record: Callable[[dict], None], /) -> None: ...
-    async def halt(self) -> dict: ...
-    async def end(self) -> None: ...
-
 
 @dataclass
 class SessionRequest:
@@ -57,7 +74,7 @@ class SessionRequest:
     workspace_root: Path
     worker: dict
     instructions: str = ""
-    host_tool: Callable[[str, dict], Awaitable[dict]] | None = None
+    host_tool: HostTool | None = None
 
 
 class ExecutionAdapter(ABC):
@@ -73,7 +90,7 @@ class ExecutionAdapter(ABC):
         return False
 
     @abstractmethod
-    def session(self, request: SessionRequest) -> Session: ...
+    def session(self, request: SessionRequest) -> SessionView: ...
 
 
 class CommandAdapter(ExecutionAdapter):
@@ -116,6 +133,6 @@ class ExecutionBinding:
             raise ValueError("Invalid execution options, timeout or environment list")
         return cls(digest([target, options, keys]), factory(options), timeout, tuple(keys))
 
-    def session(self, request: SessionRequest) -> Session:
+    def session(self, request: SessionRequest) -> SessionView:
         request.env.update({k: os.environ[k] for k in self.pass_env if k in os.environ})
         return self.adapter.session(request)

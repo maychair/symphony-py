@@ -48,6 +48,17 @@ def execution_config(directory, cli=None):
     return ExecutionBinding.load(config)
 
 
+def test_can_resume_requires_receipt_and_matching_workspace(tmp_path):
+    adapter = execution_config(tmp_path).adapter
+    previous = {"stop": {"native_state": "stopped"}, "workspace": str(tmp_path)}
+    assert adapter.can_resume(previous, tmp_path) is False
+    previous["stop"]["resumable"] = False
+    assert adapter.can_resume(previous, tmp_path) is False
+    previous["stop"]["resumable"] = True
+    assert adapter.can_resume(previous, tmp_path) is True
+    assert adapter.can_resume(previous, tmp_path / "other") is False
+
+
 @pytest.fixture
 def native(tmp_path):
     (tmp_path / '.git').mkdir()

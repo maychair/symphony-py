@@ -83,7 +83,7 @@ type = "forbidden"
 source_modules = ["symphony.execution", "symphony.execution_adapter"]
 forbidden_modules = ["symphony.transports", "symphony.cursor_native", "symphony.agent"]
 broken_contract_guidance = """
-Use ExecutionBinding and Session from execution_adapter.py in the worker.
+Use ExecutionBinding from execution_adapter.py to create the worker session.
 Select the concrete adapter through SYMPHONY_EXECUTION_CONFIG (ADR-006).
 """
 

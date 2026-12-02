@@ -9,6 +9,8 @@ import pytest
 
 from symphony.domain import Agreement, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskRef, digest
 from symphony.execution import AgreementChanged, WorkerExecution, render_work_prompt, validator_output
+from symphony.journal import Journal
+from symphony.legacy import import_task
 from symphony.lifecycle import advance
 from symphony.platform import observation_event
 from symphony.tracker.files import LocalFilePlatform
@@ -29,6 +31,38 @@ def running_task():
     claim = TaskEvent(task=ref, kind=EventKind.CLAIM, id="claim", at=2, source_version=digest(obs),
                       owner="owner", attempt_id="attempt", data={"version": ready.version})
     return advance(ready, claim, policy).after, policy
+
+
+def test_session_metadata_survives_journal_reopen(tmp_path):
+    task, policy = running_task()
+    journal = Journal(tmp_path / "tasks.sqlite3")
+    import_task(journal, task, "fixture", "1", {})
+    updates = [
+        ({"model": None, "effort": None}, ("", "")),
+        ({"model": "worker", "effort": "low"}, ("worker", "low")),
+        ({"effort": None}, ("worker", "low")),
+    ]
+    for index, (fields, expected) in enumerate(updates):
+        event = TaskEvent(task=task.ref, kind=EventKind.SESSION, at=3 + index, id=f"session-{index}",
+                          owner="owner", attempt_id="attempt", data={"thread": "bound", **fields})
+        journal.ingest(task.ref.source.platform_id, [event])
+        assert journal.reduce_one(lambda before, incoming: advance(before, incoming, policy), lambda _: [], lambda _: 1)
+        journal = Journal(journal.path)
+        stored = json.loads(journal.lookup("SELECT body FROM tasks WHERE key=?", (task.ref.key,))[0]["body"])["attempt"]
+        assert (stored["model"], stored["effort"]) == expected
+        attempt = journal.get(task.ref).attempt
+        assert (attempt.thread, attempt.model, attempt.effort) == ("bound", *expected)
+
+
+def test_preexisting_null_session_snapshot_can_be_read(tmp_path):
+    task, _ = running_task()
+    journal = Journal(tmp_path / "tasks.sqlite3")
+    import_task(journal, task, "fixture", "1", {})
+    with journal.transaction() as db:
+        db.execute("UPDATE tasks SET body=json_set(body, '$.attempt.model', NULL, '$.attempt.effort', NULL) WHERE key=?",
+                   (task.ref.key,))
+    attempt = Journal(journal.path).get(task.ref).attempt
+    assert (attempt.model, attempt.effort) == ("", "")
 
 
 @pytest.mark.asyncio

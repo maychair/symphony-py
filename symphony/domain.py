@@ -6,7 +6,7 @@ import json
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 FINAL_REVIEW_STATUSES = frozenset({"completed", "passed", "changes_requested"})
 
@@ -305,6 +305,11 @@ class Attempt(Record):
 
     def bound_to(self, agreement: Agreement | None) -> bool:
         return self.agreement_version == (digest(agreement) if agreement else "")
+
+    @field_validator("model", "effort", mode="before")
+    @classmethod
+    def read_nullable_session_metadata(cls, value: object) -> object:
+        return "" if value is None else value
 
     @model_validator(mode="before")
     @classmethod
