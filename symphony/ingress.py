@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import re
 import sqlite3
+import time
 from contextlib import closing
 from uuid import uuid4
 
@@ -16,7 +17,10 @@ from symphony.observability import WebhookError, error, verified_delivery
 
 
 class Ingress:
-    def __init__(self, directory, route, platforms, port):
+    def __init__(self, directory, route, platforms, port, max_retries=3):
+        if max_retries < 0:
+            raise ValueError("Ingress max retries must be nonnegative")
+        self.max_retries = max_retries
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = directory / "deliveries.sqlite3"
         self.route, self.platforms, self.port = route, platforms, port
@@ -29,6 +33,12 @@ class Ingress:
                 seq INTEGER PRIMARY KEY, repository TEXT NOT NULL, provider TEXT NOT NULL, id TEXT NOT NULL,
                 event TEXT NOT NULL, body BLOB, destination INTEGER,
                 UNIQUE(repository, id))""")
+
+            columns = {row[1] for row in db.execute("PRAGMA table_info(delivery)").fetchall()}
+            if "attempts" not in columns:
+                db.execute("ALTER TABLE delivery ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            if "next_attempt" not in columns:
+                db.execute("ALTER TABLE delivery ADD COLUMN next_attempt REAL NOT NULL DEFAULT 0")
 
     def connect(self):
         return sqlite3.connect(self.path)
@@ -46,14 +56,15 @@ class Ingress:
 
     def accept(self, platform, provider, ident, event, body):
         with closing(self.connect()) as db, db:
-            db.execute("INSERT OR IGNORE INTO delivery(repository,provider,id,event,body) VALUES(?,?,?,?,?)",
-                       (platform.platform_id, provider, ident, event, body))
+            db.execute("INSERT OR IGNORE INTO delivery(repository,provider,id,event,body,next_attempt) VALUES(?,?,?,?,?,?)",
+                       (platform.platform_id, provider, ident, event, body, time.time()))
         self.wake.set()
 
     def pending(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT seq,repository,provider,id,event,body FROM delivery "
-                              "WHERE destination IS NULL ORDER BY seq LIMIT 1").fetchone()
+                              "WHERE destination IS NULL AND attempts <= ? AND next_attempt <= ? "
+                              "ORDER BY next_attempt, seq LIMIT 1", (self.max_retries, time.time())).fetchone()
 
     async def run(self, stop):
         from symphony.runtime import own_journal
@@ -79,11 +90,19 @@ class Ingress:
 
     async def forward(self, client, port, row):
         seq, repository, provider, ident, event, body = row
+        if self.destination() != port:
+            return
+        # Reserve the attempt before I/O so a restart cannot reset the retry budget.
+        with closing(self.connect()) as db, db:
+            reserved = db.execute(
+                "UPDATE delivery SET attempts=attempts+1, next_attempt=? "
+                "WHERE seq=? AND destination IS NULL AND attempts <= ? AND next_attempt <= ?",
+                (time.time() + 0.5, seq, self.max_retries, time.time()))
+            if not reserved.rowcount:
+                return
         platform = self.platforms.get(repository)
         if not platform or platform.provider != provider or not platform.event_driven or not platform.secret:
             raise ValueError(f"Ingress destination configuration lost repository {repository}")
-        if self.destination() != port:
-            return
         self.in_flight = seq
         headers = {"Content-Type": "application/json"}
         if provider == "gitlab":
@@ -124,14 +143,16 @@ class Ingress:
         @app.get("/api/v1/ingress")
         async def status():
             with closing(self.connect()) as db:
-                pending, high, delivered = db.execute(
+                pending, high, delivered, exhausted = db.execute(
                     "SELECT count(*)-count(destination),coalesce(max(seq),0),"
-                    "coalesce(max(CASE WHEN destination IS NOT NULL THEN seq END),0) FROM delivery").fetchone()
+                    "coalesce(max(CASE WHEN destination IS NOT NULL THEN seq END),0),"
+                    "count(CASE WHEN destination IS NULL AND attempts > ? AND seq != ? THEN 1 END) "
+                    "FROM delivery", (self.max_retries, self.in_flight or 0)).fetchone()
             try:
                 port = self.destination()
             except (ValueError, OSError):
                 port = None
             return {"destination": port, "in_flight": self.in_flight, "pending": pending,
-                    "received": high, "delivered": delivered, "last_error": self.last_error}
+                    "exhausted": exhausted, "received": high, "delivered": delivered, "last_error": self.last_error}
 
         return app

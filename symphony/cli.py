@@ -29,6 +29,7 @@ def parse_args(argv=None):
     parser.add_argument("--issue", help="Read a single native Issue during single-repository preflight")
     parser.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
     parser.add_argument("--drain-file", type=Path, help="While this file exists, accept input and suspend new claims")
+    parser.add_argument("--ingress-max-retries", type=int, default=3, help="Retries per webhook after its initial attempt")
     parser.add_argument("--ingress-route", type=Path, help="Run only durable webhook ingress with a hold/loopback port file")
     args = parser.parse_args(argv)
     if args.issue is not None and not args.preflight:
@@ -153,7 +154,7 @@ async def serve_ingress(args, service):
         if not 1024 <= args.port <= 65535:
             raise ValueError("Ingress requires a valid unprivileged port")
         ingress = Ingress(service.state / "ingress", args.ingress_route,
-                          {repo.name: repo.platform for repo in service.repositories}, args.port)
+                          {repo.name: repo.platform for repo in service.repositories}, args.port, args.ingress_max_retries)
         http = uvicorn.Server(uvicorn.Config(ingress.app(), host="127.0.0.1", port=args.port,
                                             log_level="warning", access_log=False))
         worker = asyncio.create_task(ingress.run(stop))

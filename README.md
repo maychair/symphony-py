@@ -123,7 +123,7 @@ uv build
 
 为候选 wheel 使用独立的安装路径和状态目录，保留旧版可执行文件和原日志。使用生产 `SERVICE.md` 的环境运行 `symphony SERVICE.md --preflight`，核对各仓库身份、监听方式和构建。生产端口可继续由 Apache 提供原入口。
 
-切换与回退时，用 `symphony SERVICE.md --port 8093 --state-dir ./handover --ingress-route ./webhook-target` 启动独立的 webhook 入口。让 Apache 把原 webhook 路径转到这个端口。路由文件应通过原子重命名更新，内容为 `hold` 或当前调度服务的本机端口。入口先把已通过验证的投递落盘，再返回 202。`GET http://127.0.0.1:8093/api/v1/ingress` 可查询待转发数、已到达位置、已转发位置和转发错误。后端不可用时，入口保留待转发事件，并按原投递 ID 重试。
+切换与回退时，用 `symphony SERVICE.md --port 8093 --state-dir ./handover --ingress-route ./webhook-target` 启动独立的 webhook 入口。让 Apache 把原 webhook 路径转到这个端口。路由文件应通过原子重命名更新，内容为 `hold` 或当前调度服务的本机端口。入口先把已通过验证的投递落盘，再返回 202。`GET http://127.0.0.1:8093/api/v1/ingress` 可查询待转发数、已到达位置、已转发位置和转发错误。后端不可用时，入口保留待转发事件，并按原投递 ID 重试。用 `--ingress-max-retries N` 设置每条事件首次投递后的最大重试次数（默认 3，设为 0 时仅投递一次）。每次发送前将次数落盘。失败事件延后再试，其他已到期的事件可先投递。次数用尽后保留正文并停止自动投递，状态中的 `exhausted` 表示这类事件数，已包含在 `pending` 中。
 
 切换前先暂停旧版的新派工和 Review 发现，确认在途执行、待处理写入和工作区所有权，然后把入口置为 `hold` 并等待 `in_flight` 为空。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将入口转到 8092，核对启动日志、构建、原生回读、队列位置和待确认写入，再撤下暂停文件。旧 Review 日志的互斥锁由当前调度实例持有。
 
