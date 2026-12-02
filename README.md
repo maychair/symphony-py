@@ -128,11 +128,24 @@ uv run --locked symphony ./SERVICE.md --state-dir ./service-state --port 8080 --
 
 扩展平台时，实现 `TaskPlatform` 的 `listen`、`read`、`state_callbacks` 和 `readback`，并注册平台实例。状态机根据事件决定下一步。运行时把状态与待执行的回调一起写入 SQLite，重试时按操作 ID 核对上次结果。[平台接口](symphony/platform.py) · [任务状态机](symphony/lifecycle.py) · [运行时](symphony/runtime.py)
 
+### 开发检查
+
+在仓库根目录运行。项目的默认写法、允许的例外和正反例见 [Python 工程子集](docs/python-subset.md)。需要 Make、uv 和 Node.js（供 Pyright 使用）。命令通过 `uv.lock` 安装开发依赖。
+
 ```bash
-uv sync --locked --group dev
-uv run --locked pytest -q
-uv build
+make check-static
+make check
 ```
+
+`make check-static` 运行以下三项检查。CI 使用 `make check`，静态检查通过后运行完整 pytest。单独构建发行包可用 `uv build`。
+
+| 检查 | 范围与修复入口 |
+|---|---|
+| Ruff | 检查基础错误及工程子集，包括动态执行、可识别的动态导入、共享默认值、Any 接口和无意义的 lambda 转发。诊断包含源码位置和规则编号。 |
+| Pyright | 检查领域模型、平台回调、执行适配器接口、三种内置会话工厂的静态用例和 Judge 模块。新增适配器时比照 [会话契约用例](tests/typing_sessions.py) 与宿主的 [Session 协议](symphony/execution_adapter.py) 核对。 |
+| Import Linter | 检查状态迁移核心与平台、执行及持久化模块的依赖边界，以及执行宿主到具体 CLI 的依赖链。平台变化通过 `TaskEvent` 进入 [advance](symphony/lifecycle.py)，执行工具通过 [ExecutionBinding](symphony/execution_adapter.py) 装配。 |
+
+自动重试的次数、耗尽后是否给其他工作项机会，仍需按 [ADR-005](ADRs.md#adr-005) 验证行为。Webhook 的现成正例见 [队列回归测试](tests/test_repair_runtime.py)。
 
 ## 从 Elixir 服务切换
 

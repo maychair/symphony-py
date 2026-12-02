@@ -33,6 +33,7 @@ class JsonProcess:
     def __init__(self, argv, cwd, env, timeout=30):
         self.argv, self.cwd, self.env, self.timeout = argv, cwd, env, timeout
         self.native_cwd = str(cwd)
+        self.goal = False
         self.proc = None
         self.reader = None
         self.pending = {}
@@ -126,7 +127,6 @@ class CodexNative(JsonProcess):
         self.native_cwd = remote_cwd or str(cwd)
         self.config, self.model, self.effort = config, model, effort
         self.thread = self.turn = ""
-        self.goal = False
         self.allocated = False
 
     async def rpc(self, method, params):

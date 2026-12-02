@@ -1,13 +1,13 @@
 """Deployment-selected execution adapter and the session contract consumed by workers."""
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shlex
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from importlib import import_module
 from pathlib import Path
 from typing import Protocol
 
@@ -21,21 +21,30 @@ class ProtocolError(RuntimeError):
 class Session(Protocol):
     thread: str
     turn: str
-    model: str
-    effort: str
     goal: bool
     allocated: bool
     native_cwd: str
-    pid: int | None
-    can_halt: bool
     tools: list
 
-    async def connect(self): ...
-    async def bind(self, previous: str): ...
-    async def launch(self, prompt: str, goal: bool): ...
-    async def consume(self, submit, record): ...
+    @property
+    def model(self) -> str | None: ...
+
+    @property
+    def effort(self) -> str | None: ...
+
+    @property
+    def pid(self) -> int | None: ...
+
+    @property
+    def can_halt(self) -> bool: ...
+
+    async def connect(self) -> None: ...
+    async def bind(self, previous: str) -> None: ...
+    async def launch(self, prompt: str, goal: bool) -> None: ...
+    async def consume(self, submit: Callable[[str, dict], Awaitable[dict]],
+                      record: Callable[[dict], None], /) -> None: ...
     async def halt(self) -> dict: ...
-    async def end(self): ...
+    async def end(self) -> None: ...
 
 
 @dataclass
@@ -60,7 +69,7 @@ class ExecutionAdapter(ABC):
     def validate(self, hosts, goal, hooks):
         """Reject unsupported deployment settings before accepting tasks."""
 
-    def can_resume(self, previous, cwd):
+    def can_resume(self, previous, cwd) -> bool:
         return False
 
     @abstractmethod
@@ -94,7 +103,7 @@ class ExecutionBinding:
             raise ValueError("Execution adapter must be an installed module:Class")
         module, name = target.split(":")
         try:
-            factory = getattr(import_module(module), name)
+            factory = getattr(importlib.import_module(module), name)  # noqa: TID251 -- ADR-006 deployment adapter
         except (ImportError, AttributeError, ValueError) as exc:
             raise ValueError(f"Cannot load execution adapter {target}") from exc
         if not isinstance(factory, type) or not issubclass(factory, ExecutionAdapter):
@@ -107,6 +116,6 @@ class ExecutionBinding:
             raise ValueError("Invalid execution options, timeout or environment list")
         return cls(digest([target, options, keys]), factory(options), timeout, tuple(keys))
 
-    def session(self, request):
+    def session(self, request: SessionRequest) -> Session:
         request.env.update({k: os.environ[k] for k in self.pass_env if k in os.environ})
         return self.adapter.session(request)
