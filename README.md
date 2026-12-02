@@ -4,7 +4,7 @@ Symphony 是一个用 Python 编写的任务调度服务。它监听 GitLab、Gi
 
 ## 在本地跑一个任务
 
-在仓库根目录运行以下命令。安装需要 Python 3.12 或更高版本和 `uv`。执行任务时，默认使用本机已登录的 `codex app-server`。
+在仓库根目录运行以下命令。安装需要 Python 3.12 或更高版本和 `uv`。先通过环境变量 `SYMPHONY_EXECUTION_CONFIG` 指定部署端的执行配置文件（见下文）。
 
 ```bash
 uv sync --locked
@@ -76,11 +76,29 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 **自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。任何账号留下的有效标记都表示该 MR 或 PR 已审查，后续推送也沿用这个结果。删除评论或编辑掉标记后，服务重新检查指派和审查条件。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
 
-工作任务默认使用 `gpt-6.2-sol`（`medium`），可通过 `agent.model_settings` 调整。Review 默认使用 `gpt-6.2-astra`（`high`），可通过 `tracker.provider.review_lane.model_settings` 调整。
 
 **跨仓计划** 可以让一个成员使用另一个成员已经验证或交付的产物。父任务汇总各成员的固定版本供验收。局部返工时，只重开受影响的成员和依赖该产物的成员。
 
 执行预算包含运行和自动重试退避的时间。执行器确认停止后，等待人工合并和验收期间停表。负责人可以在当前约定下用 `budget` 决定追加 `add_ms`，用 `deadline` 决定单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
+
+## 配置执行适配器
+
+由服务管理员在仓库外创建 JSON 文件，将其绝对路径设为服务环境变量 `SYMPHONY_EXECUTION_CONFIG`。单仓和多仓服务均在启动和预检时读取它。移除工作流中的 `agent.backend`，将命令、模型和审查模型迁入适配器的 `options`。更换适配器前暂停派工并等待现有执行停止，再重启服务。
+
+以下是配置结构示例。将模块和类替换为服务 Python 环境中已安装的实现。
+
+```json
+{
+  "adapter": "deployment_adapter:WorkerAdapter",
+  "options": {},
+  "turn_timeout_ms": 3600000,
+  "pass_env": []
+}
+```
+
+适配器继承 [ExecutionAdapter](symphony/execution_adapter.py)，实现会话创建和配置预检。会话负责启动、绑定、执行、读取结果和确认停止。使用最终响应提交的适配器设置 `final_response`，由 Symphony 校验并登记交付。适配器显式声明恢复能力，Symphony 先核对已记录的适配器身份、宿主和停止凭证。身份由实现、选项和透传变量名决定。旧记录的身份不匹配时保留现场供核对。
+
+`pass_env` 列出执行进程需要继承的服务环境变量名。将凭据保留在服务环境中。部署配置可以加载 Python 代码，应由服务管理员维护。工作流仍负责工作区钩子、任务预算和并发数。
 
 ## 运行与开发
 

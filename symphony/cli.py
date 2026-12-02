@@ -66,7 +66,7 @@ async def reconfigure(service, runtime):
         stamps = updated
         replacement = None
         try:
-            replacement = await Service(service.path, service.state).load()
+            replacement = await Service(service.path, service.state, binding=service.binding).load()
             if replacement.topology != service.topology:
                 raise ValueError("Changing the registered repositories requires a restart")
             updates = []
@@ -98,7 +98,7 @@ async def reconfigure(service, runtime):
 
 
 async def run(args):
-    service = await Service(Path(args.workflow_path), args.state_dir).load()
+    service = await Service(Path(args.workflow_path), args.state_dir).load(ingress_only=bool(args.ingress_route))
     if args.preflight:
         try:
             print(json.dumps(await service.preflight(args.issue), ensure_ascii=False, indent=2))

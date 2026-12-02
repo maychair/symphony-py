@@ -270,6 +270,7 @@ class Attempt(Record):
     effort: str = ""
     goal: bool | None = None
     review_inputs: dict = Field(default_factory=dict)
+    attempt_token_counts: bool = False
     tokens: dict[str, int] = Field(default_factory=dict)
 
 
@@ -280,7 +281,7 @@ class Policy(Record):
     review_enabled: bool = False
     publish_results: bool = True
     budget_ms: int = Field(default=21600000, gt=0)
-    backend: str = "codex"
+    backend: str = ""
     host: str = "local"
     hosts: list[str] = Field(default_factory=list)
     host_slots: int | None = Field(default=None, gt=0)

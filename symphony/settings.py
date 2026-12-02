@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 from symphony.domain import Attempt, Observation, Phase, Policy, SourceRef, Task, TaskRef, digest
+from symphony.execution_adapter import ExecutionBinding
 from symphony.execution import WorkerExecution, render_work_prompt, work_template
 from symphony.journal import Journal
 from symphony.runtime import Runtime
@@ -78,7 +79,7 @@ class Repository:
 
 
 class Service:
-    def __init__(self, manifest: Path, state: Path | None = None):
+    def __init__(self, manifest: Path, state: Path | None = None, *, binding=None):
         self.path = manifest.resolve(strict=True)
         self.definition = WorkflowLoader(self.path).load()
         self.raw = self.definition.config
@@ -86,8 +87,11 @@ class Service:
         self.repositories: list[Repository] = []
         self.build = build_info()
         self.topology = ""
+        self.binding = binding
 
-    async def load(self):
+    async def load(self, *, ingress_only=False):
+        if self.binding is None and not ingress_only:
+            self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         definitions = self.raw.get("repositories")
         if definitions is None:
             tracker = self.raw.get("tracker") or {}
@@ -141,11 +145,13 @@ class Service:
         policy = Policy(assignee=str(tracker.get("assignee") or ""), versioned=provider.get("task_workflow", kind == "local"),
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
-                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=agent.get("backend", "codex"),
+                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity if self.binding else "",
                         host=host, hosts=hosts or [host], host_slots=worker.get("max_concurrent_agents_per_host"),
                         issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")))
-        if policy.backend not in {"codex", "omp"} or policy.backend == "omp" and (agent.get("goal_mode") or host != "local"):
-            raise ValueError(f"{name}: unsupported execution mode")
+        if self.binding and "backend" in agent:
+            raise ValueError("Move agent.backend to the deployment execution configuration")
+        if self.binding:
+            self.binding.adapter.validate([host, *hosts], bool(agent.get("goal_mode")), raw.get("hooks") or {})
         if kind == "local":
             directory = workflow.parent / tracker["directory"]
             return LocalFilePlatform(name, directory, policy, principal=policy.assignee or os.environ.get("USER", ""),
@@ -204,16 +210,18 @@ class Service:
         cls = GitLabPlatform if lab else GitHubPlatform
         platform = cls(name, str(project_id), policy, host=native_host, slug=slug, api=api, provider=provider,
                        interval_ms=interval, web_base=f"{url.scheme}://{native_host}/{slug}",
-                       instructions=digest([inputs, review.get("result_command"), review.get("model_settings")]))
+                       instructions=digest([inputs, review.get("result_command"), policy.backend]))
         return platform, instructions
 
     def make_runtime(self, *, shadow=False):
+        if not self.binding:
+            raise ValueError("Execution configuration required for a scheduler")
         runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow)
         runtime.repositories = self.repositories
         runtime.build = self.build
         for repo in self.repositories:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
-                                     repo.environment, repo.instructions)
+                                     repo.environment, self.binding, repo.instructions)
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)
             runtime.register_platform(repo.platform, slots, worker)
         from symphony.plan_native import NativePlans

@@ -80,6 +80,12 @@ async def materialize_inputs(worker, task, cwd, native):
     write_atomic(worker._record(task).parent / task.attempt.id / "inputs.json", {"inputs": paths})
 
 
+def member_context(facts, journal):
+    context = {k: facts.get(k) for k in ("scope", "candidate", "verification", "binding", "policy", "inputs")}
+    context["materialized"] = json.loads((journal / "inputs.json").read_text())["inputs"]
+    return context
+
+
 async def execute(worker, task, name, args):
     current = worker.runtime.journal.get(task.ref)
     require(current and current.phase == Phase.RUNNING and current.attempt.owner == task.attempt.owner
@@ -92,9 +98,7 @@ async def execute(worker, task, name, args):
     root = worker.runtime.plans.directory
     journal = worker._record(task).parent / task.attempt.id
     if name == "task_context":
-        context = {k: facts.get(k) for k in ("scope", "candidate", "verification", "binding", "policy", "inputs")}
-        context["materialized"] = json.loads((journal / "inputs.json").read_text())["inputs"]
-        return context
+        return member_context(facts, journal)
     if name == "task_check":
         result = await run_check(root, current, facts, args["id"], current.attempt.workspace, journal)
         return result

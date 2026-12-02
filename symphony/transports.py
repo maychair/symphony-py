@@ -9,7 +9,8 @@ import shlex
 from pathlib import Path
 from uuid import uuid4
 
-from symphony.domain import canonical
+from symphony.domain import TaskKind, canonical
+from symphony.execution_adapter import CommandAdapter, ProtocolError
 
 SPECS = [
     {"name": "task_handoff", "description": "Record a concrete question for the task owner or hand off an intermediate MR.",
@@ -28,13 +29,10 @@ SPECS = [
 ]
 
 
-class ProtocolError(RuntimeError):
-    pass
-
-
 class JsonProcess:
     def __init__(self, argv, cwd, env, timeout=30):
         self.argv, self.cwd, self.env, self.timeout = argv, cwd, env, timeout
+        self.native_cwd = str(cwd)
         self.proc = None
         self.reader = None
         self.pending = {}
@@ -42,6 +40,14 @@ class JsonProcess:
         self.stderr = bytearray()
         self.counter = 0
         self.tools = list(SPECS)
+
+    @property
+    def pid(self):
+        return self.proc.pid if self.proc else None
+
+    @property
+    def can_halt(self):
+        return bool(self.thread)
 
     async def open(self):
         self.proc = await asyncio.create_subprocess_exec(
@@ -111,7 +117,7 @@ class JsonProcess:
 
 class CodexNative(JsonProcess):
     def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
-        args = shlex.split(config.get("command", "codex app-server"))
+        args = shlex.split(config["command"])
         if host != "local":
             remote_cwd = remote_cwd or str(cwd)
             command = "cd -- " + shlex.quote(remote_cwd) + " && exec " + shlex.join(args)
@@ -253,7 +259,7 @@ class CodexNative(JsonProcess):
 
 class OmpNative(JsonProcess):
     def __init__(self, config, cwd, env, *, model, effort, sessions, previous=None):
-        args = shlex.split(config.get("command", "omp --mode rpc"))
+        args = shlex.split(config["command"])
         sessions.mkdir(parents=True, exist_ok=True)
         args += ["--session-dir", str(sessions), "--model", model, "--thinking", effort]
         if previous:
@@ -353,3 +359,39 @@ class OmpNative(JsonProcess):
         path = Path(state["sessionFile"])
         return {"native_state": "settled", "thread": self.thread, "turn": self.turn, "backend": "omp",
                 "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "model": self.model}
+
+
+class CodexAdapter(CommandAdapter):
+    recover_by_thread = True
+
+    def can_resume(self, previous, cwd):
+        return True  # bind confirms the native thread is idle and owns this workspace.
+
+    def session(self, request):
+        remote = request.worker
+        host = request.task.attempt.host
+        remote_cwd = str(Path(remote.get("workspace_root", request.workspace_root)) / request.cwd.name)
+        model, effort = _model_options(self.options, request.task)
+        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort, host=host,
+                           remote_cwd=remote_cwd if host != "local" else None, ssh_config=remote.get("ssh_config"))
+
+
+class OmpAdapter(CommandAdapter):
+    def validate(self, hosts, goal, hooks):
+        if goal or any(host != "local" for host in hosts):
+            raise ValueError("OMP supports local ordinary turns")
+        if not self.options.get("model") or not self.options.get("effort"):
+            raise ValueError("OMP requires model and effort options")
+
+    def can_resume(self, previous, cwd):
+        return bool(previous["stop"].get("file") and previous["stop"].get("sha256"))
+
+    def session(self, request):
+        model, effort = _model_options(self.options, request.task)
+        return OmpNative(self.options, request.cwd, request.env, model=model, effort=effort,
+                         sessions=request.records / "omp-sessions", previous=request.previous.get("stop"))
+
+
+def _model_options(options, task):
+    settings = {**options, **(options.get("review", {}) if task.ref.kind == TaskKind.REVIEW else {})}
+    return settings.get("model"), settings.get("effort")

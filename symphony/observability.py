@@ -223,7 +223,9 @@ class Views:
         for row in self.runtime.journal.lookup("SELECT h.body FROM history h JOIN tasks t ON t.key=h.task "
                 "WHERE json_extract(h.body,'$.attempt.tokens') IS NOT NULL AND (? IS NULL OR t.platform=?) ORDER BY h.version", (owner, owner)):
             att = json.loads(row[0])["attempt"]
-            session = att["id"] if att["backend"] == "omp" else att["thread"] or att["id"]
+            # Older snapshots identified per-attempt counters only by the legacy backend.
+            per_attempt = att.get("attempt_token_counts", att["backend"] == "omp")
+            session = att["id"] if per_attempt else att["thread"] or att["id"]
             key = (att["backend"], att["host"], session)
             counters = latest.setdefault(key, {})
             for name, count in att["tokens"].items():

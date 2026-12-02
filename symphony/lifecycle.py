@@ -455,6 +455,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             attempt.model = data.get("model", attempt.model)
             attempt.effort = data.get("effort", attempt.effort)
             if "tokens" in data:
+                attempt.attempt_token_counts = data.get("attempt_token_counts", attempt.attempt_token_counts)
                 attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}
         elif event.kind == EventKind.HANDOFF:
             task.question = {"id": data["id"], "kind": data["kind"], "message": data["message"], "at": at * 1000}
