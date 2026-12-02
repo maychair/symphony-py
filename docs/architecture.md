@@ -47,4 +47,4 @@ flowchart LR
 
 ## 扩展入口
 
-新增平台从 `TaskPlatform` 入手；新增业务迁移从 `TaskEvent` 和 `advance` 入手；新增外部动作需定义触发条件、执行和结果回读。Judge 的候选位置及部署约束见 [ADR-004](../ADRs.md#adr-004)。当前调用链和配置中尚无 Judge。
+新增平台从 `TaskPlatform` 入手；新增业务迁移从 `TaskEvent` 和 `advance` 入手；新增外部动作需定义触发条件、执行和结果回读。启用 Judge 后，运行时将符合条件的负责人评论交给模型判定意图。影子模式记录结果，主动模式复核上下文后通过现有任务事件处理。见 [ADR-004](../ADRs.md#adr-004)。

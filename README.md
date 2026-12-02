@@ -102,6 +102,19 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 `pass_env` 列出执行进程需要继承的服务环境变量名。将凭据保留在服务环境中。部署配置可以加载 Python 代码，应由服务管理员维护。工作流仍负责工作区钩子、任务预算和并发数。
 
+## 配置评论 Judge
+
+Judge 默认关闭。要启用，在仓库外创建 JSON 文件，将绝对路径设为调度服务的 `SYMPHONY_JUDGE_CONFIG`。通过服务环境注入 `SYMPHONY_JUDGE_API_KEY`。JSON 文件只填写模型和行为选项。
+
+```json
+{"model": "<部署选择的 Decisions API 模型>", "mode": "shadow", "timeout_seconds": 15}
+```
+
+- Judge 向 OpenAI Decisions API 发送合格的负责人评论和相关的已发布问题。首次启用时，仍开放的任务中晚于当前授权的历史评论也可能进入判定。启用前确认这些文本可以发给该 API。[模型支持范围](https://developers.openai.com/api/docs/guides/decisions)
+- `shadow` 是默认模式，记录判定并沿用现有评论规则。核对记录后，将模式设为 `active` 并重启调度服务。已记录的影子判定不会自动生效。命令行 `--shadow` 使用独立观察日志，不调用 Judge。
+- `active` 通过现有任务规则应用暂停、恢复和答复。明确的暂停、恢复命令和结构化决定仍由原规则处理。每个评论版本和约定最多发起一次请求。遇到无法判定、请求失败或上下文过期，任务等待新的有效输入。
+- `timeout_seconds` 大于 0 且不超过 60，默认 15。SQLite 日志记录评论版本、约定版本、问题引用和处理结果。
+
 ## 运行与开发
 
 单仓配置可用 `uv run --locked symphony ./WORKFLOW.md --preflight --issue 42` 定向检查一个 Issue。多仓服务在 `SERVICE.md` 的 YAML 头部列出 `repositories`，每项包含唯一的 `id` 和相对于服务文件的 `workflow` 路径。

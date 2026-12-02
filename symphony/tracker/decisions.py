@@ -10,7 +10,7 @@ from datetime import datetime
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from symphony.domain import Agreement, Decision, canonical, digest
+from symphony.domain import Agreement, Decision, JudgeComment, JudgeQuestion, canonical, digest
 
 
 MARKER = "<!-- symphony-engine-notice -->"
@@ -189,8 +189,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
-                    implicit_ready_since: int | None = 0
-                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None]:
+                    implicit_ready_since: int | None = 0, judge_mode: str = ""
+                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None, list[JudgeComment]]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner)
     types = {s[5:] for s in TYPE_LABELS.intersection(labels)}
@@ -321,6 +321,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         agreement = candidate
         authorized_at = d.at
     relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
+    judge_comments = []
     if agreement:
         eligible = []
         for note, decision in manifests:
@@ -334,6 +335,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     candidate, payload = bound
                     relevant.append(label.model_copy(update={"contract": agreement.ref,
                                         "data": {**payload["data"], "_binding": note_ref(candidate)}}))
+        pending = JudgeQuestion.from_task(question) if judge_mode else None
+        agreement_version = digest(agreement) if judge_mode else ""
         for note in prose:
             actor = verified_actor(note, {}, {}, repo, number, owner)
             at = timestamp_us(note.get("created_at"))
@@ -345,9 +348,16 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             elif RESUME.fullmatch(text):
                 relevant.append(Decision(ref=ref, action="resume", actor=actor, at=at, contract=agreement.ref,
                                          data={"release_earlier_pauses": True}))
-            elif question and question.get("notice_ref") and (at, note["id"]) > (question["at"], question.get("native_id", 0)):
-                relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
-                                         data={"question": question["id"], "native_id": note["id"], "body": text}))
+            else:
+                follows = (question and question.get("notice_ref")
+                           and (at, note["id"]) > (question["at"], question.get("native_id", 0)))
+                if judge_mode and "<!-- symphony-" not in text:
+                    judge_comments.append(JudgeComment(
+                        ref=ref, actor=actor, at=at, native_id=note["id"], body=text,
+                        agreement_version=agreement_version, question=pending if follows else None))
+                if follows and judge_mode != "active":
+                    relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
+                                             data={"question": question["id"], "native_id": note["id"], "body": text}))
     proposal = None
     if valid_draft:
         if agreement and agreement.source_version == digest([draft, "issue-body"]):
@@ -361,4 +371,4 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     proposal["scope_since"] = scope_since
                 if latest:
                     proposal["replaces"] = [note_ref(note) for note, _ in latest]
-    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed, proposal
+    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed, proposal, judge_comments

@@ -150,7 +150,7 @@ class Journal:
             db.execute("INSERT INTO history VALUES(?,?,?,?,?)",
                        (row["task"], after.version, event.id, event.at, body))
             for call in match_callbacks(transition):
-                db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?)",
+                db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
                            (call.id, row["task"], after.version, call.model_dump_json()))
         return True
 

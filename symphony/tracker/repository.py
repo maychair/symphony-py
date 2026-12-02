@@ -177,6 +177,7 @@ class RepositoryPlatform(TaskPlatform):
             raise ValueError("ready_since requires a timestamp with timezone")
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
         self.health = {}
+        self.judge_mode = ""
         self.legacy_states = provider.get("active_states", [])
         self.legacy_terminal = set(provider.get("terminal_states", []))
         self.only = provider.get("include", {})
@@ -515,15 +516,21 @@ class RepositoryPlatform(TaskPlatform):
                 question = {**question, **legacy_notice}
             else:
                 question = {**question, "notice_ref": ""}
-        agreement, decisions, removal, signed, proposal = issue_decisions(
+        judge_mode = (self.judge_mode if self.policy.versioned and self.policy.issue_enabled
+                      and common["native_state"] != "closed" and not common["closed_at"]
+                      and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))) else "")
+        agreement, decisions, removal, signed, proposal, judge_comments = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
             self.delivery_publisher, ready_body_since=ready_body_since,
-            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None)
+            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, judge_mode=judge_mode)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         if matching_legacy_notice:
             facts["legacy_notice"] = legacy_notice
+        if judge_comments:
+            facts["judge_mode"] = judge_mode
+            facts["judge_comments"] = [comment.model_dump(mode="json") for comment in judge_comments]
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
         if proposal and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
@@ -578,7 +585,8 @@ class RepositoryPlatform(TaskPlatform):
                 common["native_state"] = "closed"
                 route = False
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
-                           decisions=decisions, routing_removal=removal, dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
+                           decisions=decisions, routing_removal=removal,
+                           dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
                            delivered=sorted(delivered), change_evidence=evidence, source_data=facts)
 
     async def read_tasks(self, ref):
@@ -607,6 +615,8 @@ class RepositoryPlatform(TaskPlatform):
         except PlanGap:
             kind = TaskKind.PLAN if "<!-- symphony-plan" in obs.description else TaskKind.MEMBER
         if kind != TaskKind.WORK:
+            obs.source_data.pop("judge_mode", None)
+            obs.source_data.pop("judge_comments", None)
             if manager := getattr(self, "plans", None):
                 obs = await manager.project(self, obs, kind, root)
             else:
