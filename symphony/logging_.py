@@ -9,11 +9,7 @@ import structlog
 
 
 def configure_logging(*, json_format: bool = False) -> None:
-    """Configure structlog for Symphony.
-
-    Args:
-        json_format: Use JSON output (production) vs colored console (dev).
-    """
+    """Configure JSON or console logging for the service."""
     shared_processors: list[structlog.types.Processor] = [
         structlog.contextvars.merge_contextvars,
         structlog.stdlib.add_log_level,
@@ -22,26 +18,16 @@ def configure_logging(*, json_format: bool = False) -> None:
         structlog.processors.StackInfoRenderer(),
     ]
 
-    if json_format:
-        renderer: structlog.types.Processor = structlog.processors.JSONRenderer()
-    else:
-        renderer = structlog.dev.ConsoleRenderer()
-
+    renderer = structlog.processors.JSONRenderer() if json_format else structlog.dev.ConsoleRenderer()
     structlog.configure(
-        processors=[
-            *shared_processors,
-            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
-        ],
+        processors=[*shared_processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
         cache_logger_on_first_use=True,
     )
 
     formatter = structlog.stdlib.ProcessorFormatter(
-        processors=[
-            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            renderer,
-        ],
+        processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
     )
 
     handler = logging.StreamHandler(sys.stderr)

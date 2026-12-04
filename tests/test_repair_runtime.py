@@ -115,7 +115,6 @@ async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
 
     task = runtime.journal.get(retired)
     assert task.attempt == prior and task.phase == Phase.READY
-    assert "worker-old" in runtime.workspace_migration(task)
     assert runtime.journal.get(runnable).attempt.host == "local"
 
 

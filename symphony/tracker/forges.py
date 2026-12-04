@@ -16,7 +16,7 @@ class GitLabPlatform(RepositoryPlatform):
     number_field, open_state = "iid", "opened"
     change_route, web_issue_route, web_change_route = "/merge_requests/", "/-/issues/", "/-/merge_requests/"
     issue_update_method, identity_login = "PUT", "username"
-    issue_states = ({"state_event": "close"}, {"state_event": "reopen"})
+    issue_close = {"state_event": "close"}
 
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
@@ -193,7 +193,7 @@ class GitHubPlatform(RepositoryPlatform):
     number_field, open_state = "number", "open"
     change_route, web_issue_route, web_change_route = "/pulls/", "/issues/", "/pull/"
     issue_update_method, identity_login = "PATCH", "login"
-    issue_states = ({"state": "closed"}, {"state": "open"})
+    issue_close = {"state": "closed"}
 
     async def object(self, ref):
         item = await self.api.request(self.route(ref))

@@ -119,15 +119,8 @@ def _clear_incident(task: Task) -> None:
 
 
 def _billable(task: Task) -> bool:
-    if not task.started:
-        return False
-    if not task.stopped:
-        return True
-    if task.phase != Phase.WAITING_CONDITION:
-        return False
-    if task.retry_at > task.clock_at:
-        return True
-    return False
+    return task.started and (not task.stopped or
+                             task.phase == Phase.WAITING_CONDITION and task.retry_at > task.clock_at)
 
 
 def _issue_observed(task: Task, obs: Observation, old: Observation | None, policy: Policy, at: int) -> None:
@@ -359,7 +352,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.observation = obs
         if task.ref.kind == TaskKind.WORK:
             _issue_observed(task, obs, old, policy, at)
-    elif event.kind == EventKind.COMMENT_JUDGED:
+    elif event.kind in {EventKind.COMMENT_JUDGED, EventKind.MERGE_REQUESTED}:
         return None
     elif event.kind == EventKind.CLAIM:
         if before.phase != Phase.READY or not task.stopped or data.get("version") != before.version or not event.owner or not event.attempt_id:
@@ -381,8 +374,6 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     elif event.kind == EventKind.CLOCK:
         if task.clock_at == at:
             return None
-    elif event.kind == EventKind.MERGE_REQUESTED:
-        return None
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due

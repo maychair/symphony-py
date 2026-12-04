@@ -139,18 +139,15 @@ class Runtime:
             scope = task.ref.source.platform_id
             if (task.phase == Phase.READY and task.stopped and not self.shadow and not self.draining
                     and self.capacity[scope] > 0 and scope not in self.admissions
-                    and not self.workspace_migration(task)
+                    and not self._remote_workspace(task)
                     and self.health[scope].get("admission_retry_at", 0) <= at):
                 job = asyncio.create_task(self._admit(scope))
                 self.admissions[scope] = job
                 job.add_done_callback(lambda _, k=scope: self.admissions.pop(k, None))
 
-    def workspace_migration(self, task: Task) -> str:
-        if task.ref.kind != TaskKind.WORK or task.phase != Phase.READY or not task.stopped or not task.attempt:
-            return ""
-        if task.attempt.host != "local":
-            return f"Workspace host {task.attempt.host!r} was removed. Migrate the workspace manually before resuming."
-        return ""
+    @staticmethod
+    def _remote_workspace(task: Task) -> bool:
+        return bool(task.ref.kind == TaskKind.WORK and task.attempt and task.attempt.host != "local")
 
     @staticmethod
     def _worker_state(platform, task):
@@ -166,7 +163,7 @@ class Runtime:
     def _eligible_host(self, platform, task, active):
         scope = platform.platform_id
         policy = platform.policy
-        if len(active) >= self.capacity[scope] or self.workspace_migration(task):
+        if len(active) >= self.capacity[scope] or self._remote_workspace(task):
             return None
         state = self._worker_state(platform, task)
         limit = self.state_slots[scope].get(state) if state else None
@@ -243,14 +240,8 @@ class Runtime:
 
     async def dispatch(self, call: Invocation, uncertain: bool) -> None:
         task = call.transition.after
-        if call.handler == "@judge":
-            self.journal.skip_call(call, "Comment Judge was removed")
-            return
-        if task.ref.kind.retired or call.handler == "@plans":
-            self.journal.skip_call(call, "Cross-repository plans were removed")
-            return
-        if call.name == "merge_cleanup":
-            self.journal.skip_call(call, "Post-merge cleanup was removed")
+        if task.ref.kind.retired or call.handler in {"@judge", "@plans"} or call.name == "merge_cleanup":
+            self.journal.skip_call(call, "Callback belongs to a retired capability")
             return
         current = self.journal.get(task.ref)
         if current is None:

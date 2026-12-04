@@ -51,19 +51,6 @@ class NativeRequestError(RuntimeError):
         self.retry_at = retry_at
 
 
-async def native_pages(request, route, key=None, *, error="Native list response must be an array"):
-    separator = "&" if "?" in route else "?"
-    for page in count(1):
-        items = await request(f"{route}{separator}per_page=100&page={page}")
-        if key:
-            items = items[key]
-        if not isinstance(items, list):
-            raise ValueError(error)
-        yield items
-        if len(items) < 100:
-            return
-
-
 class NativeAPI:
     def __init__(self, cli: str, host: str, root: str, environment: dict[str, str], *, protected: bool):
         self.cli, self.host, self.root = cli, host, root
@@ -142,7 +129,17 @@ class NativeAPI:
         return json.loads(body) if body.strip() else {}
 
     async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
-        return [item async for page in native_pages(self.request, suffix, key) for item in page]
+        separator = "&" if "?" in suffix else "?"
+        rows = []
+        for page in count(1):
+            items = await self.request(f"{suffix}{separator}per_page=100&page={page}")
+            if key:
+                items = items[key]
+            if not isinstance(items, list):
+                raise ValueError("Native list response must be an array")
+            rows.extend(items)
+            if len(items) < 100:
+                return rows
 
 
 class RepositoryPlatform(TaskPlatform):
@@ -152,7 +149,7 @@ class RepositoryPlatform(TaskPlatform):
     web_issue_route: str
     web_change_route: str
     issue_update_method: str
-    issue_states: tuple[dict[str, str], dict[str, str]]
+    issue_close: dict[str, str]
     identity_login: str
     number_field: str
     open_state: str
@@ -260,12 +257,7 @@ class RepositoryPlatform(TaskPlatform):
     async def close_issue(self, ref):
         if ref.kind != "issue":
             raise ValueError("Issue closure requires an Issue")
-        await self.api.request(self.route(ref), self.issue_update_method, self.issue_states[0])
-
-    async def reopen_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Reopen requires an Issue")
-        await self.api.request(self.route(ref), self.issue_update_method, self.issue_states[1])
+        await self.api.request(self.route(ref), self.issue_update_method, self.issue_close)
 
     def object_fields(self, item, url, description, labels):
         people = item.get("assignees") or []

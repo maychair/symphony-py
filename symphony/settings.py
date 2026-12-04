@@ -81,12 +81,9 @@ class Repository:
 class Service:
     def __init__(self, manifest: Path, state: Path | None = None, *, binding=None):
         self.path = manifest.resolve(strict=True)
-        self.definition = WorkflowLoader(self.path).load()
-        self.raw = self.definition.config
+        self.raw = WorkflowLoader(self.path).load().config
         self.state = (state or Path(self.raw.get("state_dir") or self.path.parent / ".symphony")).expanduser().resolve()
         self.repositories: list[Repository] = []
-        self.build = build_info()
-        self.topology = ""
         self.binding = binding
 
     async def load(self):
@@ -94,25 +91,21 @@ class Service:
             self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         definitions = self.raw.get("repositories")
         if definitions is None:
-            tracker = self.raw.get("tracker") or {}
-            name = self.raw.get("id") or self.path.parent.name
-            definitions = [{"id": name, "workflow": str(self.path)}]
+            definitions = [{"id": self.raw.get("id") or self.path.parent.name, "workflow": str(self.path)}]
         if not isinstance(definitions, list) or not definitions:
             raise ValueError("A service must contain at least one repository")
-        names = set()
         from symphony.platform import Registry
         registry = Registry()
         try:
             for entry in definitions:
                 name = entry["id"]
-                if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."} or name in names:
+                if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."} or name in registry.platforms:
                     raise ValueError("Invalid or duplicate repository name")
                 path = (self.path.parent / entry["workflow"]).resolve(strict=True)
                 wf = WorkflowLoader(path).load()
                 env = expand(entry.get("environment") or {}, os.environ)
                 raw = expand(wf.config, {**os.environ, **env})
                 platform, instructions = await self._platform(name, raw, env, path)
-                names.add(name)
                 self.repositories.append(Repository(name, path, raw, wf.prompt_template, env, platform, instructions))
                 if platform.policy.issue_enabled:
                     work_template(wf.prompt_template, name)
@@ -145,13 +138,12 @@ class Service:
         policy = Policy(assignee=str(tracker.get("assignee") or ""), versioned=provider.get("task_workflow", kind == "local"),
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
-                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity if self.binding else "",
+                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
                         host_slots=worker.get("max_concurrent_agents_per_host"),
                         issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")))
-        if self.binding and "backend" in agent:
+        if "backend" in agent:
             raise ValueError("Move agent.backend to the deployment execution configuration")
-        if self.binding:
-            self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})
+        self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})
         if kind == "local":
             directory = workflow.parent / tracker["directory"]
             return LocalFilePlatform(name, directory, policy, principal=policy.assignee or os.environ.get("USER", ""),
@@ -250,4 +242,4 @@ class Service:
                 render_work_prompt(repo.prompt, task)
                 row["prompt_rendered"] = True
             rows.append(row)
-        return {"build": self.build, "repositories": rows}
+        return {"build": build_info(), "repositories": rows}
