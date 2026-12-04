@@ -59,7 +59,7 @@ async def test_new_adapter_cannot_restart_an_old_attempt(tmp_path):
     binding = SimpleNamespace(identity="replacement")
     worker = WorkerExecution(None, platform, {}, "", tmp_path, {}, binding)
     task = SimpleNamespace(ref=SimpleNamespace(key="task"), attempt=SimpleNamespace(
-        id="attempt", owner="owner", backend="old"))
+        id="attempt", owner="owner", backend="old", host="local"))
     record = worker._record(task)
     record.parent.mkdir(parents=True)
     record.write_text(json.dumps({"owner": "owner", "backend": "old", "stage": "scheduled"}))
@@ -97,3 +97,13 @@ async def test_codex_stop_waits_for_app_server_to_release_the_writer(tmp_path):
     session.end.assert_awaited_once()
     assert receipt["thread"] == "thread"
     assert receipt["native_state"] == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker", ["host: worker.example", "ssh_hosts: [local, worker.example]"])
+async def test_preflight_rejects_nonlocal_worker(tmp_path, worker):
+    workflow = tmp_path / "WORKFLOW.md"
+    workflow.write_text(f"---\ntracker: {{kind: local, directory: tasks}}\nworker: {{{worker}}}\n---\n")
+    binding = SimpleNamespace(identity="fixture")
+    with pytest.raises(ValueError, match="Worker host must be local"):
+        await Service(workflow, tmp_path / "state", binding=binding).load()

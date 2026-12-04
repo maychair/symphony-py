@@ -190,10 +190,6 @@ class CursorNative(CommandSession):
 
 
 class CursorAdapter(CommandAdapter):
-    def validate(self, hosts, goal, hooks):
-        if any(host != "local" for host in hosts):
-            raise ValueError("Cursor requires a local worker")
-
     def can_resume(self, previous, cwd) -> bool:
         return bool(previous["stop"].get("resumable")) and previous.get("workspace") == str(cwd)
 

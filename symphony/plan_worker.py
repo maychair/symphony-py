@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import tempfile
-from pathlib import Path
 
 from symphony.domain import canonical, digest
 from symphony.plan import require, work
@@ -24,7 +22,7 @@ def tools_for(role):
              "additionalProperties": False}} for name in names]
 
 
-async def materialize_inputs(worker, task, cwd, native):
+async def materialize_inputs(worker, task, cwd):
     facts = task.observation.source_data["plan"]
     manager = worker.runtime.plans
     sources = {}
@@ -60,20 +58,9 @@ async def materialize_inputs(worker, task, cwd, native):
                 git(dest, "clone", "--no-local", "--no-checkout", str(location / "source.git"), "source")
                 git(dest / "source", "checkout", "--detach", art["version"])
         file = "report.md" if art["kind"] == "report" else "source"
-        published_path = dest / file
-        if task.attempt.host != "local":
-            with tempfile.TemporaryDirectory() as temporary:
-                payload = published_path
-                if file == "source":
-                    payload = Path(temporary) / "input.bundle"
-                    git(published_path, "bundle", "create", str(payload), "HEAD")
-                with payload.open("rb") as stream:
-                    await worker._remote(task, native, "input", key, "report" if file == "report.md" else "git",
-                                         art["version"], source=stream)
-            published_path = Path(native.native_cwd) / "inputs" / key / file
         pin(manager.directory, identity, art, {"consumer": facts["work"], "binding": facts["binding_sha"]})
         paths.append({"work": identity, "id": art["id"], "version": art["version"],
-                      "path": str(published_path)})
+                      "path": str(dest / file)})
     from symphony.tracker.files import write_atomic
     write_atomic(worker._record(task).parent / task.attempt.id / "inputs.json", {"inputs": paths})
 

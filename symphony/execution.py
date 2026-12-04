@@ -6,7 +6,6 @@ import fcntl
 import json
 import os
 import re
-import shlex
 import signal
 from contextlib import contextmanager
 from functools import partial
@@ -307,28 +306,8 @@ class WorkerExecution:
                                                    self.raw.get("worker") or {}, instructions=self.instructions,
                                                    host_tool=lambda name, args: self._tool(task, name, args)))
 
-    async def _remote(self, task, native, operation, *args, previous="", source=None):
-        config = self.raw.get("worker") or {}
-        options = ["-F", str(config["ssh_config"])] if config.get("ssh_config") else []
-        script = Path(__file__).with_name("remote_workspace.py").read_text()
-        command = shlex.join(["python3", "-c", script, operation, native.native_cwd, task.ref.key,
-                              task.attempt.owner, previous, *args])
-        proc = await asyncio.create_subprocess_exec("ssh", "-o", "BatchMode=yes", *options, "--", task.attempt.host, command,
-                stdin=source if source is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        async with child_deadline(proc, max(125, self.tick_timeout + 5)):
-            _, stderr = await proc.communicate()
-        if proc.returncode:
-            detail = stderr.decode(errors="replace").strip().splitlines()
-            raise ValueError(f"Remote workspace {operation} failed: {detail[-1] if detail else proc.returncode}")
-
-    async def _workspace_hook(self, task, native, cwd, name, created=False):
-        script = (self.raw.get("hooks") or {}).get(name)
-        if not script:
-            return
-        if task.attempt.host != "local":
-            await self._remote(task, native, "hook", name, script, str(self.tick_timeout))
-        elif name != "after_create" or created:
+    async def _workspace_hook(self, cwd, name, created=False):
+        if name != "after_create" or created:
             configured = getattr(self.hooks, name)
             if configured and not await self.hooks.run(name, configured, cwd, self.hook_environment) and name != "after_run":
                 raise ValueError(f"{name} workspace hook failed")
@@ -610,6 +589,9 @@ class WorkerExecution:
         transient = workspace_owned = runs_hooks = False
         jobs = []
         ident = task.attempt.id
+        if task.attempt.host != "local":
+            self._uncertain(task, "Migrate the remote workspace before resuming")
+            return
         try:
             previous = self._previous(task)
             current, fresh = await self._observe(task, task.observation, "admission:" + ident)
@@ -634,31 +616,28 @@ class WorkerExecution:
             runs_hooks = task.ref.kind == TaskKind.WORK or needs_checkout
             goal = bool(self.raw.get("agent", {}).get("goal_mode") and (task.ref.kind == TaskKind.WORK or developer))
             self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
-            if task.attempt.host != "local":
-                await self._remote(task, native, "acquire", previous=previous.get("owner", "") if previous.get("stop") else "")
             workspace_owned = True
             self.event(task, EventKind.ALLOCATING, {"workspace": native.native_cwd, "goal": goal})
             if runs_hooks:
                 prepared = read_record(self.pool.lease_path(task)).get("prepared")
-                local_checkout = needs_checkout and task.attempt.host == "local"
-                if prepared and local_checkout and not await self._valid_checkout(cwd):
+                if prepared and needs_checkout and not await self._valid_checkout(cwd):
                     prepared = False
                     self.pool.set_prepared(task, False)
                 try:
-                    await self._workspace_hook(task, native, cwd, "after_create", not prepared)
+                    await self._workspace_hook(cwd, "after_create", not prepared)
                 except ValueError as exc:
                     raise ProtocolError(str(exc)) from exc
-                if local_checkout and not prepared and not await self._valid_checkout(cwd):
+                if needs_checkout and not prepared and not await self._valid_checkout(cwd):
                     raise ProtocolError("Development requires a valid Git checkout prepared by the project hook")
                 if not prepared:
                     self.pool.set_prepared(task, True)
-                await self._workspace_hook(task, native, cwd, "before_run")
-                if local_checkout and (self.raw.get("hooks") or {}).get("before_run") and not await self._valid_checkout(cwd):
+                await self._workspace_hook(cwd, "before_run")
+                if needs_checkout and (self.raw.get("hooks") or {}).get("before_run") and not await self._valid_checkout(cwd):
                     self.pool.set_prepared(task, False)
                     raise ProtocolError("before_run left no valid Git checkout")
             if task.ref.kind == TaskKind.MEMBER:
                 from symphony.plan_worker import materialize_inputs
-                await materialize_inputs(self, task, cwd, native)
+                await materialize_inputs(self, task, cwd)
             if stop_signal.is_set():
                 return
             native.tools.extend(getattr(self.platform, "agent_tools", []))
@@ -728,7 +707,7 @@ class WorkerExecution:
                     raise ProtocolError("Execution adapter returned no stop evidence")
                 if workspace_owned and runs_hooks:
                     try:
-                        await self._workspace_hook(task, native, cwd, "after_run")
+                        await self._workspace_hook(cwd, "after_run")
                     except (OSError, ValueError, TimeoutError) as error:
                         log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
                 outcome = {"transient": transient, "scheduled_stop": stop_signal.is_set()}
@@ -756,7 +735,9 @@ class WorkerExecution:
             if task.ref.kind == TaskKind.REVIEW:
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
             return
-        if stage == "stopped" or "stop" in record:
+        if task.attempt.host != "local":
+            reason = "Confirm the remote execution stopped before migrating its workspace"
+        elif stage == "stopped" or "stop" in record:
             reason = missing_stop
         elif stage == "uncertain":
             reason = record.get("reason") or unknown

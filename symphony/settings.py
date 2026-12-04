@@ -139,20 +139,20 @@ class Service:
         ws = raw.get("workspace") or {}
         worker = raw.get("worker") or {}
         hosts = worker.get("ssh_hosts") or []
-        if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"[\w.@:-]+", h) for h in hosts):
-            raise ValueError("Invalid SSH worker hosts")
-        host = worker.get("host") or (hosts[0] if hosts else "local")
+        if ((worker.get("host") or "local") != "local"
+                or not isinstance(hosts, list) or any(host != "local" for host in hosts)):
+            raise ValueError("Worker host must be local")
         interval = (raw.get("polling") or {}).get("interval_ms", 30000)
         policy = Policy(assignee=str(tracker.get("assignee") or ""), versioned=provider.get("task_workflow", kind == "local"),
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
                         budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity if self.binding else "",
-                        host=host, hosts=hosts or [host], host_slots=worker.get("max_concurrent_agents_per_host"),
+                        host_slots=worker.get("max_concurrent_agents_per_host"),
                         issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")))
         if self.binding and "backend" in agent:
             raise ValueError("Move agent.backend to the deployment execution configuration")
         if self.binding:
-            self.binding.adapter.validate([host, *hosts], bool(agent.get("goal_mode")), raw.get("hooks") or {})
+            self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})
         if kind == "local":
             directory = workflow.parent / tracker["directory"]
             return LocalFilePlatform(name, directory, policy, principal=policy.assignee or os.environ.get("USER", ""),
@@ -254,7 +254,7 @@ class Service:
                                  "routed": obs.routed, "agreement": obs.agreement.ref if obs.agreement else None}
             if p.policy.issue_enabled:
                 attempt = Attempt(id="preflight", owner="preflight", generation=1, input_version=digest(obs),
-                                  role="work", backend=p.policy.backend, host=p.policy.host)
+                                  role="work", backend=p.policy.backend, host="local")
                 task = Task(ref=TaskRef(source=ref), phase=Phase.RUNNING, started=True, generation=1, attempt=attempt,
                             observation=obs, agreement=obs.agreement, budget_ms=p.policy.budget_ms)
                 render_work_prompt(repo.prompt, task)

@@ -214,3 +214,18 @@ async def test_late_work_submission_is_rejected_after_native_close(tmp_path, nam
     assert current.observation.closed_at == "now"
     assert current.attempt.submitted is None
     assert current.question is None
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_remote_record_never_recovers_locally(tmp_path):
+    task, _ = running_task()
+    task.attempt.host = "retired.example"
+    worker = WorkerExecution(None, None, {}, "", tmp_path, {}, SimpleNamespace(identity=task.attempt.backend))
+    worker._save(task, stage="thread", thread="remote-thread", workspace="/remote")
+    worker.event = Mock()
+
+    await worker.recover(task)
+
+    assert worker.event.call_args.args[1] == EventKind.UNCERTAIN
+    assert "remote execution" in worker.event.call_args.args[2]["reason"]
+    assert worker._running == {}

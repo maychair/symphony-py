@@ -4,8 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shlex
-from pathlib import Path
 
 from symphony.domain import TaskKind, canonical
 from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
@@ -28,12 +26,8 @@ SPECS = [
 
 
 class CodexNative(CommandSession):
-    def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
+    def __init__(self, config, cwd, env, *, model, effort):
         super().__init__(config["command"], cwd, env, model=model, effort=effort)
-        self.native_cwd = remote_cwd or self.native_cwd
-        if host != "local":
-            command = "cd -- " + shlex.quote(self.native_cwd) + " && exec " + shlex.join(self.argv)
-            self.argv = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
         self.timeout = config.get("read_timeout_ms", 30000) / 1000
         self.config = config
         self.reader = None
@@ -248,12 +242,8 @@ class CodexAdapter(CommandAdapter):
         return True  # bind confirms the native thread is idle and owns this workspace.
 
     def session(self, request):
-        remote = request.worker
-        host = request.task.attempt.host
-        remote_cwd = str(Path(remote.get("workspace_root", request.workspace_root)) / request.cwd.name)
         model, effort = _model_options(self.options, request.task)
-        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort, host=host,
-                           remote_cwd=remote_cwd if host != "local" else None, ssh_config=remote.get("ssh_config"))
+        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort)
 
 
 def _model_options(options, task):

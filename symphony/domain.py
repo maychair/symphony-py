@@ -330,8 +330,6 @@ class Policy(Record):
     publish_results: bool = True
     budget_ms: int = Field(default=21600000, gt=0)
     backend: str = ""
-    host: str = "local"
-    hosts: list[str] = Field(default_factory=list)
     host_slots: int | None = Field(default=None, gt=0)
     issue_cleanup: bool = False
     retry_backoff_ms: int = Field(default=1000, ge=0)

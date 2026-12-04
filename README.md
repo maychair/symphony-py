@@ -85,6 +85,8 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 ## 配置执行适配器
 
+工作区和执行器均在调度服务本机运行。升级前请停止 SSH worker 的在途执行，并核对停止凭证和工作区归属。
+
 由服务管理员在仓库外创建 JSON 文件，将其绝对路径设为服务环境变量 `SYMPHONY_EXECUTION_CONFIG`。单仓和多仓服务均在启动和预检时读取它。移除工作流中的 `agent.backend`，将命令、模型和审查模型迁入适配器的 `options`。更换适配器前暂停派工并等待现有执行停止，再重启服务。
 
 内置执行适配器为 `symphony.transports:CodexAdapter` 和 `symphony.cursor_native:CursorAdapter`。从 OMP 升级时，先在旧部署停止现有执行，再切换适配器。保留原 Python 状态目录以读取已写入 SQLite 的 OMP 执行历史。外部 Elixir 和 OMP 日志应单独留档。

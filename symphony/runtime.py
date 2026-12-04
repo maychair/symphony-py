@@ -5,7 +5,6 @@ import asyncio
 import fcntl
 import os
 import uuid
-from collections import Counter
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -183,8 +182,7 @@ class Runtime:
     def workspace_migration(self, task: Task) -> str:
         if task.ref.kind != TaskKind.WORK or task.phase != Phase.READY or not task.stopped or not task.attempt:
             return ""
-        policy = self.registry.for_task(task.ref).policy
-        if task.attempt.host not in (policy.hosts or [policy.host]):
+        if task.attempt.host != "local":
             return f"Workspace host {task.attempt.host!r} was removed. Migrate the workspace manually before resuming."
         return ""
 
@@ -208,11 +206,9 @@ class Runtime:
         limit = self.state_slots[scope].get(state) if state else None
         if limit is not None and sum(self._worker_state(platform, t) == state for t in active) >= limit:
             return None
-        configured = policy.hosts or [policy.host]
-        hosts = [task.attempt.host] if task.attempt and task.ref.kind == TaskKind.WORK else configured
-        used = Counter(t.attempt.host for t in active)
-        available = [h for h in hosts if h in configured and (not policy.host_slots or used[h] < policy.host_slots)]
-        return min(available, key=used.__getitem__, default=None)
+        if policy.host_slots and sum(t.attempt.host == "local" for t in active) >= policy.host_slots:
+            return None
+        return "local"
 
     async def _admit(self, scope):
         platform = self.registry.platforms[scope]

@@ -463,7 +463,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.publication = None
         task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
                                input_version=event.source_version, role=task.ref.kind.value,
-                               backend=policy.backend, host=data.get("host", policy.host))
+                               backend=policy.backend, host=data.get("host", "local"))
         if task.ref.kind == TaskKind.MEMBER:
             task.attempt.role = task.observation.source_data["plan"]["role"]
         elif task.ref.kind == TaskKind.REVIEW:
