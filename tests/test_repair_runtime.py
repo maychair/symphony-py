@@ -11,7 +11,6 @@ from symphony.domain import (
 from symphony import ingress as ingress_module
 from symphony.ingress import Ingress
 from symphony.journal import Journal
-from symphony.legacy import import_task
 from symphony.observability import Views, task_app
 from symphony.platform import StateCallback, TaskPlatform, invocation
 from symphony.runtime import Runtime
@@ -78,7 +77,8 @@ def attempt(ident, *, backend="fixture", host="local", stopped=False, thread="",
 def seed(runtime, obs, *, previous=None, phase=Phase.READY):
     task = Task(ref=TaskRef(source=obs.source), observation=obs, phase=phase, attempt=previous,
                 started=bool(previous), generation=previous.generation if previous else 0)
-    import_task(runtime.journal, task, "fixture", "seed", {})
+    with runtime.journal.transaction() as db:
+        runtime.journal.save_snapshot(db, task, "seed", 1)
     return task.ref
 
 
@@ -284,7 +284,8 @@ async def test_native_publication_recovers_without_reposting_after_lost_receipt(
     runtime = Runtime(Journal(path))
     executor = SimpleNamespace(actions=lambda change: [])
     runtime.register_platform(platform, 1, executor)
-    import_task(runtime.journal, task, "fixture", "seed", {})
+    with runtime.journal.transaction() as db:
+        runtime.journal.save_snapshot(db, task, "seed", 1)
     change = Transition(
         before=task.model_copy(update={"publication": None}), after=task, changed=["publication"],
         event=TaskEvent(task=task_ref, kind=EventKind.PUBLICATION, id="publish", at=1),

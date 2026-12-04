@@ -10,7 +10,6 @@ import pytest
 from symphony.domain import Agreement, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskRef, digest
 from symphony.execution import AgreementChanged, WorkerExecution, render_work_prompt, validator_output
 from symphony.journal import Journal
-from symphony.legacy import import_task
 from symphony.lifecycle import advance
 from symphony.platform import observation_event
 from symphony.tracker.files import LocalFilePlatform
@@ -36,7 +35,8 @@ def running_task():
 def test_session_metadata_survives_journal_reopen(tmp_path):
     task, policy = running_task()
     journal = Journal(tmp_path / "tasks.sqlite3")
-    import_task(journal, task, "fixture", "1", {})
+    with journal.transaction() as db:
+        journal.save_snapshot(db, task, "seed", 1)
     updates = [
         ({"model": None, "effort": None}, ("", "")),
         ({"model": "worker", "effort": "low"}, ("worker", "low")),
@@ -57,7 +57,8 @@ def test_session_metadata_survives_journal_reopen(tmp_path):
 def test_preexisting_null_session_snapshot_can_be_read(tmp_path):
     task, _ = running_task()
     journal = Journal(tmp_path / "tasks.sqlite3")
-    import_task(journal, task, "fixture", "1", {})
+    with journal.transaction() as db:
+        journal.save_snapshot(db, task, "seed", 1)
     with journal.transaction() as db:
         db.execute("UPDATE tasks SET body=json_set(body, '$.attempt.model', NULL, '$.attempt.effort', NULL) WHERE key=?",
                    (task.ref.key,))

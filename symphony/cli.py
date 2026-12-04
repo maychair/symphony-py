@@ -77,7 +77,7 @@ async def reconfigure(service, runtime):
                         {k: v for k, v in before.raw.items() if k not in mutable} !=
                         {k: v for k, v in repo.raw.items() if k not in mutable}):
                     raise ValueError("Changing tracker, execution transport or workspace bindings requires a restart")
-                for key in ("backend", "goal_mode", "run_journal_dir"):
+                for key in ("backend", "goal_mode"):
                     if before.raw.get("agent", {}).get(key) != repo.raw.get("agent", {}).get(key):
                         raise ValueError("Changing execution ownership requires a restart")
                 updates.append((before, repo, runtime.executors[before.name]))

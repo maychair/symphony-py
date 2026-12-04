@@ -63,7 +63,6 @@ class Runtime:
         self.stop = asyncio.Event()
         self.build: dict = {}
         self.plans = None
-        self.repositories = []
 
     def register_platform(self, platform: TaskPlatform, slots: int, executor: Execution,
                           *, state_slots: dict[str, int] | None = None) -> None:
@@ -404,7 +403,6 @@ class Runtime:
                 await asyncio.sleep(0.15)
 
     async def serve(self) -> None:
-        from symphony.legacy import load_legacy, own_review_history, review_directory
         with ExitStack() as ownership:
             ownership.enter_context(own_journal(self.journal.path))
             if not self.shadow:
@@ -414,10 +412,6 @@ class Runtime:
                     raise ValueError("Platform owner directory must be private to the service account")
                 for scope in sorted(self.registry.scopes):
                     ownership.enter_context(own_journal(directory / digest(scope)))
-                history_dirs = {path for repo in self.repositories if (path := review_directory(repo)) is not None}
-                for path in sorted(history_dirs):
-                    ownership.enter_context(own_review_history(path))
-            load_legacy(self, self.repositories)
             self.journal.recover()
             if self.plans:
                 for ref in self.plans.sources():
