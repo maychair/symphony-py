@@ -222,7 +222,6 @@ class Service:
         judge_config = None if shadow else JudgeConfig.load(os.environ.get("SYMPHONY_JUDGE_CONFIG"))
         judge = OpenAIJudge(judge_config, os.environ.get("SYMPHONY_JUDGE_API_KEY", "")) if judge_config else None
         runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, judge=judge)
-        runtime.build = self.build
         for repo in self.repositories:
             if isinstance(repo.platform, RepositoryPlatform):
                 repo.platform.judge_mode = judge_config.mode if judge_config else ""

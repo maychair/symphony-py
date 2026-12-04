@@ -13,8 +13,8 @@ import uvicorn
 
 from symphony.errors import SymphonyError
 from symphony.logging_ import configure_logging, get_logger
-from symphony.observability import task_app
-from symphony.settings import Service, expand
+from symphony.settings import Service
+from symphony.webhooks import webhook_app
 
 log = get_logger(__name__)
 
@@ -119,10 +119,7 @@ async def run(args):
     http = None
     try:
         if port is not None:
-            import os
-            board = service.raw.get("taskboard") or {}
-            token = expand(board.get("control_token") or board.get("operator_token") or os.getenv("SYMPHONY_TASKBOARD_OPERATOR_TOKEN", ""), os.environ)
-            http = uvicorn.Server(uvicorn.Config(task_app(runtime, token), host=server_cfg.get("host", "127.0.0.1"),
+            http = uvicorn.Server(uvicorn.Config(webhook_app(runtime), host=server_cfg.get("host", "127.0.0.1"),
                                   port=port, log_level="warning", access_log=False))
             http.capture_signals = nullcontext
             tasks.append(asyncio.create_task(http.serve()))

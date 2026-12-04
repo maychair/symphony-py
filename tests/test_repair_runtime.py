@@ -1,16 +1,17 @@
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from symphony.domain import (
     Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition,
 )
 from symphony.journal import Journal
-from symphony.observability import Views, task_app
 from symphony.platform import StateCallback, TaskPlatform, invocation
 from symphony.runtime import Runtime
 from symphony.tracker.forges import GitLabPlatform
+from symphony.webhooks import webhook_app
 
 
 class Platform(TaskPlatform):
@@ -79,6 +80,31 @@ def seed(runtime, obs, *, previous=None, phase=Phase.READY):
 
 
 @pytest.mark.asyncio
+async def test_direct_webhook_authenticates_and_deduplicates(tmp_path):
+    runtime, platform = scheduler(tmp_path)
+    transport = httpx.ASGITransport(app=webhook_app(runtime))
+    headers = {"X-Gitlab-Event": "Issue Hook", "X-Gitlab-Event-UUID": "same"}
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        route = "/api/v1/webhooks/gitlab"
+        body = {"project": {"id": 20}, "object_kind": "issue"}
+        response = await client.post(route, json=body, headers=headers)
+        assert (response.status_code, response.json()) == (403, {"error": {"code": "event_authentication_failed", "message": "event authentication failed"}})
+        headers["X-Gitlab-Token"] = platform.secret
+        response = await client.post(route, json=body, headers=headers)
+        assert (response.status_code, response.json()) == (202, {"accepted": False, "ignored": True})
+        issue(platform, key="1")
+        for _ in range(2):
+            response = await client.post(route, json=body, headers=headers)
+            assert response.status_code == 202
+            assert response.json()["targets"] == [source("1").model_dump()]
+
+    hint, = runtime.journal.pending_hints(platform.platform_id, 10**15)
+    assert hint["generation"] == 1
+    delivery, = runtime.journal.lookup("SELECT id FROM deliveries")
+    assert delivery["id"] == "same"
+
+
+@pytest.mark.asyncio
 async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
     runtime, platform = scheduler(tmp_path)
     prior = attempt("retained-remote", host="worker-old", stopped=True)
@@ -89,10 +115,7 @@ async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
 
     task = runtime.journal.get(retired)
     assert task.attempt == prior and task.phase == Phase.READY
-    blocked, = Views(runtime).snapshot()["blocked"]
-    assert blocked["identifier"] == "1"
-    assert "worker-old" in blocked["next_action"]
-    assert "Migrate the workspace manually" in Views(runtime).card(task)["next_action"]
+    assert "worker-old" in runtime.workspace_migration(task)
     assert runtime.journal.get(runnable).attempt.host == "local"
 
 
@@ -147,8 +170,10 @@ def test_legacy_omp_counters_stay_bound_to_attempt_after_resave(tmp_path):
             body = json.dumps({**task.model_dump(mode="json"), "attempt": att})
             db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (ref.key, version, str(version), version, body))
 
-    usage = Views(runtime).snapshot()["codex_totals"]
-    assert usage["input_tokens"] == usage["total_tokens"] == 7 + 11 + 4
+    saved = Journal(runtime.journal.path).lookup("SELECT body FROM history WHERE version >= 2 ORDER BY version")
+    attempts = [Task.model_validate_json(row[0]).attempt for row in saved]
+    assert [a.tokens["inputTokens"] for a in attempts] == [5, 7, 11, 3, 4]
+    assert [a.attempt_token_counts for a in attempts] == [True, True, True, False, False]
 
 
 @pytest.mark.asyncio

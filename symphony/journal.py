@@ -15,10 +15,6 @@ from symphony.domain import (
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS legacy (
-    task TEXT NOT NULL, source TEXT NOT NULL, version TEXT NOT NULL, body TEXT NOT NULL,
-    PRIMARY KEY(task,source,version)
-);
 CREATE TABLE IF NOT EXISTS cursors (platform TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox (
     seq INTEGER PRIMARY KEY, task TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL,

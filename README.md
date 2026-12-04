@@ -17,7 +17,7 @@ uv run --locked symphony "$demo/WORKFLOW.md" --preflight --issue example-summary
 uv run --locked symphony "$demo/WORKFLOW.md" --port 8080
 ```
 
-预检会打印任务 ID、原始文件位置和当前约定的版本标识。服务启动后，打开 `http://127.0.0.1:8080/` 查看任务看板。示例初始为 `ready: false`。在打印出的示例目录里编辑 `tasks/summary.yaml`，把 `ready` 改成 `true` 并保存，服务就会调度它。按 `Ctrl+C` 停止服务。[示例工作流](examples/local/WORKFLOW.md) · [任务文件](examples/local/tasks/summary.yaml)
+预检会打印任务 ID、原始文件位置和当前约定的版本标识。启动服务后，通过终端日志查看执行进度。示例初始为 `ready: false`。在打印出的示例目录里编辑 `tasks/summary.yaml`，把 `ready` 改成 `true` 并保存，服务就会调度它。按 `Ctrl+C` 停止服务。[示例工作流](examples/local/WORKFLOW.md) · [任务文件](examples/local/tasks/summary.yaml)
 
 任务文件里的 `id` 在改名后仍标识同一任务。执行阶段、问题、交付结果和回执写入 `tasks/.symphony-output/`。回答问题时，在任务文件的 `replies` 中新增一项，填写唯一的 `id`、带时区的 `at`、问题 ID（`question`）、当前约定的引用（`contract`）和答复正文（`body`）。
 
@@ -72,7 +72,7 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 启用 `task_workflow` 后，可按以下顺序发起任务。
 
-1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。默认按开发任务处理。需要调研或混合任务时，先加 `type:research` 或 `type:mixed`。可加 `symphony:todo` 将任务放上看板。
+1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。默认按开发任务处理。需要调研或混合任务时，先加 `type:research` 或 `type:mixed`。
 2. 负责人加一次 `symphony:ready` 即可启动普通任务。Symphony 会从正文的 Markdown 复选项提取验收条件，正文没有复选项时使用整段正文，并自动发布任务约定摘要。贴标后修改正文时，负责人需重新贴标确认新版本。正文内含结构化约定的任务继续用候选评论确认。
 3. 执行期间需要补充信息时，负责人在原 Issue 回复问题。收到交付清单后，验收人核对当前版本并添加 `symphony:accept`。约定允许自动关闭时，服务关闭当前 Issue。启用 `workspace.release_on_close` 后，该 Issue 可以独立归还自己的工作区。
 

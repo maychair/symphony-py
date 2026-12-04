@@ -61,7 +61,6 @@ class Runtime:
         self.admissions: dict[str, asyncio.Task] = {}
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
-        self.build: dict = {}
         self.plans = None
 
     def register_platform(self, platform: TaskPlatform, slots: int, executor: Execution,
