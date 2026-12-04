@@ -35,38 +35,22 @@ class WorkflowLoader:
     def _parse(text: str) -> tuple[dict, str]:
         """Split text into front matter dict and prompt template string."""
         lines = text.split("\n")
-
-        if not lines or lines[0].strip() != "---":
+        if lines[0].strip() != "---":
             return {}, text.strip()
-
-        # Find closing separator
-        end_idx = None
-        for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
-                end_idx = i
-                break
-
-        if end_idx is None:
+        boundary = next((index for index, line in enumerate(lines[1:], 1) if line.strip() == "---"), None)
+        if boundary is None:
             return {}, text.strip()
-
-        front_matter_text = "\n".join(lines[1:end_idx])
-        prompt_text = "\n".join(lines[end_idx + 1 :]).strip()
-
-        if not front_matter_text.strip():
-            return {}, prompt_text
 
         try:
-            parsed = yaml.safe_load(front_matter_text)
-        except yaml.YAMLError as e:
-            raise WorkflowError("workflow_parse_error", f"Invalid YAML: {e}") from e
-
+            parsed = yaml.safe_load("\n".join(lines[1:boundary]))
+        except yaml.YAMLError as error:
+            raise WorkflowError("workflow_parse_error", f"Invalid YAML: {error}") from error
         if parsed is None:
-            return {}, prompt_text
-
+            parsed = {}
         if not isinstance(parsed, dict):
             raise WorkflowError(
                 "workflow_front_matter_not_a_map",
                 f"Front matter must be a mapping, got {type(parsed).__name__}",
             )
 
-        return parsed, prompt_text
+        return parsed, "\n".join(lines[boundary + 1 :]).strip()
