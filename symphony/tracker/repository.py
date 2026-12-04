@@ -7,7 +7,7 @@ import os
 import re
 from abc import abstractmethod
 from itertools import count
-from urllib.parse import urlencode, urlsplit, unquote
+from urllib.parse import urlencode, urlsplit
 
 from symphony.process import child_deadline
 from symphony.domain import (
@@ -15,7 +15,7 @@ from symphony.domain import (
     canonical, digest,
 )
 from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
-from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
+from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
@@ -78,10 +78,10 @@ class NativeAPI:
         if protected:
             self.env["AGENT_GITLAB_REQUIRED"] = "1"
 
-    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None, *, include_status=False):
+    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None):
         if suffix and not suffix.startswith(("/", "?")) or ".." in suffix or "#" in suffix:
             raise ValueError("Invalid repository API route")
-        return await self._request(self.root + suffix, method, data, include_status=include_status)
+        return await self._request(self.root + suffix, method, data)
 
     async def github_query(self, query: str, variables: dict) -> dict:
         if self.protected:
@@ -91,13 +91,13 @@ class NativeAPI:
             raise ValueError("GitHub returned no verified Issue edit metadata")
         return result["data"]
 
-    async def _request(self, route: str, method: str, data: dict | None, *, include_status=False):
+    async def _request(self, route: str, method: str, data: dict | None):
         if self.identity_error:
             raise self.identity_error
         if self.rate_available_at > now_ms():
             raise NativeRequestError(route, method, 429, False, retry_at=self.rate_available_at)
         args = [self.cli, "api", "--hostname", self.host, "--method", method, route]
-        if include_status or not self.protected:
+        if not self.protected:
             args.append("--include")
         if data is not None:
             args.extend(("--header", "Content-Type: application/json", "--input", "-"))
@@ -139,11 +139,7 @@ class NativeAPI:
             if error.identity_failure:
                 self.identity_error = error
             raise error
-        if not include_status:
-            return json.loads(body) if body.strip() else {}
-        if not response:
-            raise ValueError("Unrecognized native REST response")
-        return {"status": status_code, "body": json.loads(body) if body.strip() else None}
+        return json.loads(body) if body.strip() else {}
 
     async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
         return [item async for page in native_pages(self.request, suffix, key) for item in page]
@@ -191,78 +187,6 @@ class RepositoryPlatform(TaskPlatform):
     @property
     def native_scope(self):
         return self.provider, self.host, self.scope
-
-    @property
-    def tool_name(self):
-        return self.provider + "_api"
-
-    @property
-    def agent_tools(self):
-        methods = ["GET", "POST", "PUT", "DELETE"]
-        if self.provider == "github":
-            methods.append("PATCH")
-        query_key = "query" if self.provider == "gitlab" else "params"
-        return [{"name": self.tool_name, "description": "Call the registered repository's native REST API.",
-                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["method", "path"],
-                                 "properties": {"method": {"enum": methods}, "path": {"type": "string"},
-                                                query_key: {"type": ["object", "null"]}, "body": {}}}}]
-
-    async def native_tool(self, args):
-        schema = self.agent_tools[0]["inputSchema"]["properties"]
-        method = args.get("method", "")
-        method = method.strip().upper() if isinstance(method, str) else ""
-        path = args.get("path")
-        query = args.get("query" if self.provider == "gitlab" else "params")
-        data = args.get("body")
-        if (not set(args) <= set(schema) or method not in schema["method"]["enum"] or not isinstance(path, str)
-                or not path.startswith("/") or re.search(r"[:?#\\\s\x00-\x1f\x7f]", path)
-                or query is not None and not isinstance(query, dict)
-                or data is not None and not isinstance(data, dict)):
-            raise ValueError("Invalid native REST request")
-        paths = ["/" + self.api.root]
-        if self.provider == "gitlab":
-            paths.append("/projects/" + self.scope)
-        root = next((r for r in paths if path == r or path.startswith(r + "/")), "")
-        suffix = path[len(root):]
-        decoded = unquote(suffix)
-        if (not root or re.search(r"[%:?#\\\s\x00-\x1f\x7f]", decoded)
-                or "//" in decoded or method != "GET" and re.search(r"%2f", suffix, re.I)
-                or any(part in {".", ".."} for part in decoded.split("/"))):
-            raise ValueError("Native REST request must stay in the registered repository")
-        if method == "POST" and decoded.rstrip("/") == "/issues":
-            raise ValueError("Issue creation requires explicit authorization through the repository CLI")
-        if method != "GET":
-            self._guard_native_write(decoded, method, query or {}, data or {})
-        if query:
-            if any(not isinstance(k, str) or not isinstance(v, (str, int, float, bool, list))
-                   for k, v in query.items()):
-                raise ValueError("Invalid REST query")
-            suffix += "?" + urlencode(query, doseq=True)
-        try:
-            return await self.api.request(suffix, method, data, include_status=True)
-        except NativeRequestError as exc:
-            if not exc.status or exc.identity_failure:
-                raise
-            return {"status": exc.status, "body": {"message": str(exc)}}
-
-    def _guard_native_write(self, path, method, query, body):
-        if re.match(r"^/(?:hooks|members|access_tokens|deploy_(?:keys|tokens)|keys|invitations|collaborators)(?:/|$)", path):
-            raise ValueError("Repository access and delivery settings require operator authorization")
-        if not self.policy.versioned or not path.startswith("/issues/"):
-            return
-        if method != "POST" or not re.fullmatch(r"/issues/[1-9][0-9]*/(?:notes|discussions|comments)", path):
-            raise ValueError("Issue state and authority belong to the assignee")
-        field = "body"
-        if (set(query) - {field} or set(body) - {field} or field in query and field in body
-                or not isinstance(text := body.get(field, query.get(field)), str)
-                or PAUSE.fullmatch(text.strip()) or RESUME.fullmatch(text.strip())
-                or re.search(r"(?m)^\s*/[A-Za-z]\w*(?:\s|$)", text)):
-            raise ValueError("Worker comments cannot change Issue state or authority")
-        if "<!-- symphony-" in text:
-            block = parse_block(text, {"workflow"}, final=True)
-            if (not block or block[1].get("action") != "manifest" or "authority" in block[1]
-                    or text.count("<!-- symphony-") != 1):
-                raise ValueError("Human control decisions cannot be authored by a worker")
 
     def source(self, kind: str, number) -> SourceRef:
         if kind not in {"issue", self.change_kind} or not re.fullmatch(r"[1-9][0-9]*", str(number)):

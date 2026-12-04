@@ -236,7 +236,6 @@ class Service:
                    "backend": p.policy.backend, "goal_mode": bool(repo.raw.get("agent", {}).get("goal_mode")),
                    "listener": "webhook" if getattr(p, "event_driven", False) else "poll/watch",
                    "workflow_sha256": hashlib.sha256(repo.path.read_bytes()).hexdigest()}
-            row["native_tools"] = [s["name"] for s in getattr(p, "agent_tools", [])]
             ref = SourceRef(platform_id=p.platform_id, scope=p.scope, kind="issue", key=str(issue or "1"))
             obs = Observation(source=ref, title="Preflight", description="Workflow prompt preflight")
             if issue is not None:

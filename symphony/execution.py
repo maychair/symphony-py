@@ -457,10 +457,6 @@ class WorkerExecution:
             if current.attempt.submitted:
                 raise ValueError("This execution already submitted its result")
             return await self._finish_review(current, args)
-        if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
-            if review and str(args.get("method", "")).strip().upper() != "GET":
-                raise ValueError("Review writes must use the fixed-revision publication callback")
-            return await self.platform.native_tool(args)
         if name == "task_handoff" and not review:
             kind, message = args.get("kind"), args.get("message") or args.get("reason")
             if kind not in {"decision", "review", "blocked"} or not isinstance(message, str) or not message.strip():
@@ -613,7 +609,6 @@ class WorkerExecution:
                     raise ProtocolError("before_run left no valid Git checkout")
             if stop_signal.is_set():
                 return
-            native.tools.extend(getattr(self.platform, "agent_tools", []))
             if task.ref.kind == TaskKind.REVIEW:
                 native.tools.append({"name": "review_context", "description": "Read the native fixed revision and changed files.",
                                      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}})
