@@ -151,3 +151,67 @@ async def test_plan_delivery_uses_one_native_read_and_requires_verification_of_t
     assert stages == [{**artifact, "stages": ["verified", "delivered"], "delivered_version": merged}]
     native.assert_awaited_once_with(("pr", "1"))
     verify_retained.assert_called_once_with(manager.directory, entry["identity"], artifact)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ("root", "member"))
+async def test_cross_repository_plan_reuses_target_observation(tmp_path, target):
+    from symphony.domain import Policy, TaskKind
+    from symphony.journal import Journal
+    from symphony.plan import work
+    from symphony.tracker.decisions import trailer
+    from symphony.tracker.forges import GitHubPlatform
+
+    platforms = {}
+    for number, name in enumerate(("root", "member"), 1):
+        platforms[name] = GitHubPlatform(
+            name, str(number), Policy(versioned=False), host="example.test", slug=f"team/{name}", api=None,
+            provider={}, interval_ms=100, web_base=f"https://example.test/team/{name}", instructions="fixture",
+        )
+    sources = {name: p.source("issue", 1) for name, p in platforms.items()}
+    root, member = (p.review_work(sources[name]) for name, p in platforms.items())
+
+    def contract(identity, parent, mode, acceptor):
+        body = {
+            "schema_version": 2, "work": identity, "parent": parent, "goal": "Publish a report", "non_goals": [],
+            "authorizer": "7", "acceptor": acceptor, "acceptance_mode": mode, "budget_ms": 100,
+            "criteria": ["report"], "criteria_details": {"report": "Fixed scope"},
+            "deliverables": [{"id": "report", "kind": "report", "criteria": ["report"]}],
+            "verification_checks": {"report": ["review"]},
+        }
+        return {**body, "contract_sha": digest(body)}
+
+    root_contract = contract(root, None, "separate", "8")
+    child_contract = contract(member, root, "technical", None)
+    plan = {"schema_version": 2, "parent": root, "contract_sha": root_contract["contract_sha"], "authorizer": "7",
+            "criteria": ["report"], "members": [{"work": member, "contract_sha": child_contract["contract_sha"],
+                                                "criteria": ["report"], "budget_ms": 100, "human_gate": False}],
+            "dependencies": [], "integration": member, "budget_ms": 100}
+    plan["revision"] = digest(plan)
+    created = "2026-10-01T12:00:00Z"
+    grant = {"id": 2, "author": {"id": 7}, "created_at": created, "updated_at": created,
+             "body": trailer("plan-decision", {"action": "authorize", "revision": plan["revision"]})}
+    for name, platform in platforms.items():
+        description = (trailer("contract", root_contract) + "\n" + trailer("plan", plan)
+                       if name == "root" else trailer("contract", child_contract))
+        platform.object = AsyncMock(return_value={"title": name, "state": "open", "assignees": ["7"], "labels": [],
+                                                   "description": description, "url": platform.url(sources[name])})
+        platform.notes = AsyncMock(return_value=[grant] if name == "root" else [])
+    catalog = [{"provider": p.provider, "host": p.host, "repository_id": p.scope, "path": p.slug,
+                "api_url": f"https://{p.host}", "execution": {"policy": {
+                    "engine_actor": "9", "checks": {"review": {"kind": "review"}}, "max_retries": 0, "max_repairs": 0,
+                }}} for p in platforms.values()]
+    runtime = SimpleNamespace(journal=Journal(tmp_path / "tasks.sqlite3"), registry=SimpleNamespace(platforms=platforms))
+    repo = SimpleNamespace(raw={"tracker": {"provider": {"plan_roots": [root], "plan_repositories": catalog}}})
+    NativePlans(runtime, [repo])
+
+    (ref, obs), = await platforms[target].read_tasks(sources[target])
+    assert ref.kind == (TaskKind.PLAN if target == "root" else TaskKind.MEMBER)
+    facts = obs.source_data["plan"]
+    assert "gap" not in facts and facts["revision"] == plan["revision"]
+    assert work(facts["work"]) == work(root if target == "root" else member)
+    if target == "member":
+        assert facts["role"] == "developer" and facts["binding_sha"] == digest(facts["binding"])
+    for name, platform in platforms.items():
+        platform.object.assert_awaited_once_with(sources[name])
+        platform.notes.assert_awaited_once_with(sources[name])

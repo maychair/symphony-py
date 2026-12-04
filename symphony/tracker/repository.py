@@ -510,14 +510,18 @@ class RepositoryPlatform(TaskPlatform):
                 pass
 
     async def read(self, ref: SourceRef, *, question=None, signed_pins=None, intermediate_url=None, retained_agreement="") -> Observation:
+        observation, _ = await self._read(ref, question, signed_pins, intermediate_url, retained_agreement)
+        return observation
+
+    async def _read(self, ref, question, signed_pins, intermediate_url, retained_agreement):
         self.check_scope(ref)
         if not self.included(ref):
             raise ValueError("Object outside configured observation scope")
         if ref.kind == "issue":
-            obj = await self.object(ref)
-            notes = await self.notes(ref)
+            obj, notes = await self.object(ref), await self.notes(ref)
         else:
             obj, notes = await asyncio.gather(self.object(ref), self.notes(ref))
+        native = (obj, notes)
         common = dict(source=ref, title=obj["title"], description=obj["description"], url=obj["url"],
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
@@ -543,7 +547,7 @@ class RepositoryPlatform(TaskPlatform):
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
                                             "merged_version": obj.get("merged_version", ""),
                                             "merged_at": timestamp_us(obj.get("merged_at")),
-                                            "merge_cleanup_enabled": self.enable_merge_cleanup})
+                                            "merge_cleanup_enabled": self.enable_merge_cleanup}), native
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
@@ -651,15 +655,17 @@ class RepositoryPlatform(TaskPlatform):
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal,
                            dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
-                           delivered=sorted(delivered), change_evidence=evidence, source_data=facts)
+                           delivered=sorted(delivered), change_evidence=evidence, source_data=facts), native
 
     async def read_tasks(self, ref):
         old = TaskRef(source=ref)
         previous = self.previous(old) if ref.kind == "issue" else None
-        obs = await self.read(ref, question=previous.question if previous else None,
-                              retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
-                              signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
-                              intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None)
+        obs, native = await self._read(
+            ref, previous.question if previous else None,
+            previous.observation.source_data.get("signed") if previous and previous.observation else None,
+            previous.intermediate["url"] if previous and previous.intermediate else None,
+            previous.agreement.ref if previous and previous.agreement else "",
+        )
         if ref.kind != "issue":
             if manager := getattr(self, "plans", None):
                 owners = await manager.candidate_owners(self, ref, obs.review_inputs["head"])
@@ -682,7 +688,7 @@ class RepositoryPlatform(TaskPlatform):
             obs.source_data.pop("judge_mode", None)
             obs.source_data.pop("judge_comments", None)
             if manager := getattr(self, "plans", None):
-                obs = await manager.project(self, obs, kind, root)
+                obs = await manager.project(self, obs, kind, root, native)
             else:
                 obs = obs.model_copy(update={"routed": False, "agreement": None,
                     "source_data": {**obs.source_data, "plan": {"gap": "Native plan root is not registered"}}})

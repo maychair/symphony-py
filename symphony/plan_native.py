@@ -46,6 +46,15 @@ def controls(notes, tag, actor, revision, checksum=None):
     return facts, sorted(holds)
 
 
+def retained_plan(task):
+    return (task.observation.source_data.get("plan") or {}) if task and task.observation else {}
+
+
+def confirm_controls(prior, revision, events, message):
+    if prior.get("revision") == revision:
+        require(set(prior.get("controls", [])) <= {e["source"] for e in events}, message)
+
+
 def unique_latest(rows):
     result = sorted(rows, key=lambda r: r["at"], reverse=True)
     require(len(result) < 2 or result[0]["at"] != result[1]["at"], "Ambiguous native decisions")
@@ -129,32 +138,29 @@ class NativePlans:
         result = set()
         for root in self.roots.values():
             _, ref, _ = self.resolve(root)
-            saved = self.runtime.journal.get(TaskRef(source=ref, kind=TaskKind.PLAN))
-            peers = [ref]
-            if saved and saved.observation:
-                facts = saved.observation.source_data.get("plan") or {}
-                peers.extend(SourceRef.model_validate(value) for value in facts.get("peers", []))
+            facts = retained_plan(self.runtime.journal.get(TaskRef(source=ref, kind=TaskKind.PLAN)))
+            peers = [ref, *(SourceRef.model_validate(value) for value in facts.get("peers", []))]
             if source in peers:
                 result.update(peers)
         return result
 
-    async def snapshot(self, identity):
+    async def snapshot(self, identity, captured=None):
         p, ref, policy = self.resolve(identity)
-        obj, notes = await asyncio.gather(p.object(ref), p.notes(ref))
+        native = captured.get(ref) if captured else None
+        obj, notes = native if native is not None else await asyncio.gather(p.object(ref), p.notes(ref))
         return dict(platform=p, ref=ref, policy=policy, obj=obj, notes=notes, identity=identity)
 
-    def receipts(self, ref, name):
+    def result_receipts(self, ref, name):
         rows = self.runtime.journal.lookup(
             "SELECT body,receipt FROM outbox WHERE task=? AND status='done' AND json_extract(body,'$.name')=? ORDER BY seq",
             (ref.key, name))
-        return [(json.loads(r[0]), json.loads(r[1])) for r in rows]
+        return [(json.loads(r[0])["transition"]["after"], json.loads(r[1])) for r in rows]
 
     def evidence(self, entry, grant, epoch, inputs):
         versions = []
-        p, ref, policy = entry["platform"], entry["ref"], entry["policy"]
+        ref, policy = entry["ref"], entry["policy"]
         notes = {n.get("url"): n for n in entry["notes"]}
-        for call, receipt in self.receipts(TaskRef(source=ref, kind=TaskKind.MEMBER), "publish_artifact"):
-            after = call["transition"]["after"]
+        for after, receipt in self.result_receipts(TaskRef(source=ref, kind=TaskKind.MEMBER), "publish_artifact"):
             pub = after["publication"]
             if pub["kind"] not in ("candidate", "verification"):
                 continue
@@ -175,10 +181,11 @@ class NativePlans:
         failures = {x["id"] for x in versions if x["kind"] == "verification" and not x["payload"]["passed"]}
         return cand, verify, len(failures)
 
-    async def assess(self, root):
-        states = await self._assess(root)
-        parent = states[work(root)]
-        snapshots = {work(root): states}
+    async def assess(self, root, captured=None):
+        states = await self._assess(root, captured)
+        root_key = work(root)
+        parent = states[root_key]
+        snapshots = {root_key: states}
         for facts in states.values():
             artifacts = (facts.get("candidate") or {}).get("artifacts", [])
             for artifact in artifacts:
@@ -198,8 +205,8 @@ class NativePlans:
                     parent.update(manifest=None, accepted=False)
         return states
 
-    async def _assess(self, root):
-        parent = await self.snapshot(root)
+    async def _assess(self, root, captured=None):
+        parent = await self.snapshot(root, captured)
         contract = scoped_contract(parent["obj"], root, None)
         plan = block(parent["obj"]["description"], "plan")
         graph = PlanGraph(plan, root, contract)
@@ -207,23 +214,21 @@ class NativePlans:
         grant = unique_latest([e for e in events if e["action"] == "authorize"])
         require(grant, "Parent authorization missing")
         parent_ref = TaskRef(source=parent["ref"], kind=TaskKind.PLAN)
-        saved = self.runtime.journal.get(parent_ref)
-        prior = (saved.observation.source_data.get("plan") or {}) if saved and saved.observation else {}
-        remembered = prior.get("controls", []) if prior.get("revision") == plan["revision"] else []
-        require(set(remembered) <= {e["source"] for e in events}, "A retained parent control changed")
-        entries = await asyncio.gather(*(self.snapshot(m["work"]) for m in graph.members.values()))
+        prior = retained_plan(self.runtime.journal.get(parent_ref))
+        confirm_controls(prior, plan["revision"], events, "A retained parent control changed")
+        entries = await asyncio.gather(*(self.snapshot(m["work"], captured) for m in graph.members.values()))
         proof, states, epochs = {}, {}, dict(prior.get("epochs", {}))
-        previous_manifests = []
-        for call, receipt in self.receipts(parent_ref, "publish_manifest"):
-            payload = call["transition"]["after"]["observation"]["source_data"]["plan"]["manifest"]
+        previous_manifest = None
+        for after, receipt in self.result_receipts(parent_ref, "publish_manifest"):
+            payload = after["observation"]["source_data"]["plan"]["manifest"]
             n = next((n for n in parent["notes"] if n["url"] == receipt["native_ref"]), None)
             require(n and native_fact(n, parent["policy"]["engine_actor"]) and block(n["body"], "plan-manifest") == payload,
                     "Published parent manifest no longer matches its receipt")
             if payload["plan_revision"] == plan["revision"]:
-                previous_manifests.append((payload, n))
+                previous_manifest = (payload, n)
         latest = None
-        if previous_manifests:
-            last, note = previous_manifests[-1]
+        if previous_manifest:
+            last, note = previous_manifest
             decisions = []
             for n in parent["notes"]:
                 if not native_fact(n, contract["acceptor"]):
@@ -257,9 +262,8 @@ class NativePlans:
             ctl, member_holds = controls(entry["notes"], "task-decision", c["authorizer"], plan["revision"], c["contract_sha"])
             task_ref = TaskRef(source=entry["ref"], kind=TaskKind.MEMBER)
             previous = self.runtime.journal.get(task_ref)
-            last_state = (previous.observation.source_data.get("plan") or {}) if previous and previous.observation else {}
-            old_controls = last_state.get("controls", []) if last_state.get("revision") == plan["revision"] else []
-            require(set(old_controls) <= {e["source"] for e in ctl}, "A retained member control changed")
+            last_state = retained_plan(previous)
+            confirm_controls(last_state, plan["revision"], ctl, "A retained member control changed")
             inputs = graph.inputs_for(key, proof)
             epoch = epochs.get(key, "")
             cand, verification, failures = self.evidence(entry, grant["source"], epoch, inputs)
@@ -308,7 +312,7 @@ class NativePlans:
         accepted = bool(not holds and latest and latest["action"] == "accept" and manifest and latest["revision"] == manifest["revision"])
         root_state = dict(revision=plan["revision"], work=root, controls=[e["source"] for e in events], holds=holds,
                           manifest=manifest, engine_actor=parent["policy"].get("engine_actor"), accepted=accepted,
-                          published=bool(previous_manifests and previous_manifests[-1][0] == manifest),
+                          published=bool(previous_manifest and previous_manifest[0] == manifest),
                           epochs=epochs, peers=[e["ref"].model_dump() for e in entries])
         return {work(root): root_state, **states}
 
@@ -343,19 +347,18 @@ class NativePlans:
                                "delivered_version": revisions.get(artifact["id"], artifact["version"])})
         return revisions, stages
 
-    async def project(self, platform, obs, kind, root):
-        identity = dict(provider=platform.provider, host=platform.host, repository_id=platform.scope,
-                        kind="issue", number=int(obs.source.key))
+    async def project(self, platform, obs, kind, root, native=None):
+        identity = platform.review_work(obs.source)
         key = work(identity)
         ref = TaskRef(source=obs.source, kind=kind)
         saved = self.runtime.journal.get(ref)
         try:
             require(root and work(root) in self.roots, "Plan root is not registered")
-            states = await self.assess(root)
+            states = await self.assess(root, {obs.source: native})
             require(key in states, "Task is not a sealed member")
             facts = states[key]
         except (PlanGap, ValueError, KeyError, TypeError) as exc:
-            old = saved.observation.source_data.get("plan", {}) if saved and saved.observation else {}
+            old = retained_plan(saved)
             facts = {k: old[k] for k in ("peers", "controls", "epochs", "epoch", "revision", "inputs", "candidate") if k in old}
             facts.update(gap=str(exc), work=identity)
         source_data = {**obs.source_data, "plan": facts}
