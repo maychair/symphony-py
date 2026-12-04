@@ -240,3 +240,26 @@ async def test_targeted_repository_read_uses_custom_read():
     event, = await platform.read_events(ref, "scan:1")
     assert direct.title == "normalized"
     assert event.native_observation() == direct
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description", [
+    '<!--symphony-plan\n{}\n-->',
+    '<!--  symphony-contract\n{"parent": {}}\n-->',
+    '<!-- symphony-contract malformed -->',
+])
+async def test_retired_or_malformed_plan_cannot_become_an_issue_task(description, monkeypatch):
+    from symphony.domain import Observation, Policy
+    from symphony.tracker.forges import GitHubPlatform
+
+    platform = GitHubPlatform("repo", "1", Policy(), host="example.test", slug="team/repo", api=None,
+                              provider={}, interval_ms=100, web_base="https://example.test/team/repo",
+                              instructions="")
+    ref = platform.source("issue", 1)
+
+    async def read(source, **_):
+        return Observation(source=source, description=description, routed=True, board_member=True)
+
+    monkeypatch.setattr(platform, "read", read)
+    (_, observation), = await platform.read_tasks(ref)
+    assert not observation.routed and not observation.board_member and observation.agreement is None

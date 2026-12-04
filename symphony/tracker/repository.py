@@ -503,9 +503,9 @@ class RepositoryPlatform(TaskPlatform):
         obs = await self.read(ref, **options)
         if ref.kind != "issue":
             return [(TaskRef(source=ref, kind=TaskKind.REVIEW), obs)]
-        block = parse_block(obs.description, {"contract"}, final=False)
-        contract = block[1] if block else {}
-        if ("<!-- symphony-plan" in obs.description
+        body = re.sub(r"<!--\s*(?=symphony-)", "<!-- ", obs.description)
+        tag, contract = parse_block(body, {"contract"}, final=False) or ("", {})
+        if ("<!-- symphony-plan" in body or tag == "invalid"
                 or "parent" in contract or contract.get("schema_version") not in (None, 1)):
             obs = obs.model_copy(update={"routed": False, "board_member": False, "agreement": None, "decisions": []})
         return [(old, obs)]
