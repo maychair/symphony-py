@@ -433,32 +433,6 @@ class RepositoryPlatform(TaskPlatform):
         if drafting or any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
                            for label in history):
             ready_body_since = await self.issue_body_since(ref, obj, notes)
-        legacy_notice = None
-        matching_legacy_notice = (question and question.get("legacy_notice_digest")
-                                  and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
-        if matching_legacy_notice:
-            cutoff = question.get("legacy_notice_before", 0)
-            matches = []
-            for note in notes:
-                if note.get("system") or type(note.get("id")) is not int or not note.get("url"):
-                    continue
-                body, at = note.get("body"), timestamp_us(note.get("created_at"))
-                if not isinstance(body, str) or not at:
-                    continue
-                if (digest(body) != question["legacy_notice_digest"]
-                        and digest(body.replace("\r\n", "\n").rstrip()) != question.get("legacy_notice_normalized")):
-                    continue
-                # The original posting identity may differ from the current publisher.
-                # Allow small timestamp skew only for a note from the known publisher.
-                known = self.delivery_publisher and str((note.get("author") or {}).get("id")) == self.delivery_publisher
-                if at <= cutoff or (known and at <= cutoff + 5_000_000):
-                    matches.append(note)
-            if len(matches) == 1 and (at := timestamp_us(matches[0].get("created_at"))):
-                note = matches[0]
-                legacy_notice = {"id": question["id"], "notice_ref": note["url"], "at": at, "native_id": note["id"]}
-                question = {**question, **legacy_notice}
-            else:
-                question = {**question, "notice_ref": ""}
         owner_matches = self.policy.allows_assignee(obj["assignees"], obj.get("owner_login"))
         agreement, decisions, removal, signed, proposal = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
@@ -467,8 +441,6 @@ class RepositoryPlatform(TaskPlatform):
             implicit_ready_since=self.ready_since if self.policy.issue_enabled else None)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
-        if matching_legacy_notice:
-            facts["legacy_notice"] = legacy_notice
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
         if proposal and owner and owner_matches:

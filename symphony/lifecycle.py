@@ -136,15 +136,11 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
         task.retained_acceptance = None
-    if task.question and "legacy_notice" in obs.source_data:
-        legacy_notice = obs.source_data["legacy_notice"]
-        if legacy_notice and legacy_notice["id"] == task.question["id"]:
-            task.question.update(legacy_notice)
-        elif task.question.get("legacy_notice_digest") and not task.question.get("legacy_notice_replaced"):
-            for key in ("notice_ref", "at", "native_id"):
-                task.question.pop(key, None)
-            if obs.native_state != "closed":
-                task.question["legacy_notice_retry"] = True
+    if task.question and task.question.get("legacy_notice_before") is not None:
+        task.question.pop("legacy_notice_before")
+        task.question.pop("legacy_notice_normalized", None)
+        if not task.question.get("notice_ref"):
+            task.question["legacy_notice_retry"] = True
     if not policy.versioned and old and task.incident and task.stopped and obs.routed and (
             not old.routed or old.closed_at and not obs.closed_at):
         _clear_incident(task)

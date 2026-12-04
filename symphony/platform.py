@@ -217,13 +217,9 @@ def needs_notice(t: Transition) -> bool:
     if not t.after.stopped or not t.after.question or t.after.phase != Phase.WAITING_INPUT:
         return False
     question = t.after.question
-    if question.get("legacy_notice_retry"):
-        open_issue = t.after.observation and t.after.observation.native_state != "closed"
-        return bool(open_issue and (not (t.before.question or {}).get("legacy_notice_retry")
-                                    or t.before.phase != Phase.WAITING_INPUT
-                                    or t.before.observation and t.before.observation.native_state == "closed"))
-    return (not question.get("notice_ref") and not question.get("legacy_notice_digest")
-            and (t.before.question != question or not t.before.stopped))
+    return (not question.get("notice_ref")
+            and (t.before.question != question or not t.before.stopped
+                 or t.before.phase != Phase.WAITING_INPUT))
 
 
 def allows_close(task: Task) -> bool:
