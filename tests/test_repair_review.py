@@ -174,3 +174,88 @@ async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_
 
     review_notes[0]["body"] = "Edited result"
     assert not (await platform.read(issue)).change_evidence[change_url]["review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ("gitlab", "github"))
+@pytest.mark.parametrize("cleanup", (False, True))
+async def test_forge_discovery_keeps_native_issue_and_review_scope(provider, cleanup):
+    from symphony.domain import Policy
+    from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
+
+    lab = provider == "gitlab"
+    key = "iid" if lab else "number"
+    calls = []
+
+    async def pages(route):
+        calls.append(route)
+        if route.startswith("/issues?"):
+            return [{key: 10 + int("legacy" in route)}] if lab else [
+                {"number": 10}, {"number": 11, "pull_request": {}},
+            ]
+        if lab:
+            return [{key: 12}] + ([{key: 13}] if cleanup else [])
+        return [
+            {"number": 12, "requested_reviewers": [{"id": 21}]},
+            {"number": 13, "requested_reviewers": [{"id": 22}]},
+        ]
+
+    cls = GitLabPlatform if lab else GitHubPlatform
+    platform = cls("repo", "1", Policy(review_enabled=True), host=f"{provider}.test", slug="team/repo",
+                   api=SimpleNamespace(pages=pages), provider={"active_states": ["legacy"], "merge_cleanup": cleanup,
+                   "review_lane": {"reviewer_id": 21}}, interval_ms=100, web_base=f"https://{provider}.test/team/repo",
+                   instructions="checks")
+    found = {(ref.kind, ref.key) for ref in await platform.list_refs()}
+    expected = {("issue", "10"), (platform.change_kind, "12")}
+    if lab:
+        expected.add(("issue", "11"))
+        assert calls[-1] == "/merge_requests?state=opened" + ("" if cleanup else "&reviewer_id=21")
+    else:
+        assert calls[-1] == "/pulls?state=open"
+        assert not any("legacy" in route for route in calls)
+    if cleanup:
+        expected.add((platform.change_kind, "13"))
+    assert found == expected
+
+
+@pytest.mark.asyncio
+async def test_partial_merge_poll_does_not_advance_watermark():
+    from symphony.domain import Observation, Policy, TaskKind
+    from symphony.tracker.forges import GitLabPlatform
+    from symphony.tracker.repository import NativeRequestError
+
+    platform = GitLabPlatform("repo", "1", Policy(), host="gitlab.test", slug="team/repo", api=None,
+                              provider={"merge_cleanup": True}, interval_ms=100,
+                              web_base="https://gitlab.test/team/repo", instructions="checks")
+    merged, failed = (platform.source("mr", value) for value in (1, 2))
+    cursor = {"merge_poll_start": 100, "merge_poll_cursor": 200}
+    emitted = []
+
+    class ScanFinished(Exception):
+        pass
+
+    async def recent(since):
+        assert since == 100
+        if emitted:
+            raise ScanFinished
+        return [merged, failed]
+
+    async def list_refs():
+        return []
+
+    async def read_tasks(ref):
+        if ref == failed:
+            raise NativeRequestError("/merge_requests/2", "GET", 500, False)
+        obs = Observation(source=ref, native_state="merged", source_data={"merged_at": 2000})
+        return [(TaskRef(source=ref, kind=TaskKind.REVIEW), obs)]
+
+    async def emit(events, storage):
+        emitted.append((events, dict(storage)))
+
+    platform.merged_refs, platform.list_refs, platform.read_tasks = recent, list_refs, read_tasks
+    with pytest.raises(ScanFinished):
+        await platform.listen(cursor, emit)
+    (events, saved), = emitted
+    assert [event.task.source for event in events] == [merged]
+    assert events[0].native_observation().source_data["merge_cleanup_scan"] is True
+    assert saved["merge_poll_cursor"] == cursor["merge_poll_cursor"]

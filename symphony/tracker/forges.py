@@ -7,13 +7,14 @@ from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from urllib.parse import quote, urlencode, urlsplit
 
-from symphony.domain import SourceRef, TaskKind, TaskRef, digest
+from symphony.domain import SourceRef, TaskKind, TaskRef
 from symphony.tracker.decisions import timestamp_us
-from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
+from symphony.tracker.repository import NativeRequestError, RepositoryPlatform, native_pages
 
 
 class GitLabPlatform(RepositoryPlatform):
     provider, change_kind = "gitlab", "mr"
+    number_field, open_state = "iid", "opened"
     change_route, web_issue_route, web_change_route = "/merge_requests/", "/-/issues/", "/-/merge_requests/"
     issue_update_method, identity_login = "PUT", "username"
     issue_states = ({"state_event": "close"}, {"state_event": "reopen"})
@@ -112,7 +113,7 @@ class GitLabPlatform(RepositoryPlatform):
         if not reviews:
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
             attempt = reviewed.attempt if reviewed else None
-            fixed = {key: change[key] for key in ("head", "base", "target")}
+            fixed = self.review_inputs(change)
             if result := self.stopped_review_result(attempt, fixed):
                 if self.policy.publish_results:
                     candidates = [result.get("url")]
@@ -123,31 +124,17 @@ class GitLabPlatform(RepositoryPlatform):
                     pattern = re.compile(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*")
                     anchors = {url for url in candidates if isinstance(url, str) and pattern.fullmatch(url)}
                     body = result.get("body")
-                    marker = digest(self.review_work(ref))
+                    marker = self.review_marker(self.review_work(ref))
                     if isinstance(body, str) and body.strip():
                         expected = body.rstrip()
                         # Older published records were verified before stable markers were introduced.
                         # Technical proof is bound by the stopped attempt and exact original comment.
-                        if attempt.legacy or expected.endswith(f"\n\n<!-- symphony-review: {marker} -->"):
+                        if attempt.legacy or expected.endswith("\n\n" + marker):
                             reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
                                        and (note.get("body") or "").rstrip() == expected]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}
-
-    async def list_refs(self):
-        refs = []
-        if self.policy.issue_enabled:
-            for label in set(self.issue_labels + self.legacy_states + ["symphony:todo"]):
-                qs = urlencode({"state": "opened", "labels": label})
-                refs.extend(self.source("issue", x["iid"]) for x in await self.api.pages("/issues?" + qs))
-        watch_merges = self.enable_merge_cleanup and not self.event_driven
-        if watch_merges or self.policy.review_enabled and self.reviewer:
-            filters = {"state": "opened"}
-            if not watch_merges:
-                filters["reviewer_id"] = self.reviewer
-            refs.extend(self.source("mr", x["iid"]) for x in await self.api.pages("/merge_requests?" + urlencode(filters)))
-        return refs
 
     async def merged_refs(self, since):
         updated = datetime.fromtimestamp(since // 1_000_000, UTC).isoformat()
@@ -212,6 +199,7 @@ class GitLabPlatform(RepositoryPlatform):
 
 class GitHubPlatform(RepositoryPlatform):
     provider, change_kind = "github", "pr"
+    number_field, open_state = "number", "open"
     change_route, web_issue_route, web_change_route = "/pulls/", "/issues/", "/pull/"
     issue_update_method, identity_login = "PATCH", "login"
     issue_states = ({"state": "closed"}, {"state": "open"})
@@ -235,39 +223,19 @@ class GitHubPlatform(RepositoryPlatform):
                        merged_version=item.get("merge_commit_sha") if item.get("merged") else "")
         return obj
 
-    async def list_refs(self):
-        refs = []
-        if self.policy.issue_enabled:
-            filters = self.issue_labels + ["symphony:todo"]
-            for label in set(filters):
-                items = await self.api.pages("/issues?" + urlencode({"state": "open", "labels": label}))
-                refs.extend(self.source("issue", x["number"]) for x in items if "pull_request" not in x)
-        watch_merges = self.enable_merge_cleanup and not self.event_driven
-        if watch_merges or self.policy.review_enabled:
-            items = await self.api.pages("/pulls?state=open")
-            refs.extend(self.source("pr", x["number"]) for x in items
-                        if watch_merges or any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
-        return refs
-
     async def merged_refs(self, since):
         refs = []
-        page = 1
-        while True:
-            items = await self.api.request(f"/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
-            if not isinstance(items, list):
-                raise ValueError("Native closed pull request list must be an array")
+        async for items in native_pages(self.api.request, "/pulls?state=closed&sort=updated&direction=desc",
+                                        error="Native closed pull request list must be an array"):
             for item in items:
                 updated = timestamp_us(item.get("updated_at"))
                 if not updated:
                     raise ValueError("Native closed pull request has no valid updated_at")
                 if updated < since:
                     return refs
-                merged = timestamp_us(item.get("merged_at"))
-                if merged >= since:
+                if timestamp_us(item.get("merged_at")) >= since:
                     refs.append(self.source("pr", item["number"]))
-            if len(items) < 100:
-                return refs
-            page += 1
+        return refs
 
     async def change_evidence(self, ref, change):
         head = change["head"]

@@ -6,6 +6,7 @@ import json
 import os
 import re
 from abc import abstractmethod
+from itertools import count
 from urllib.parse import urlencode, urlsplit, unquote
 
 from symphony.process import child_deadline
@@ -49,6 +50,19 @@ class NativeRequestError(RuntimeError):
         self.status = status
         self.identity_failure = identity_failure
         self.retry_at = retry_at
+
+
+async def native_pages(request, route, key=None, *, error="Native list response must be an array"):
+    separator = "&" if "?" in route else "?"
+    for page in count(1):
+        items = await request(f"{route}{separator}per_page=100&page={page}")
+        if key:
+            items = items[key]
+        if not isinstance(items, list):
+            raise ValueError(error)
+        yield items
+        if len(items) < 100:
+            return
 
 
 class NativeAPI:
@@ -133,19 +147,7 @@ class NativeAPI:
         return {"status": status_code, "body": json.loads(body) if body.strip() else None}
 
     async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
-        result = []
-        sep = "&" if "?" in suffix else "?"
-        page = 1
-        while True:
-            items = await self.request(f"{suffix}{sep}per_page=100&page={page}")
-            if key:
-                items = items[key]
-            if not isinstance(items, list):
-                raise ValueError("Native list response must be an array")
-            result.extend(items)
-            if len(items) < 100:
-                return result
-            page += 1
+        return [item async for page in native_pages(self.request, suffix, key) for item in page]
 
 
 class RepositoryPlatform(TaskPlatform):
@@ -157,6 +159,8 @@ class RepositoryPlatform(TaskPlatform):
     issue_update_method: str
     issue_states: tuple[dict[str, str], dict[str, str]]
     identity_login: str
+    number_field: str
+    open_state: str
 
     def __init__(self, name: str, project_id: str, policy: Policy, *, host: str, slug: str,
                  api: NativeAPI, provider: dict, interval_ms: int, web_base: str, instructions: str):
@@ -278,8 +282,28 @@ class RepositoryPlatform(TaskPlatform):
     def included(self, ref: SourceRef) -> bool:
         return not self.only or ref.key in {str(i) for i in self.only.get(ref.kind, [])}
 
-    @abstractmethod
-    async def list_refs(self) -> list[SourceRef]: ...
+    async def list_refs(self) -> list[SourceRef]:
+        lab = self.provider == "gitlab"
+        refs = []
+        if self.policy.issue_enabled:
+            labels = self.issue_labels + (self.legacy_states if lab else []) + ["symphony:todo"]
+            for label in set(labels):
+                query = urlencode({"state": self.open_state, "labels": label})
+                refs.extend(self.source("issue", row[self.number_field])
+                            for row in await self.api.pages("/issues?" + query) if lab or "pull_request" not in row)
+        watch_merges = self.enable_merge_cleanup and not self.event_driven
+        review = self.policy.review_enabled and (self.reviewer or not lab)
+        if not (watch_merges or review):
+            return refs
+        filters = {"state": self.open_state}
+        if lab and not watch_merges:
+            filters["reviewer_id"] = self.reviewer
+        route = self.change_route.rstrip("/") + "?" + urlencode(filters)
+        for row in await self.api.pages(route):
+            if lab or watch_merges or any(
+                    str(actor["id"]) == self.reviewer for actor in row["requested_reviewers"]):
+                refs.append(self.source(self.change_kind, row[self.number_field]))
+        return refs
 
     @abstractmethod
     async def object(self, ref: SourceRef) -> dict:
@@ -349,6 +373,14 @@ class RepositoryPlatform(TaskPlatform):
 
     def review_work(self, ref: SourceRef) -> dict:
         return dict(provider=self.provider, host=self.host, repository_id=self.scope, kind=ref.kind, number=int(ref.key))
+
+    @staticmethod
+    def review_inputs(obj: dict) -> dict:
+        return {key: obj[key] for key in ("base", "head", "target")}
+
+    @staticmethod
+    def review_marker(work: dict) -> str:
+        return f"<!-- symphony-review: {digest(work)} -->"
 
     def wants(self, ref: SourceRef) -> bool:
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
@@ -489,21 +521,21 @@ class RepositoryPlatform(TaskPlatform):
         common = dict(source=ref, title=obj["title"], description=obj["description"], url=obj["url"],
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
-            fixed = {k: obj[k] for k in ("base", "head", "target")}
-            work = self.review_work(ref)
-            marker = f"<!-- symphony-review: {digest(work)} -->"
-            marked = {n["url"]: n["body"].rstrip() for n in notes if not n.get("system") and n.get("url")
-                      and (n.get("body") or "").rstrip().endswith("\n\n" + marker)}
+            fixed, work = self.review_inputs(obj), self.review_work(ref)
+            marker = self.review_marker(work)
+            marked = {}
             prior = obj.get("approved", False)
-            for n in notes:
-                body = (n.get("body") or "").rstrip()
+            for note in notes:
+                body = (note.get("body") or "").rstrip()
+                state, system = note.get("state"), note.get("system")
+                if not system and note.get("url") and body.endswith("\n\n" + marker):
+                    marked[note["url"]] = body
                 if _STATUS_NOTE.search(body):
                     continue
-                if (n.get("system") and re.search(r"\bapproved\b", body, re.I)) or n.get("state") == "APPROVED":
-                    prior = True
-                actor = (n.get("author") or {}).get("id")
-                if (not n.get("system") and actor and str(actor) != obj["author"]
-                        and (body or n.get("state") in {"CHANGES_REQUESTED", "COMMENTED"})):
+                actor = (note.get("author") or {}).get("id")
+                if (state == "APPROVED" or system and re.search(r"\bapproved\b", body, re.I)
+                        or not system and actor and str(actor) != obj["author"]
+                        and (body or state in {"CHANGES_REQUESTED", "COMMENTED"})):
                     prior = True
             return Observation(**common, assigned_review=self.reviewer in obj["reviewers"], prior_review=prior,
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
