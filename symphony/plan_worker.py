@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from symphony.domain import EventKind, canonical, digest
+from symphony.domain import canonical, digest
 from symphony.plan import require, work
 from symphony.plan_artifacts import git, pin, retain, run_check, verify_retained
 from symphony.tracker.decisions import MARKER
@@ -148,6 +148,5 @@ async def execute(worker, task, name, args, observation):
     receipt = await worker._artifact(task, kind, body)
     for artifact in payload.get("artifacts", []):
         pin(root, facts["work"], artifact, {"candidate": payload["digest"], "source": receipt["url"]})
-    worker.event(task, EventKind.SUBMITTED, {"kind": kind, "evidence": receipt, "binding": facts["binding_sha"]})
-    worker.signals[task.attempt.id].set()
+    worker.finish_submission(task, {"kind": kind, "evidence": receipt, "binding": facts["binding_sha"]})
     return receipt

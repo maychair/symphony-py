@@ -170,9 +170,7 @@ class WorkerExecution:
         self.instructions = instructions
         workspace = raw.get("workspace") or {}
         self.pool = WorkspacePool(workspace.get("root", self.directory / "workspaces"), workspace.get("max_workspaces"))
-        self.jobs = {}
-        self.sessions = {}
-        self.signals = {}
+        self._running: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
         self.cleanup_lock = asyncio.Lock()
         self.environment = dict(environment)
         self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
@@ -216,7 +214,6 @@ class WorkerExecution:
                       host=task.attempt.host, backend=task.attempt.backend,
                       agreement_version=task.attempt.agreement_version)
         write_atomic(path, record)
-        return record
 
     def event(self, task, kind, data=None, evidence="", ident=""):
         self.runtime.internal(TaskEvent(task=task.ref, kind=kind, at=now_ms(), id=ident or uuid4().hex,
@@ -249,16 +246,14 @@ class WorkerExecution:
         if saved:
             return Readback(status="matched", receipt=Receipt.model_validate(saved))
         task = call.transition.after
-        if call.name == "start":
-            record = read_record(self._record(task))
-            if record:
-                return Readback(status="matched", receipt=Receipt(native_ref=self._record(task).as_uri(),
-                                version=task.attempt.id))
+        if call.name == "start" and read_record(path := self._record(task)):
+            return Readback(status="matched", receipt=Receipt(native_ref=path.as_uri(), version=task.attempt.id))
         return Readback(status="absent")
 
     async def run(self, call):
         task = call.transition.after
         current = self.runtime.journal.get(task.ref)
+        receipt = None
         if call.name == "start":
             if self.runtime.draining or current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
                 if not current.stopped and current.attempt.owner == task.attempt.owner:
@@ -270,13 +265,13 @@ class WorkerExecution:
             self._save(task, stage="scheduled", op=call.id)
             self._spawn(task)
         elif call.name == "stop":
-            signal = self.signals.get(task.attempt.id)
-            if signal:
-                signal.set()
+            if (running := self._running.get(task.attempt.id)) and not running[1].done():
+                stop, _ = running
+                stop.set()
             elif not current.stopped and current.attempt.owner == task.attempt.owner:
                 await self.recover(current)
         elif call.name in {"release_workspace", "merge_cleanup"}:
-            return await self._cleanup(call)
+            receipt = await self._cleanup(call)
         elif call.name == "return_execution_workspace":
             if not task.stopped or not task.attempt.stop_evidence:
                 raise ValueError("Workspace return lacks a native stop")
@@ -287,16 +282,17 @@ class WorkerExecution:
                 raise ValueError("Workspace ownership changed before return")
         else:
             raise ValueError("Unknown execution operation")
-        receipt = Receipt(native_ref=self._record(task).as_uri(), version=task.attempt.id)
+        receipt = receipt or Receipt(native_ref=self._record(task).as_uri(), version=task.attempt.id)
         write_atomic(self._receipt_path(call), receipt.model_dump())
         return receipt
 
     def _spawn(self, task):
         ident = task.attempt.id
-        if ident not in self.jobs:
-            self.signals[ident] = asyncio.Event()
-            self.jobs[ident] = asyncio.create_task(self._work(task))
-            self.jobs[ident].add_done_callback(lambda _: self.jobs.pop(ident, None))
+        if ident not in self._running:
+            stop = asyncio.Event()
+            job = asyncio.create_task(self._work(task, stop))
+            self._running[ident] = (stop, job)
+            job.add_done_callback(lambda _: self._running.pop(ident, None))
 
     def _env(self):
         allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL",
@@ -554,6 +550,7 @@ class WorkerExecution:
                 raise ValueError("Review ownership or fixed revision changed")
             if reason or status == "failed":
                 self._error(task, reason or str(args.get("reason") or "Review failed"))
+                args = None
             elif status == "needs_input":
                 axes = args.get("axes") or {}
                 missing = [g for axis in axes.values() if isinstance(axis, dict) for g in axis.get("gaps", [])
@@ -561,7 +558,7 @@ class WorkerExecution:
                 if not missing:
                     raise ValueError("needs_input requires specific project evidence gaps")
                 confirmed = [f if isinstance(f, str) else str(f.get("criterion", "")) for f in args.get("findings", [])]
-                self.event(task, EventKind.SUBMITTED, {**args, "missing": sorted(set(missing)), "confirmed": confirmed})
+                args = {**args, "missing": sorted(set(missing)), "confirmed": confirmed}
             elif status in FINAL_REVIEW_STATUSES:
                 if self.platform.policy.publish_results:
                     if not isinstance(args.get("body"), str) or not isinstance(args.get("artifacts", []), list):
@@ -572,7 +569,6 @@ class WorkerExecution:
                     if not url:
                         raise ValueError("Submitted Review does not match the final native comment and marker")
                     args = {**args, "url": url, "body": body}
-                self.event(task, EventKind.SUBMITTED, args)
             else:
                 raise ValueError("Unsupported Review status")
         elif current.agreement:
@@ -582,10 +578,14 @@ class WorkerExecution:
             action = "合并已审查的交付。" if current.agreement.acceptance_mode == "merge" else "核对交付后添加 symphony:accept，或说明需要返工的验收项。"
             body = "交付清单\n\n" + items + "\n\n需要你做什么\n\n" + action + "\n\n" + trailer("workflow", note)
             result = await self._artifact(task, "manifest", body, manifest=manifest)
-            self.event(task, EventKind.SUBMITTED, {"manifest": result})
-        else:
-            self.event(task, EventKind.SUBMITTED, args)
-        self.signals[task.attempt.id].set()
+            args = {"manifest": result}
+        return self.finish_submission(task, args)
+
+    def finish_submission(self, task, data):
+        if data is not None:
+            self.event(task, EventKind.SUBMITTED, data)
+        stop, _ = self._running[task.attempt.id]
+        stop.set()
         return {"recorded": True}
 
     def _error(self, task, reason):
@@ -605,7 +605,7 @@ class WorkerExecution:
             self._save(task, stage="uncertain", reason=reason)
         self.event(task, EventKind.UNCERTAIN, {"reason": reason})
 
-    async def _work(self, task):
+    async def _work(self, task, stop_signal):
         native = cwd = None
         transient = workspace_owned = runs_hooks = False
         jobs = []
@@ -616,8 +616,8 @@ class WorkerExecution:
             if (task.ref.kind == TaskKind.WORK and self.platform.policy.versioned
                     and not task.attempt.owns_agreement(current.agreement, fresh.agreement)):
                 raise AgreementChanged("The execution's authorized agreement changed")
-            if self.runtime.draining or current.phase != Phase.RUNNING or self.signals[ident].is_set():
-                self.signals[ident].set()
+            if self.runtime.draining or current.phase != Phase.RUNNING or stop_signal.is_set():
+                stop_signal.set()
                 return
             cwd = self.pool.acquire(task, previous)
             stop = previous.get("stop") or {}
@@ -659,7 +659,7 @@ class WorkerExecution:
             if task.ref.kind == TaskKind.MEMBER:
                 from symphony.plan_worker import materialize_inputs
                 await materialize_inputs(self, task, cwd, native)
-            if self.signals[ident].is_set():
+            if stop_signal.is_set():
                 return
             native.tools.extend(getattr(self.platform, "agent_tools", []))
             if task.ref.kind == TaskKind.REVIEW:
@@ -668,14 +668,13 @@ class WorkerExecution:
             if task.ref.kind == TaskKind.MEMBER:
                 from symphony.plan_worker import tools_for
                 native.tools = tools_for(task.attempt.role)
-            self.sessions[ident] = native
             await native.connect()
             self._save(task, stage="allocation_intent", pid=native.pid)
             await native.bind(previous.get("thread", "") if reusable else "")
             if native.thread and native.can_halt:
                 self._save(task, stage="thread", thread=native.thread, model=native.model, effort=native.effort)
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
-            if self.signals[ident].is_set():
+            if stop_signal.is_set():
                 return
             await native.launch(self._prompt(current), goal)
             if native.pid is not None:
@@ -697,7 +696,7 @@ class WorkerExecution:
                 self._save(task, thread=native.thread, turn=native.turn, **{k: v for k, v in data.items() if k != "turn"})
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "turn": native.turn, **data})
             record({})
-            jobs.append(asyncio.create_task(self.signals[ident].wait()))
+            jobs.append(asyncio.create_task(stop_signal.wait()))
             command = asyncio.create_task(native.consume(partial(self._tool, task), record))
             jobs.append(command)
             seconds = min(task.budget_ms - task.used_ms, self.binding.turn_timeout_ms) / 1000
@@ -707,7 +706,7 @@ class WorkerExecution:
             if command in done:
                 await command
         except AgreementChanged:
-            self.signals[ident].set()
+            stop_signal.set()
         except Exception as exc:
             transient = isinstance(exc, (ProtocolError, TimeoutError, ConnectionError))
             self._error(task, str(exc) or type(exc).__name__)
@@ -732,15 +731,13 @@ class WorkerExecution:
                         await self._workspace_hook(task, native, cwd, "after_run")
                     except (OSError, ValueError, TimeoutError) as error:
                         log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
-                outcome = {"transient": transient, "scheduled_stop": self.signals[ident].is_set()}
+                outcome = {"transient": transient, "scheduled_stop": stop_signal.is_set()}
                 self._stopped(task, outcome, receipt=stopped)
             except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
                 self._uncertain(task, str(exc), persist=True)
             finally:
                 if native:
                     await native.end()
-                self.sessions.pop(ident, None)
-                self.signals.pop(ident, None)
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
 
     async def recover(self, task):
@@ -821,12 +818,9 @@ class WorkerExecution:
                     raise RuntimeError(f"{key} exited {proc.returncode}")
             if release:
                 self.pool.release(current, call.target)
-            receipt = Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
-            write_atomic(self._receipt_path(call), receipt.model_dump())
-            return receipt
+            return Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
 
     async def shutdown(self):
-        for signal in list(self.signals.values()):
-            signal.set()
-        if self.jobs:
-            await asyncio.gather(*list(self.jobs.values()), return_exceptions=True)
+        for stop, _ in self._running.values():
+            stop.set()
+        await asyncio.gather(*(job for _, job in self._running.values()), return_exceptions=True)

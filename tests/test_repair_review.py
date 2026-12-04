@@ -132,7 +132,7 @@ async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_
     runtime.reduce()
     task = runtime.journal.get(review_ref)
     assert task.phase == Phase.RUNNING
-    worker.signals[task.attempt.id] = asyncio.Event()
+    worker._running[task.attempt.id] = (asyncio.Event(), asyncio.current_task())
 
     async def publish(task, kind, body):
         assert kind == "review"
