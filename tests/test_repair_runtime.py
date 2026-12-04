@@ -13,13 +13,33 @@ from symphony.ingress import Ingress
 from symphony.journal import Journal
 from symphony.legacy import import_task
 from symphony.observability import Views, task_app
-from symphony.platform import StateCallback, invocation
+from symphony.platform import StateCallback, TaskPlatform, invocation
 from symphony.runtime import Runtime
 from symphony.tracker.forges import GitLabPlatform
-from symphony.tracker.services import MemoryPlatform
 
 
-class Platform(MemoryPlatform):
+class Platform(TaskPlatform):
+    def __init__(self):
+        super().__init__("repo", "20", Policy(versioned=False))
+        self.records = {}
+
+    @property
+    def native_scope(self):
+        return "fixture", self.scope
+
+    async def listen(self, cursor, emit):
+        raise AssertionError("The fixture receives targeted reads")
+
+    async def read(self, ref):
+        self.check_scope(ref)
+        return self.records[ref.key]
+
+    def state_callbacks(self):
+        return {}
+
+    async def readback(self, call):
+        raise AssertionError("Unexpected effect readback")
+
     event_driven = True
     provider = "gitlab"
     secret = "fixture-secret"
@@ -34,17 +54,19 @@ def source(key):
 
 
 def scheduler(tmp_path, **registration):
-    platform = Platform("repo", "20", Policy(versioned=False), 30000,
-                        ["todo", "progress", "other", "opened"], ["closed"], [])
+    platform = Platform()
     runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
     runtime.register_platform(platform, 4, SimpleNamespace(actions=lambda change: []), **registration)
     return runtime, platform
 
 
-def issue(platform, *, key, state="todo", labels=()):
-    platform.put({"id": key, "title": "Issue " + key, "state": state,
-                  "labels": ["symphony:todo", *labels], "assignee": "owner"})
-    return platform.records[key]
+def issue(platform, *, key, state="todo", labels=(), routed=True):
+    obs = Observation(source=source(key), title="Issue " + key, native_state=state,
+                      routed=routed, board_member=True,
+                      assignees=["owner"], source_data={"labels": ["symphony:todo", *labels],
+                                                       "native_state": state, "blocked": False})
+    platform.records[key] = obs
+    return obs
 
 
 def attempt(ident, *, backend="fixture", host="local", stopped=False, thread="", tokens=None):
@@ -316,15 +338,15 @@ async def test_targeted_observation_enqueues_external_readiness_callback(tmp_pat
     async def watch_readiness(call):
         raise AssertionError("The callback should only be enqueued by reduction")
 
-    class Observer(MemoryPlatform):
+    class Observer(Platform):
         def state_callbacks(self):
             callback = StateCallback("watch_readiness", lambda t: "readiness" in t.event.changes, watch_readiness)
             return {phase: [callback] for phase in Phase}
 
-    platform = Observer("repo", "20", Policy(versioned=False), 30000, ["todo"], ["closed"], [])
+    platform = Observer()
     runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
     runtime.register_platform(platform, 1, SimpleNamespace(actions=lambda change: []))
-    before = issue(platform, key="1", state="opened")
+    before = issue(platform, key="1", state="opened", routed=False)
     ref = seed(runtime, before, phase=Phase.PENDING)
     after = issue(platform, key="1", state="todo")
 

@@ -4,13 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-import respx
 
-from symphony.domain import EventKind, Phase, Policy, TaskKind
+from symphony.domain import EventKind
 from symphony.execution import WorkerExecution
 from symphony.execution_adapter import ExecutionBinding
 from symphony.settings import Service
-from symphony.tracker.services import JiraPlatform
 from symphony.transports import CodexNative
 
 
@@ -48,26 +46,6 @@ async def test_service_injects_external_adapter(tmp_path, monkeypatch):
         assert (session.model, session.effort, session.pid, session.can_halt) == ("selected", "passed", None, True)
     finally:
         await service.close()
-
-
-@pytest.mark.asyncio
-@respx.mock
-async def test_jira_project_list_reaches_adapter_host_callback(tmp_path):
-    projects = [{"key": "OPS"}]
-    respx.get("https://jira.test/rest/api/3/project").respond(json=projects)
-    platform = JiraPlatform("jira", "OPS", Policy(), 1000, ["Open"], ["Done"], "https://jira.test")
-    try:
-        task = SimpleNamespace(ref=SimpleNamespace(kind=TaskKind.WORK, key="key"),
-                               attempt=SimpleNamespace(owner="worker", id="attempt"), stopped=False,
-                               phase=Phase.RUNNING, observation=SimpleNamespace(closed_at=None, native_state="Open"))
-        runtime = SimpleNamespace(journal=SimpleNamespace(get=lambda _: task))
-        binding = SimpleNamespace(session=lambda request: request)
-        worker = WorkerExecution(runtime, platform, {}, "", tmp_path, {}, binding)
-        request = worker._transport(task, tmp_path, {})
-        result = await request.host_tool("jira_rest", {"method": "GET", "path": "/rest/api/3/project"})
-        assert result == projects
-    finally:
-        await platform.close()
 
 
 def test_missing_configuration_has_no_default():
@@ -132,46 +110,3 @@ async def test_codex_stop_waits_for_app_server_to_release_the_writer(tmp_path):
     session.end.assert_awaited_once()
     assert receipt["thread"] == "thread"
     assert receipt["native_state"] == "idle"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ("Linear", "Jira", "Asana"))
-@pytest.mark.parametrize("stalled", (False, True))
-async def test_service_discovery_preserves_native_cursor_and_stops_on_repeat(provider, stalled, monkeypatch):
-    from symphony.tracker.services import AsanaPlatform, LinearPlatform
-
-    cls = {"Linear": LinearPlatform, "Jira": JiraPlatform, "Asana": AsanaPlatform}[provider]
-    platform = cls("repo", "scope", Policy(), 1000, ["Open"], ["Done"], "https://tracker.test")
-    cursors = []
-
-    async def request(method, path, query=None, body=None):
-        if provider == "Linear":
-            cursor = body["variables"]["after"]
-        elif provider == "Jira":
-            cursor = body.get("nextPageToken")
-        else:
-            cursor = query.get("offset")
-        cursors.append(cursor)
-        more = cursor is None or stalled
-        token = "next" if more else None
-        items = [{"id": len(cursors)}]
-        if provider == "Linear":
-            return {"data": {"issues": {"nodes": items, "pageInfo": {"hasNextPage": more, "endCursor": token}}}}
-        if provider == "Jira":
-            return {"issues": items, "nextPageToken": token}
-        return {"data": items, "next_page": {"offset": token} if more else None}
-
-    def normalize(item):
-        return item["id"]
-
-    monkeypatch.setattr(platform, "request", request)
-    monkeypatch.setattr(platform, "normalize", normalize)
-    try:
-        if stalled:
-            with pytest.raises(ValueError, match=f"{provider} pagination stalled"):
-                await platform.discover()
-        else:
-            assert await platform.discover() == [1, 2]
-        assert cursors == [None, "next"]
-    finally:
-        await platform.close()

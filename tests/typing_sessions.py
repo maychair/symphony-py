@@ -17,6 +17,6 @@ def session_contract(request: SessionRequest, binding: ExecutionBinding, cursor:
 
 async def callback_contract(request: SessionRequest, session: SessionView, submit: HostTool) -> None:
     await session.consume(submit, lambda metadata: None)
-    assert_type(await submit("jira_rest", {}), JsonValue)
+    assert_type(await submit("native_read", {}), JsonValue)
     if request.host_tool is not None:
-        assert_type(await request.host_tool("jira_rest", {}), JsonValue)
+        assert_type(await request.host_tool("native_read", {}), JsonValue)

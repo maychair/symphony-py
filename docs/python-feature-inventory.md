@@ -30,7 +30,6 @@
 ### 抽象与真实调用方
 
 - [Service](../symphony/settings.py) 持有仓库集合、配置与绑定，[cli.run](../symphony/cli.py) 在初始装配和重载时使用它；本次盘点时，ServiceConfig 是配置数据，WorkspaceManager 负责工作区钩子。单靠 `Service` 或 `Manager` 名称会误报这些现有对象。
-- 根据生产代码中类的直接基类名称建图，只数同仓定义之间的边。104 个类按最大深度 0、1、2、3 分别有 **63、31、7、3** 个。深度为 3 的链是 [LinearPlatform、JiraPlatform、AsanaPlatform → HostedPlatform → PollingPlatform → TaskPlatform](../symphony/tracker/services.py)。HostedPlatform 持有网络客户端，PollingPlatform 负责轮询；新逻辑应先确认是否需要同一生命周期与协议。继承深度阈值可能迫使三种实现复制已有行为。
 - [WorkerExecution._transport](../symphony/execution.py) 汇集 task、工作区、上次运行信息及部署选项再构造会话；单条 return 也可能承担参数绑定。对转发层检查真实入参、资源归属和调用点后，再判断合并或保留。是否纯、是否通过别名修改状态、工厂是否必要等都不宜用 AST 计数下结论。
 
 ### 如何复核

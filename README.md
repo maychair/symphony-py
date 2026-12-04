@@ -66,7 +66,7 @@ GitLab 的 MR 交付核对项目原生流水线在固定提交上的成功结果
 | GitLab | `project_path` 填 `group/project`。服务通过 `~/.local/bin/glab` 使用仓库绑定的身份。 | `POST /api/v1/webhooks/gitlab`，订阅 Issue、Note 和 Merge Request。 |
 | GitHub | 将 `kind` 设为 `github`，用 `repo: owner/name` 替换 `project_path`。GitHub.com 可省略 `api_url`。服务使用 `gh` 的账号。 | `POST /api/v1/webhooks/github`，订阅 `issues`、`issue_comment`、`pull_request`、`pull_request_review` 和 `pull_request_review_comment`。 |
 
-Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥和仓库后，按事件里的对象编号从平台重新读取，再更新任务状态。GitLab 和 GitHub 也支持轮询。本地任务直接监听文件，Linear、Jira、Asana 和 `memory` 接入各自的轮询来源。
+Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥和仓库后，按事件里的对象编号从平台重新读取，再更新任务状态。GitLab 和 GitHub 也支持轮询。本地任务直接监听文件。
 
 ## 从 Issue 到验收
 
@@ -102,7 +102,7 @@ Codex 适配器默认以 bypass 模式启动和恢复会话，允许完整文件
 }
 ```
 
-适配器继承 [ExecutionAdapter](symphony/execution_adapter.py)，实现会话创建和配置预检。工厂返回的会话满足 `SessionView` 协议，宿主负责调用会话方法和读取元数据。外部实现可以继承 `Session`，在构造器中给 `model`、`effort`、`pid`、`can_halt` 赋值。适配器把工具输出转为宿主回调，由 Symphony 校验并登记交付。回调返回 JSON 值，例如 Jira 项目列表返回数组。
+适配器继承 [ExecutionAdapter](symphony/execution_adapter.py)，实现会话创建和配置预检。工厂返回的会话满足 `SessionView` 协议，宿主负责调用会话方法和读取元数据。外部实现可以继承 `Session`，在构造器中给 `model`、`effort`、`pid`、`can_halt` 赋值。适配器把工具输出转为宿主回调，由 Symphony 校验并登记交付。回调返回 JSON 值。
 
 适配器显式声明恢复能力，Symphony 先核对已记录的适配器身份、宿主和停止凭证。身份由实现、选项和透传变量名决定。旧记录的身份不匹配时保留现场供核对。
 

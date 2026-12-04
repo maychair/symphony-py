@@ -158,8 +158,7 @@ class Service:
             return LocalFilePlatform(name, directory, policy, principal=policy.assignee or os.environ.get("USER", ""),
                                      uid=tracker.get("uid"), interval_ms=interval), ""
         if kind not in {"gitlab", "github"}:
-            from symphony.tracker.services import service_platform
-            return service_platform(name, kind, raw, policy, interval), ""
+            raise ValueError(f"{name}: unsupported tracker kind {kind!r}")
         lab = kind == "gitlab"
         slug = provider.get("project_path" if lab else "repo") or tracker.get("project_slug")
         if not isinstance(slug, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", slug):
