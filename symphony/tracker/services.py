@@ -121,12 +121,27 @@ class HostedPlatform(PollingPlatform):
             raise ValueError("Invalid native request")
         return await self.request(method, path, args.get("query"), args.get("body"))
 
+    async def discover(self):
+        rows, seen, cursor = [], set(), None
+        while True:
+            items, cursor = await self.page(cursor)
+            rows.extend(self.normalize(item) for item in items)
+            if cursor is None:
+                return rows
+            if not cursor or cursor in seen:
+                raise ValueError(f"{self.provider_name} pagination stalled")
+            seen.add(cursor)
+
+    async def read(self, ref):
+        self.check_scope(ref)
+        return self.normalize(await self.fetch(ref.key))
+
     async def close(self):
         await self.client.aclose()
 
 
 class LinearPlatform(HostedPlatform):
-    tool_name = "linear_graphql"
+    provider_name, tool_name = "Linear", "linear_graphql"
     fields = """id identifier title description url updatedAt completedAt canceledAt
                 project { slugId } assignee { id } state { name }
                 labels { nodes { name } } inverseRelations { nodes { type issue { state { name } } } }"""
@@ -146,30 +161,22 @@ class LinearPlatform(HostedPlatform):
                             (item.get("assignee") or {}).get("id"), [l["name"] for l in item["labels"]["nodes"]],
                             item["url"], blocked=blocked, closed_at=item.get("completedAt") or item.get("canceledAt"))
 
-    async def discover(self):
+    async def page(self, cursor):
         query = ("query($project:String!, $after:String){issues(first:50,after:$after,filter:{project:{slugId:{eq:$project}}})"
                  "{nodes{" + self.fields + "} pageInfo{hasNextPage endCursor}}}")
-        cursor, seen, rows = None, set(), []
-        while True:
-            data = await self.native_tool({"query": query, "variables": {"project": self.scope, "after": cursor}})
-            page = data["issues"]
-            rows.extend(self.normalize(x) for x in page["nodes"])
-            if not page["pageInfo"]["hasNextPage"]:
-                return rows
-            cursor = page["pageInfo"]["endCursor"]
-            if not cursor or cursor in seen:
-                raise ValueError("Linear pagination stalled")
-            seen.add(cursor)
+        data = await self.native_tool({"query": query, "variables": {"project": self.scope, "after": cursor}})
+        page = data["issues"]
+        info = page["pageInfo"]
+        return page["nodes"], (info["endCursor"] or "") if info["hasNextPage"] else None
 
-    async def read(self, ref):
-        self.check_scope(ref)
+    async def fetch(self, key):
         data = await self.native_tool({"query": "query($id:String!){issue(id:$id){" + self.fields + "}}",
-                                      "variables": {"id": ref.key}})
-        return self.normalize(data["issue"])
+                                      "variables": {"id": key}})
+        return data["issue"]
 
 
 class JiraPlatform(HostedPlatform):
-    tool_name, prefix = "jira_rest", "/rest/api/3/"
+    provider_name, tool_name, prefix = "Jira", "jira_rest", "/rest/api/3/"
     fields = ["summary", "description", "project", "status", "labels", "issuelinks", "assignee", "resolutiondate"]
 
     def normalize(self, item):
@@ -190,30 +197,21 @@ class JiraPlatform(HostedPlatform):
                             self.endpoint + "/browse/" + quote(item["key"], safe=""), blocked=blocked,
                             closed_at=fields.get("resolutiondate"))
 
-    async def discover(self):
+    async def page(self, cursor):
         query = {"jql": "project = " + canonical(self.scope) + " AND status in (" +
                  ",".join(canonical(s) for s in sorted(self.active | self.terminal)) + ")",
                  "fields": self.fields, "maxResults": 100}
-        rows, seen = [], set()
-        while True:
-            result = await self.request("POST", self.prefix + "search/jql", body=query)
-            rows.extend(self.normalize(x) for x in result["issues"])
-            token = result.get("nextPageToken")
-            if not token:
-                return rows
-            if token in seen:
-                raise ValueError("Jira pagination stalled")
-            seen.add(token)
-            query["nextPageToken"] = token
+        if cursor is not None:
+            query["nextPageToken"] = cursor
+        result = await self.request("POST", self.prefix + "search/jql", body=query)
+        return result["issues"], result.get("nextPageToken") or None
 
-    async def read(self, ref):
-        self.check_scope(ref)
-        raw = await self.request("GET", self.prefix + "issue/" + quote(ref.key, safe=""), {"fields": ",".join(self.fields)})
-        return self.normalize(raw)
+    async def fetch(self, key):
+        return await self.request("GET", self.prefix + "issue/" + quote(key, safe=""), {"fields": ",".join(self.fields)})
 
 
 class AsanaPlatform(HostedPlatform):
-    tool_name, prefix = "asana_api", "/"
+    provider_name, tool_name, prefix = "Asana", "asana_api", "/"
     fields = "gid,name,notes,completed,completed_at,resource_subtype,assignee.gid,permalink_url,tags.name,memberships.project.gid,memberships.section.name"
 
     def normalize(self, item):
@@ -225,25 +223,17 @@ class AsanaPlatform(HostedPlatform):
                             item["permalink_url"], blocked=item.get("completed") or item.get("resource_subtype") == "section",
                             closed_at=item.get("completed_at"))
 
-    async def discover(self):
+    async def page(self, cursor):
         params = {"limit": 100, "opt_fields": self.fields}
-        rows, seen = [], set()
-        while True:
-            data = await self.request("GET", "/projects/" + quote(self.scope, safe="") + "/tasks", params)
-            rows.extend(self.normalize(x) for x in data["data"])
-            page = data.get("next_page")
-            if not page:
-                return rows
-            offset = page["offset"]
-            if not offset or offset in seen:
-                raise ValueError("Asana pagination stalled")
-            seen.add(offset)
-            params["offset"] = offset
+        if cursor is not None:
+            params["offset"] = cursor
+        data = await self.request("GET", "/projects/" + quote(self.scope, safe="") + "/tasks", params)
+        page = data.get("next_page")
+        return data["data"], (page["offset"] or "") if page else None
 
-    async def read(self, ref):
-        self.check_scope(ref)
-        data = await self.request("GET", "/tasks/" + quote(ref.key, safe=""), {"opt_fields": self.fields})
-        return self.normalize(data["data"])
+    async def fetch(self, key):
+        data = await self.request("GET", "/tasks/" + quote(key, safe=""), {"opt_fields": self.fields})
+        return data["data"]
 
 
 def service_platform(name, kind, raw, policy, interval):

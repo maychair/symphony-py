@@ -132,3 +132,46 @@ async def test_codex_stop_waits_for_app_server_to_release_the_writer(tmp_path):
     session.end.assert_awaited_once()
     assert receipt["thread"] == "thread"
     assert receipt["native_state"] == "idle"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ("Linear", "Jira", "Asana"))
+@pytest.mark.parametrize("stalled", (False, True))
+async def test_service_discovery_preserves_native_cursor_and_stops_on_repeat(provider, stalled, monkeypatch):
+    from symphony.tracker.services import AsanaPlatform, LinearPlatform
+
+    cls = {"Linear": LinearPlatform, "Jira": JiraPlatform, "Asana": AsanaPlatform}[provider]
+    platform = cls("repo", "scope", Policy(), 1000, ["Open"], ["Done"], "https://tracker.test")
+    cursors = []
+
+    async def request(method, path, query=None, body=None):
+        if provider == "Linear":
+            cursor = body["variables"]["after"]
+        elif provider == "Jira":
+            cursor = body.get("nextPageToken")
+        else:
+            cursor = query.get("offset")
+        cursors.append(cursor)
+        more = cursor is None or stalled
+        token = "next" if more else None
+        items = [{"id": len(cursors)}]
+        if provider == "Linear":
+            return {"data": {"issues": {"nodes": items, "pageInfo": {"hasNextPage": more, "endCursor": token}}}}
+        if provider == "Jira":
+            return {"issues": items, "nextPageToken": token}
+        return {"data": items, "next_page": {"offset": token} if more else None}
+
+    def normalize(item):
+        return item["id"]
+
+    monkeypatch.setattr(platform, "request", request)
+    monkeypatch.setattr(platform, "normalize", normalize)
+    try:
+        if stalled:
+            with pytest.raises(ValueError, match=f"{provider} pagination stalled"):
+                await platform.discover()
+        else:
+            assert await platform.discover() == [1, 2]
+        assert cursors == [None, "next"]
+    finally:
+        await platform.close()
