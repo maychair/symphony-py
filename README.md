@@ -70,7 +70,7 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 ## 从 Issue 到验收
 
-启用 `task_workflow` 后，可按以下顺序发起任务。
+调度服务使用版本化约定。请使用 `required_labels` 指定路由标签，并按以下顺序发起任务。
 
 1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。默认按开发任务处理。需要调研或混合任务时，先加 `type:research` 或 `type:mixed`。
 2. 负责人加一次 `symphony:ready` 即可启动普通任务。Symphony 会从正文的 Markdown 复选项提取验收条件，正文没有复选项时使用整段正文，并自动发布任务约定摘要。贴标后修改正文时，负责人需重新贴标确认新版本。正文内含结构化约定的任务继续用候选评论确认。
@@ -149,7 +149,7 @@ make check
 
 切换前先暂停旧版的新派工和 Review 发现，核对在途执行、待处理写入和工作区所有权。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将平台的 webhook 或反向代理直接指向新服务，核对启动日志和原生回读，再撤下暂停文件。
 
-切换时将 `tracker.provider.ready_since` 设为本次接管的时间，使用带时区的 ISO 8601 值。旧标签按已有候选评论回读，接管时间之后的新标签才可直接确认普通 Issue 正文。
+切换时将 `tracker.provider.ready_since` 设为本次接管的时间，使用带时区的 ISO 8601 值。接管时间之前的就绪标签须按既有候选评论回读，之后的就绪标签可直接确认普通 Issue 正文。
 
 
 回退前设置暂停文件并核对在途执行和写入，再停止 Python，使用原状态目录启动 Elixir。核对旧版构建和监听恢复后，将 webhook 指回旧服务。为两个进程分别保留各自的状态目录。

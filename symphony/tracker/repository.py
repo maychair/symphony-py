@@ -166,7 +166,6 @@ class RepositoryPlatform(TaskPlatform):
         self.reviewer = str((provider.get("review_lane") or {}).get("reviewer_id") or "")
         self.delegation = provider.get("delegated_authority") or {}
         self.instructions = instructions
-        self.legacy_review_policy = provider.get("legacy_review_policy", "")
         self._review_policy_inputs = provider.get("review_policy_inputs")
         self._previous_review_policy = provider.get("previous_review_policy")
         self.secret = provider.get("webhook_secret") or ""
@@ -176,8 +175,6 @@ class RepositoryPlatform(TaskPlatform):
         if "ready_since" in provider and (not isinstance(provider["ready_since"], str) or not self.ready_since):
             raise ValueError("ready_since requires a timestamp with timezone")
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
-        self.legacy_states = provider.get("active_states", [])
-        self.legacy_terminal = set(provider.get("terminal_states", []))
         self.only = provider.get("include", {})
 
     @property
@@ -196,7 +193,7 @@ class RepositoryPlatform(TaskPlatform):
         lab = self.provider == "gitlab"
         refs = []
         if self.policy.issue_enabled:
-            labels = self.issue_labels + (self.legacy_states if lab else []) + ["symphony:todo"]
+            labels = self.issue_labels + ["symphony:todo"]
             for label in set(labels):
                 query = urlencode({"state": self.open_state, "labels": label})
                 refs.extend(self.source("issue", row[self.number_field])
@@ -306,15 +303,7 @@ class RepositoryPlatform(TaskPlatform):
             policies.add(self._previous_review_policy)
         if self._review_policy_inputs is not None:
             policies.add(digest([*self._review_policy_inputs, attempt.backend]))
-        if attempt.legacy:
-            # Imported Elixir evidence retains its rules digest and is also bound
-            # to the Python Review policy that admitted it to the journal.
-            if self._review_policy_inputs is not None:
-                policies.add(digest([*self._review_policy_inputs, self.policy.backend]))
-            if policy_sha == self.legacy_review_policy and any(
-                    attempt.input_version == digest([fixed, policy]) for policy in policies):
-                return result
-        elif policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
+        if policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
             return result
         return None
 
@@ -481,11 +470,6 @@ class RepositoryPlatform(TaskPlatform):
             if state == ("merged" if target.kind != "issue" else "closed"):
                 deps.append(dep["id"])
         route = all(s in labels for s in self.issue_labels) if self.issue_labels else True
-        if self.legacy_states and not self.policy.versioned:
-            route = bool(set(self.legacy_states) & set(labels))
-            if self.legacy_terminal & set(labels):
-                common["native_state"] = "closed"
-                route = False
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal,
                            dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,

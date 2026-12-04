@@ -119,25 +119,15 @@ async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_labels", [False, True])
-async def test_admission_checks_the_fresh_state_against_its_limit(tmp_path, legacy_labels):
+async def test_admission_checks_the_fresh_state_against_its_limit(tmp_path):
     runtime, platform = scheduler(tmp_path, state_slots={"TOdO": 1})
-    if legacy_labels:
-        platform.legacy_states = ["Todo", "Progress", "Other"]
-        active_obs = issue(platform, key="1", state="opened", labels=("TODO",))
-        stale_obs = issue(platform, key="2", state="opened", labels=("Progress",))
-        other_obs = issue(platform, key="3", state="opened", labels=("Other",))
-    else:
-        active_obs = issue(platform, key="1", state="todo")
-        stale_obs = issue(platform, key="2", state="progress")
-        other_obs = issue(platform, key="3", state="other")
+    active_obs = issue(platform, key="1", state="todo")
+    stale_obs = issue(platform, key="2", state="progress")
+    other_obs = issue(platform, key="3", state="other")
     seed(runtime, active_obs, previous=attempt("existing"), phase=Phase.RUNNING)
     saturated = seed(runtime, stale_obs)
     allowed = seed(runtime, other_obs)
-    if legacy_labels:
-        issue(platform, key="2", state="opened", labels=("todo",))
-    else:
-        issue(platform, key="2", state="todo")
+    issue(platform, key="2", state="todo")
 
     await runtime._admit(platform.platform_id)
 

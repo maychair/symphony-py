@@ -135,7 +135,9 @@ class Service:
                 or not isinstance(hosts, list) or any(host != "local" for host in hosts)):
             raise ValueError("Worker host must be local")
         interval = (raw.get("polling") or {}).get("interval_ms", 30000)
-        policy = Policy(assignee=str(tracker.get("assignee") or ""), versioned=provider.get("task_workflow", kind == "local"),
+        if provider.get("task_workflow", True) is not True:
+            raise ValueError("Only versioned task workflows are supported")
+        policy = Policy(assignee=str(tracker.get("assignee") or ""),
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
                         budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
@@ -175,9 +177,6 @@ class Service:
                 raise ValueError("Configured repository identity differs from native API")
             project_id = info["id"]
         provider["routing_labels"] = tracker.get("required_labels", ["symphony:ready"])
-        if lab and not tracker.get("provider"):
-            provider["active_states"] = tracker.get("active_states", ["Todo", "In Progress"])
-            provider["terminal_states"] = tracker.get("terminal_states", ["Done", "Closed", "Cancelled"])
         if provider.get("delegated_authority"):
             delegation = provider["delegated_authority"]
             principal = delegation.get("principal")
@@ -197,7 +196,6 @@ class Service:
         policy_inputs = [inputs, review.get("result_command")]
         provider["review_policy_inputs"] = policy_inputs
         provider["previous_review_policy"] = digest([*policy_inputs, review.get("model_settings")])
-        provider["legacy_review_policy"] = digest(inputs) if inputs else ""
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform
         platform = cls(name, str(project_id), policy, host=native_host, slug=slug, api=api, provider=provider,

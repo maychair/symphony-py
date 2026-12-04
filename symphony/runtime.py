@@ -150,14 +150,10 @@ class Runtime:
         return bool(task.ref.kind == TaskKind.WORK and task.attempt and task.attempt.host != "local")
 
     @staticmethod
-    def _worker_state(platform, task):
+    def _worker_state(task):
         obs = task.observation
         if not obs or task.ref.kind != TaskKind.WORK:
             return ""
-        if not platform.policy.versioned and getattr(platform, "legacy_states", None):
-            labels = {label.casefold() for label in obs.source_data.get("labels", ())}
-            states = [*sorted(getattr(platform, "legacy_terminal", ())), *platform.legacy_states]
-            return next((state.casefold() for state in states if state.casefold() in labels), "unknown")
         return (obs.source_data.get("native_state") or obs.native_state).casefold()
 
     def _eligible_host(self, platform, task, active):
@@ -165,9 +161,9 @@ class Runtime:
         policy = platform.policy
         if len(active) >= self.capacity[scope] or self._remote_workspace(task):
             return None
-        state = self._worker_state(platform, task)
+        state = self._worker_state(task)
         limit = self.state_slots[scope].get(state) if state else None
-        if limit is not None and sum(self._worker_state(platform, t) == state for t in active) >= limit:
+        if limit is not None and sum(self._worker_state(t) == state for t in active) >= limit:
             return None
         if policy.host_slots and sum(t.attempt.host == "local" for t in active) >= policy.host_slots:
             return None
