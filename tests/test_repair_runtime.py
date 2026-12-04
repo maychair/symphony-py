@@ -5,13 +5,17 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from symphony.domain import Attempt, Phase, Policy, SourceRef, Task, TaskRef
+from symphony.domain import (
+    Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition,
+)
 from symphony import ingress as ingress_module
 from symphony.ingress import Ingress
 from symphony.journal import Journal
 from symphony.legacy import import_task
 from symphony.observability import Views, task_app
+from symphony.platform import invocation
 from symphony.runtime import Runtime
+from symphony.tracker.forges import GitLabPlatform
 from symphony.tracker.services import MemoryPlatform
 
 
@@ -216,3 +220,64 @@ def test_legacy_omp_counters_stay_bound_to_attempt_after_resave(tmp_path):
 
     usage = Views(runtime).snapshot()["codex_totals"]
     assert usage["input_tokens"] == usage["total_tokens"] == 7 + 11 + 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [TaskKind.WORK, TaskKind.REVIEW, TaskKind.MEMBER])
+async def test_native_publication_recovers_without_reposting_after_lost_receipt(tmp_path, kind):
+    platform = GitLabPlatform(
+        "repo", "20", Policy(versioned=False, review_enabled=True),
+        host="example.test", slug="group/repo", api=None,
+        provider={"review_lane": {"reviewer_id": 7}, "delivery_publisher": 7},
+        interval_ms=100, web_base="https://example.test/group/repo", instructions="checks",
+    )
+    ref = platform.source("mr" if kind == TaskKind.REVIEW else "issue", "1")
+    task_ref = TaskRef(source=ref, kind=kind)
+    marker = "<!-- pinned review -->"
+    body = "An artifact" + ("\n\n" + marker if kind == TaskKind.REVIEW else "")
+    observation = Observation(source=ref, assigned_review=True, review_marker=marker, review_revision="input",
+                              source_data={"plan": {"binding_sha": "input", "policy": {"engine_actor": "7"}}})
+    task = Task(ref=task_ref, observation=observation, phase=Phase.RUNNING, attempt=attempt("owner"),
+                publication={"key": "artifact", "kind": "report", "body": body}, started=True, version=1)
+    notes = []
+    url = platform.url(ref) + "#note_1"
+
+    async def read_tasks(source):
+        assert source == ref
+        return [(task_ref, observation)]
+
+    async def read_notes(source):
+        assert source == ref
+        return notes
+
+    async def write_note(source, text, discussion):
+        assert source == ref and not discussion
+        assert not notes
+        at = "2026-12-01T12:00:00Z"
+        notes.append({"id": 1, "url": url, "body": text, "author": {"id": 7}, "created_at": at, "updated_at": at})
+        raise OSError("connection lost after native write")
+
+    platform.read_tasks, platform.notes, platform.add_note = read_tasks, read_notes, write_note
+    path = tmp_path / "tasks.sqlite3"
+    runtime = Runtime(Journal(path))
+    executor = SimpleNamespace(actions=lambda change: [])
+    runtime.register_platform(platform, 1, executor)
+    import_task(runtime.journal, task, "fixture", "seed", {})
+    change = Transition(
+        before=task.model_copy(update={"publication": None}), after=task, changed=["publication"],
+        event=TaskEvent(task=task_ref, kind=EventKind.PUBLICATION, id="publish", at=1),
+    )
+    call = invocation(change, "repo", "publish_artifact", "artifact")
+    with runtime.journal.transaction() as db:
+        db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?)",
+                   (call.id, task_ref.key, task.version, call.model_dump_json()))
+    await runtime.dispatch(*runtime.journal.next_call(0))
+    assert runtime.journal.lookup("SELECT status FROM outbox")[0][0] == "uncertain"
+
+    restarted = Runtime(Journal(path))
+    restarted.register_platform(platform, 1, executor)
+    await restarted.dispatch(*restarted.journal.next_call(10**15))
+    row, = restarted.journal.lookup("SELECT status,receipt FROM outbox")
+    assert row["status"] == "done"
+    assert json.loads(row["receipt"])["native_ref"] == url
+    assert [note["body"] for note in notes] == [body]

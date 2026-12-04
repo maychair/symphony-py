@@ -18,7 +18,7 @@ from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
 from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
-from symphony.platform import invocation, now_ms, observation_event
+from symphony.platform import invocation, now_ms, observation_event, owns_review
 from symphony.tracker.decisions import trailer
 from symphony.tracker.files import write_atomic
 
@@ -530,8 +530,7 @@ class WorkerExecution:
             if review:
                 obs = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
                 body = args.get("body")
-                if (not isinstance(body, str) or not obs.assigned_review or obs.source_data.get("plan_owners")
-                        or obs.review_revision != task.attempt.input_version
+                if (not isinstance(body, str) or not owns_review(obs, task.attempt.input_version)
                         or not body.rstrip().endswith("\n\n" + obs.review_marker)):
                     raise ValueError("A final Review must bind the current revision and end with the exact native marker")
                 if obs.marked_comments:
@@ -556,8 +555,7 @@ class WorkerExecution:
             status = args.get("status")
             if not reason and status != "failed":
                 fixed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-                if (fixed.source_data.get("plan_owners") or not fixed.assigned_review
-                        or fixed.review_revision != task.attempt.input_version):
+                if not owns_review(fixed, task.attempt.input_version):
                     raise ValueError("Review ownership or fixed revision changed")
             if reason or status == "failed":
                 self._error(task, reason or str(args.get("reason") or "Review failed"))

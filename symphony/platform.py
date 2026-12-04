@@ -240,6 +240,10 @@ def allows_close(task: Task) -> bool:
                 and task.observation.native_state != "closed" and (task.cancelled_ref or task.delivery_ready))
 
 
+def owns_review(fresh: Observation, revision: str) -> bool:
+    return fresh.assigned_review and fresh.review_revision == revision and not fresh.source_data.get("plan_owners")
+
+
 def confirm_issue_publication(task: Task, fresh: Observation, policy: Policy) -> None:
     if not policy.versioned or task.ref.kind != TaskKind.WORK:
         return

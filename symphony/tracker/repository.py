@@ -13,13 +13,15 @@ from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
-from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms
+from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
 from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
            Phase.WAITING_CONDITION: "symphony:blocked", Phase.WAITING_INPUT: "symphony:blocked",
            Phase.FAILED: "symphony:failed"}
+_PLAN_EFFECTS = {"publish_manifest", "close_plan", "reopen_member"}
+_COMMENTS = {"request_input", "publish_candidate", "publish_artifact"}
 _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- symphony-engine-notice -->\Z")
 
 
@@ -709,6 +711,8 @@ class RepositoryPlatform(TaskPlatform):
 
     def _text(self, call: Invocation) -> str:
         task = call.transition.after
+        if call.name == "publish_artifact":
+            return task.publication["body"]
         if call.name == "publish_candidate":
             payload = task.observation.source_data["candidate"]
             contract = payload["data"]
@@ -742,24 +746,26 @@ class RepositoryPlatform(TaskPlatform):
         task, name = call.transition.after, call.name
         ref = task.ref.source
         self.check_scope(ref)
-        if name in {"publish_manifest", "close_plan", "reopen_member"}:
+        if name in _PLAN_EFFECTS:
             return await self.plans.effect(self, call, write=False)
-        if name in ("request_input", "publish_candidate", "publish_artifact"):
-            expected = task.publication["body"] if name == "publish_artifact" else self._text(call)
+        if name in _COMMENTS:
+            expected = self._text(call).rstrip()
             for note in await self.notes(ref):
-                if not note.get("system") and (note.get("body") or "").rstrip() == expected.rstrip():
-                    if (name == "publish_artifact" and task.ref.kind == TaskKind.WORK and self.delivery_publisher
+                if note.get("system") or (note.get("body") or "").rstrip() != expected:
+                    continue
+                if name == "publish_artifact":
+                    if (task.ref.kind == TaskKind.WORK and self.delivery_publisher
                             and str((note.get("author") or {}).get("id")) != self.delivery_publisher):
                         continue
-                    if task.ref.kind == TaskKind.MEMBER and name == "publish_artifact":
+                    if task.ref.kind == TaskKind.MEMBER:
                         from symphony.plan_native import native_fact
                         if not native_fact(note, task.observation.source_data["plan"]["policy"]["engine_actor"]):
                             return Readback(status="unknown")
-                    data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
-                    if name == "request_input":
-                        data["question"] = task.question["id"]
-                    return Readback(status="matched", receipt=Receipt(native_ref=note["url"],
-                                    version=digest(note["body"]), data=data))
+                data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
+                if name == "request_input":
+                    data["question"] = task.question["id"]
+                return Readback(status="matched", receipt=Receipt(
+                    native_ref=note["url"], version=digest(note["body"]), data=data))
             return Readback(status="absent")
         obj = await self.object(ref)
         if name == "close" and obj["state"] == "closed" and obj["closed_at"]:
@@ -770,56 +776,55 @@ class RepositoryPlatform(TaskPlatform):
                 return Readback(status="matched", receipt=Receipt(native_ref=obj["url"], version=digest(obj["labels"])))
         return Readback(status="absent")
 
+    async def _write_comment(self, call: Invocation) -> None:
+        task = call.transition.after
+        ref = task.ref.source
+        if call.name == "publish_candidate" and self.provider == "github":
+            payload = task.observation.source_data["candidate"]
+            if payload["action"] == "authorize":
+                # GitHub timestamps comments in whole seconds.
+                observed = call.transition.event.at // 1000 * 1000 + 1000
+                scoped = (payload.get("scope_since", 0) + 999_999) // 1_000_000 * 1000
+                await asyncio.sleep(max(0, max(observed, scoped) - now_ms()) / 1000)
+        if call.name == "publish_artifact":
+            fresh = dict(await self.read_tasks(ref))[task.ref]
+            confirm_issue_publication(task, fresh, self.policy)
+            if ref.kind != "issue":
+                if (fresh.native_state not in {"open", "opened"} or not self.policy.publish_results
+                        or not owns_review(fresh, task.attempt.input_version)):
+                    raise ValueError("Review publication is no longer authorized")
+                if fresh.marked_comments or not self._text(call).rstrip().endswith("\n\n" + fresh.review_marker):
+                    raise ValueError("Review already delivered or final marker missing")
+            if task.ref.kind == TaskKind.MEMBER:
+                plan = fresh.source_data.get("plan", {})
+                if plan.get("binding_sha") != task.attempt.input_version or plan.get("holds") or plan.get("gap"):
+                    raise ValueError("Member publication lost its execution binding")
+        elif task.ref.kind == TaskKind.REVIEW:
+            from symphony.execution import workspace_failure
+            fresh = dict(await self.read_tasks(ref))[task.ref]
+            if (not task.stopped or workspace_failure(task.review_result or {}) or fresh.marked_comments
+                    or not owns_review(fresh, task.attempt.input_version)):
+                raise ValueError("Review evidence request no longer applies")
+        await self.add_note(ref, self._text(call), call.name != "publish_artifact" and task.ref.kind == TaskKind.REVIEW)
+
     async def _write(self, call: Invocation) -> Receipt:
-        target = call.transition.after
+        target, name = call.transition.after, call.name
         ref = target.ref.source
         self.check_scope(ref)
-        if call.name in {"publish_manifest", "close_plan", "reopen_member"}:
-            result = await self.plans.effect(self, call, write=True)
-            if not result.receipt:
+        if name in _PLAN_EFFECTS:
+            outcome = await self.plans.effect(self, call, write=True)
+            if not outcome.receipt:
                 raise RuntimeError("Native plan operation awaiting confirmation")
-            return result.receipt
-        if call.name == "publish_artifact":
-            obs = dict(await self.read_tasks(ref))[target.ref]
-            body = target.publication["body"]
-            confirm_issue_publication(target, obs, self.policy)
-            if ref.kind != "issue":
-                if (obs.native_state not in {"open", "opened"} or not self.policy.publish_results
-                        or not obs.assigned_review or obs.source_data.get("plan_owners")
-                        or obs.review_revision != target.attempt.input_version):
-                    raise ValueError("Review publication is no longer authorized")
-                if obs.marked_comments or not body.rstrip().endswith("\n\n" + obs.review_marker):
-                    raise ValueError("Review already delivered or final marker missing")
-            if target.ref.kind == TaskKind.MEMBER:
-                projected = (await self.read_tasks(ref))[0][1].source_data.get("plan", {})
-                if projected.get("binding_sha") != target.attempt.input_version or projected.get("holds") or projected.get("gap"):
-                    raise ValueError("Member publication lost its execution binding")
-            await self.add_note(ref, body, False)
-        elif call.name in {"request_input", "publish_candidate"}:
-            if call.name == "publish_candidate" and self.provider == "github":
-                payload = target.observation.source_data["candidate"]
-                if payload["action"] == "authorize":
-                    # GitHub timestamps comments in whole seconds.
-                    observed = call.transition.event.at // 1000 * 1000 + 1000
-                    scoped = (payload.get("scope_since", 0) + 999_999) // 1_000_000 * 1000
-                    await asyncio.sleep(max(0, max(observed, scoped) - now_ms()) / 1000)
-            if target.ref.kind == TaskKind.REVIEW:
-                from symphony.execution import workspace_failure
-                snapshot = dict(await self.read_tasks(ref))[target.ref]
-                if (not target.stopped or workspace_failure(target.review_result or {}) or not snapshot.assigned_review
-                        or snapshot.marked_comments or snapshot.source_data.get("plan_owners")
-                        or snapshot.review_revision != target.attempt.input_version):
-                    raise ValueError("Review evidence request no longer applies")
-            await self.add_note(ref, self._text(call), target.ref.kind == TaskKind.REVIEW)
-        elif call.name == "sync_status":
-            obj = await self.object(ref)
-            actual = set(obj["labels"]) & _ENGINE
+            return outcome.receipt
+        if name in _COMMENTS:
+            await self._write_comment(call)
+        elif name == "sync_status":
+            actual = set((await self.object(ref))["labels"]) & _ENGINE
             label = _STATES.get(target.phase)
             wanted = {label} if label else set()
             await self.set_labels(ref, wanted - actual, actual - wanted)
-        elif call.name == "close":
-            fresh = dict(await self.read_tasks(ref))[target.ref]
-            confirm_closure(target, fresh, self.policy)
+        elif name == "close":
+            confirm_closure(target, dict(await self.read_tasks(ref))[target.ref], self.policy)
             await self.close_issue(ref)
         else:
             raise ValueError("Unknown repository callback")

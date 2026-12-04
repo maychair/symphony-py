@@ -363,19 +363,17 @@ class Runtime:
             read = await handler.readback(call)
             if read.status == "matched" and read.receipt:
                 receipt = read.receipt
-            elif uncertain and member_publication:
-                self.journal.defer_call(call, "awaiting native publication readback", now_ms() + 5000, uncertain=True)
-                return
-            elif self._obsolete(call, current):
+            elif not (uncertain and member_publication) and self._obsolete(call, current):
                 self.journal.skip_call(call, "superseded by a confirmed task version")
                 if member_publication:
                     self.notify(task.ref.source.platform_id, [task.ref.source])
                 return
             elif read.status != "absent" or uncertain and (
-                    self.draining and not (executor and call.name in {"start", "stop"}) or
+                    member_publication or self.draining and not (executor and call.name in {"start", "stop"}) or
                     call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW
                     or task.ref.kind in {TaskKind.MEMBER, TaskKind.PLAN} and not executor):
-                self.journal.defer_call(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
+                reason = "awaiting native publication readback" if uncertain and member_publication else "awaiting native readback"
+                self.journal.defer_call(call, reason, now_ms() + 5000, uncertain=True)
                 return
             else:
                 sending = True
