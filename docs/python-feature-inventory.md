@@ -12,7 +12,7 @@
 | 被装饰的函数／异步函数 | 76 | 69 | 0 | 同一函数只计一次。生产代码包含 FastAPI 路由、抽象接口、Pydantic 校验器、上下文管理器与属性。 |
 | 除 `__init__` 外的自定义双下划线方法 | 0 | 0 | 0 | `__init__` 分别有 33／2／0 个。另有 1 处显式 [TaskFileLoader.add_constructor](../symphony/tracker/files.py) 将 YAML 时间戳保持为字符串，注册在专有 loader 上。 |
 | P1　模块级 `list/dict/set` 字面量或推导式的赋值 | 7 | 1 | 0 | 生产为 `_OPTIONS`、`SPECS`、`LABELS`、`TYPE_LABELS`、`_ENGINE`、`_STATES`、`__all__`。定义了可变对象并不表明已发生修改。构造调用、间接引用和容器类型别名不计。 |
-| `global`／`nonlocal` 语句 | 0／2 | 0／3 | 0／0 | [校验进程](../symphony/check_runner.py) 的信号回调设置取消标志；[文件监听器](../symphony/tracker/files.py) 的扫描回调更新本轮共享的序号。 |
+| `global`／`nonlocal` 语句 | 0／2 | 0／3 | 0／0 | 历史样本包含已退役的命令校验进程；[文件监听器](../symphony/tracker/files.py) 的扫描回调更新本轮共享的序号。 |
 | 局部 `def/async def`／`:=` 节点 | 33／14 | 20／1 | 0／0 | 局部函数按最近的类或函数定义是函数计。既有捕获会话的异步回调，也有框架路由。局部定义数量不等于闭包数量。 |
 | `Any` 名称引用／字典字面量（其中含其他字典） | 2／661（78） | 0／286（69） | 0／1（0） | `Any` 用于序列化、摘要的开放输入。[domain](../symphony/domain.py) 已有 Task、Observation 等模型；事件 JSON、外部载荷和测试数据仍大量使用 dict。嵌套次数衡量语法形状，无法识别未类型化的跨层契约。 |
 | P2　类定义／多基类／名字含 Mixin | 104／1／0 | 28／0／0 | 1／0／0 | 唯一多基类为 基线中的 `RunStatus(str, Enum)`。基类数无法区分枚举值类型和业务实现继承。 |
