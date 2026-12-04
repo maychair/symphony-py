@@ -37,8 +37,6 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
                                "answer": data.get("body", "")}
             task.question = None
             _release(task, "question")
-            if q.get("legacy_notice_digest"):
-                _release(task, "handoff")
             return True
         return False
     if d.action == "manifest":
@@ -95,7 +93,7 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
                     deferred = True
                     continue
                 _release(task, key)
-                if key == "question" or key == "handoff" and task.question and task.question.get("legacy_notice_digest"):
+                if key == "question":
                     task.question = None
         if task.incident and "incident" in keys and d.at > int(task.incident.rpartition("@")[2] or 0) * 1000:
             if not task.stopped:
@@ -129,11 +127,6 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
         task.retained_acceptance = None
-    if task.question and task.question.get("legacy_notice_before") is not None:
-        task.question.pop("legacy_notice_before")
-        task.question.pop("legacy_notice_normalized", None)
-        if not task.question.get("notice_ref"):
-            task.question["legacy_notice_retry"] = True
     if not policy.versioned and old and task.incident and task.stopped and obs.routed and (
             not old.routed or old.closed_at and not obs.closed_at):
         _clear_incident(task)
@@ -273,8 +266,6 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     human = any(not r.criteria and r.kind != "dependency" for r in restrictions)
     if human:
         return Phase.WAITING_INPUT if task.started or task.question else Phase.PENDING
-    if task.question and task.question.get("legacy_notice_retry") and not task.intermediate:
-        return Phase.WAITING_INPUT
     blocked = {c for r in restrictions for c in r.criteria}
     if (task.intermediate or any(not r.criteria and r.kind == "dependency" for r in restrictions)
             or (contract and set(contract.criteria).issubset(blocked))):
@@ -379,8 +370,6 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             task.cleanup_done = task.cleanup_due
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
-            if task.question.pop("legacy_notice_retry", False):
-                task.question["legacy_notice_replaced"] = True
         else:
             return None
     else:

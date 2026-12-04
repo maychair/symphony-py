@@ -570,9 +570,6 @@ class RepositoryPlatform(TaskPlatform):
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
                     "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
         message = q["message"]
-        if q.get("legacy_notice_retry"):
-            action = "请按任务约定确认是否继续。" if q.get("kind") == "review" else "请任务负责人直接回复此 Issue。"
-            message = f"Symphony 已恢复此任务，仍需要你的答复。\n\n{message.replace('<', '&lt;')}\n\n{action}"
         return message + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
 
     async def readback(self, call: Invocation) -> Readback:
