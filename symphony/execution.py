@@ -9,6 +9,7 @@ import re
 import shlex
 import signal
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
@@ -224,23 +225,21 @@ class WorkerExecution:
 
     def actions(self, change):
         task, before = change.after, change.before
-        calls = []
-        def put(name, target):
-            calls.append(invocation(change, "@execution", name, target))
+        actions = {}
         if change.event.kind == EventKind.CLAIM and task.attempt and task.phase == Phase.RUNNING:
-            put("start", task.attempt.id)
+            actions["start"] = task.attempt.id
         if not task.stopped and (before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
                                  or task.restrictions != before.restrictions and task.started):
-            put("stop", task.attempt.id)
+            actions["stop"] = task.attempt.id
         if task.cleanup_due and task.cleanup_due != before.cleanup_due:
-            put("release_workspace", task.cleanup_due)
+            actions["release_workspace"] = task.cleanup_due
         if task.ref.kind in {TaskKind.REVIEW, TaskKind.MEMBER} and not before.stopped and task.stopped and task.attempt.workspace:
-            put("return_execution_workspace", task.attempt.owner)
-        if task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command"):
+            actions["return_execution_workspace"] = task.attempt.owner
+        if (task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command")
+                and task.merge_cleanup == "queued" and before.merge_cleanup != "queued"):
             obs = task.observation
-            if task.merge_cleanup == "queued" and before.merge_cleanup != "queued":
-                put("merge_cleanup", obs.source_data.get("merged_version") or obs.review_revision)
-        return calls
+            actions["merge_cleanup"] = obs.source_data.get("merged_version") or obs.review_revision
+        return [invocation(change, "@execution", name, target) for name, target in actions.items()]
 
     def _receipt_path(self, call):
         return self.directory / "receipts" / (call.id + ".json")
@@ -465,22 +464,28 @@ class WorkerExecution:
                 normalized[index] = {**item, "url": receipt["url"]}
         return manifest
 
+    async def _observe(self, task, baseline, serial, *, submitting=False):
+        fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
+        if not submitting:
+            self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
+        current = self.runtime.journal.get(task.ref)
+        if current.observation != fresh:
+            if current.observation == baseline:
+                self.runtime.internal(observation_event(task.ref, fresh, baseline, serial))
+                self.runtime.reduce()
+                current = self.runtime.journal.get(task.ref)
+            elif submitting:
+                if task.ref.kind != TaskKind.WORK:
+                    raise ValueError("Task observation changed during submission")
+                if fresh.agreement != current.agreement:
+                    raise AgreementChanged("The execution's authorized agreement changed")
+        return current, fresh
+
     async def _tool(self, task, name, args):
         current = self.runtime.journal.get(task.ref)
         if name in {"task_handoff", "publish_evidence", "workflow_submit", "review_finish",
                     "task_candidate", "task_verification"}:
-            baseline = current.observation
-            observed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-            current = self.runtime.journal.get(task.ref)
-            if current.observation != observed:
-                if current.observation == baseline:
-                    self.runtime.internal(observation_event(task.ref, observed, baseline, "submit:" + uuid4().hex))
-                    self.runtime.reduce()
-                    current = self.runtime.journal.get(task.ref)
-                elif task.ref.kind != TaskKind.WORK:
-                    raise ValueError("Task observation changed during submission")
-                elif observed.agreement != current.agreement:
-                    raise AgreementChanged("The execution's authorized agreement changed")
+            current, observed = await self._observe(task, current.observation, "submit:" + uuid4().hex, submitting=True)
             if observed.closed_at or observed.native_state in {"closed", "merged"}:
                 raise ValueError("The execution no longer owns a running task")
             if task.ref.kind == TaskKind.WORK and self.platform.policy.versioned:
@@ -597,23 +602,25 @@ class WorkerExecution:
                   key=task.ref.source.key, round=task.generation, owner=task.attempt.owner, reason=reason)
         self.event(task, EventKind.ERROR, {"reason": reason})
 
+    def _stopped(self, task, outcome=None, *, receipt=None):
+        if receipt is not None:
+            fields = {"stop_outcome": outcome} if outcome is not None else {}
+            self._save(task, stage="stopped", stop=receipt, **fields)
+        self.event(task, EventKind.STOPPED, outcome, evidence=self._record(task).as_uri())
+
+    def _uncertain(self, task, reason, *, persist=False):
+        if persist:
+            self._save(task, stage="uncertain", reason=reason)
+        self.event(task, EventKind.UNCERTAIN, {"reason": reason})
+
     async def _work(self, task):
-        native = None
-        cwd = None
-        transient = False
-        workspace_owned = runs_hooks = False
-        watch = command = None
+        native = cwd = None
+        transient = workspace_owned = runs_hooks = False
+        jobs = []
         ident = task.attempt.id
         try:
             previous = self._previous(task)
-            versions = dict(await self.platform.read_tasks(task.ref.source))
-            fresh = versions[task.ref]
-            self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
-            current = self.runtime.journal.get(task.ref)
-            if fresh != current.observation and current.observation == task.observation:
-                self.runtime.internal(observation_event(task.ref, fresh, current.observation, "admission:" + ident))
-                self.runtime.reduce()
-                current = self.runtime.journal.get(task.ref)
+            current, fresh = await self._observe(task, task.observation, "admission:" + ident)
             if (task.ref.kind == TaskKind.WORK and self.platform.policy.versioned
                     and (not task.attempt.bound_to(fresh.agreement) or not task.attempt.bound_to(current.agreement))):
                 raise AgreementChanged("The execution's authorized agreement changed")
@@ -678,10 +685,7 @@ class WorkerExecution:
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
             if self.signals[ident].is_set():
                 return
-            prompt = self._prompt(current)
-            if self.signals[ident].is_set():
-                return
-            await native.launch(prompt, goal)
+            await native.launch(self._prompt(current), goal)
             if native.pid is not None:
                 self._save(task, pid=native.pid)
 
@@ -701,13 +705,11 @@ class WorkerExecution:
                 self._save(task, thread=native.thread, turn=native.turn, **{k: v for k, v in data.items() if k != "turn"})
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "turn": native.turn, **data})
             record({})
-            async def submit(name, args):
-                return await self._tool(task, name, args)
-
-            watch = asyncio.create_task(self.signals[ident].wait())
-            command = asyncio.create_task(native.consume(submit, record))
+            jobs.append(asyncio.create_task(self.signals[ident].wait()))
+            command = asyncio.create_task(native.consume(partial(self._tool, task), record))
+            jobs.append(command)
             seconds = min(task.budget_ms - task.used_ms, self.binding.turn_timeout_ms) / 1000
-            done, _ = await asyncio.wait([watch, command], timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(jobs, timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
             if not done:
                 raise TimeoutError("Execution exceeded its remaining budget")
             if command in done:
@@ -718,10 +720,9 @@ class WorkerExecution:
             transient = isinstance(exc, (ProtocolError, TimeoutError, ConnectionError))
             self._error(task, str(exc) or type(exc).__name__)
         finally:
-            for job in (watch, command):
-                if job:
-                    job.cancel()
-            outcomes = await asyncio.gather(*(x for x in (watch, command) if x), return_exceptions=True)
+            for job in jobs:
+                job.cancel()
+            outcomes = await asyncio.gather(*jobs, return_exceptions=True)
             try:
                 if native and native.can_halt:
                     stopped = await native.halt()
@@ -740,11 +741,9 @@ class WorkerExecution:
                     except (OSError, ValueError, TimeoutError) as error:
                         log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
                 outcome = {"transient": transient, "scheduled_stop": self.signals[ident].is_set()}
-                self._save(task, stage="stopped", stop=stopped, stop_outcome=outcome)
-                self.event(task, EventKind.STOPPED, outcome, evidence=self._record(task).as_uri())
+                self._stopped(task, outcome, receipt=stopped)
             except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
-                self._save(task, stage="uncertain", reason=str(exc))
-                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+                self._uncertain(task, str(exc), persist=True)
             finally:
                 if native:
                     await native.end()
@@ -758,41 +757,46 @@ class WorkerExecution:
             return
         if record["owner"] != task.attempt.owner:
             raise ValueError("Persisted execution owner mismatch")
-        stop = record.get("stop")
+        stage, stop = record.get("stage"), record.get("stop")
+        unknown = "Unconfirmed native ownership requires reconciliation"
+        missing_stop = "Execution adapter returned no stop evidence"
         if isinstance(stop, dict) and stop:
             if record.get("error") and not task.attempt.error:
                 self.event(task, EventKind.ERROR, {"reason": record["error"]})
-            self.event(task, EventKind.STOPPED, record.get("stop_outcome"), evidence=self._record(task).as_uri())
+            self._stopped(task, record.get("stop_outcome"))
             if task.ref.kind == TaskKind.REVIEW:
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
-        elif record.get("stage") == "stopped" or "stop" in record:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Execution adapter returned no stop evidence"})
-        elif record.get("stage") == "uncertain":
-            self.event(task, EventKind.UNCERTAIN, {"reason": record.get("reason") or "Unconfirmed native ownership requires reconciliation"})
+            return
+        if stage == "stopped" or "stop" in record:
+            reason = missing_stop
+        elif stage == "uncertain":
+            reason = record.get("reason") or unknown
         elif task.attempt.backend != self.binding.identity or record.get("backend") != self.binding.identity:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Recorded execution adapter differs from deployment"})
-        elif record.get("stage") in {"scheduled", "workspace"}:
+            reason = "Recorded execution adapter differs from deployment"
+        elif stage in {"scheduled", "workspace"}:
             self._spawn(task)
+            return
         elif record.get("thread") and record.get("workspace") and task.ref.kind != TaskKind.REVIEW and self.binding.adapter.recover_by_thread:
             native = self._transport(task, Path(record["workspace"]), {})
             try:
                 await native.connect()
                 native.thread = record["thread"]
-                native.goal = record.get("goal", task.attempt.goal if task.attempt.goal is not None else
-                                         bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK))
+                fallback_goal = bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK)
+                goal = task.attempt.goal
+                native.goal = record.get("goal", fallback_goal if goal is None else goal)
                 stopped = await native.halt()
-                if not isinstance(stopped, dict) or not stopped:
-                    self._save(task, stage="uncertain", reason="Execution adapter returned no stop evidence")
-                    self.event(task, EventKind.UNCERTAIN, {"reason": "Execution adapter returned no stop evidence"})
-                    return
-                self._save(task, stage="stopped", stop=stopped)
-                self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
+                if isinstance(stopped, dict) and stopped:
+                    self._stopped(task, receipt=stopped)
+                else:
+                    self._uncertain(task, missing_stop, persist=True)
             except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
-                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+                self._uncertain(task, str(exc))
             finally:
                 await native.end()
+            return
         else:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Unconfirmed native ownership requires reconciliation"})
+            reason = unknown
+        self._uncertain(task, reason)
 
     async def _cleanup(self, call):
         task = call.transition.after
