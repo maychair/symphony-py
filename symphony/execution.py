@@ -171,9 +171,23 @@ class WorkerExecution:
         self.cleanup_lock = asyncio.Lock()
         self.environment = dict(environment)
         self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
-        from symphony.workspace import WorkspaceHooks
-        self.hooks = WorkspaceHooks(**(raw.get("hooks") or {}))
-        self.hook_environment = self._env()
+
+    async def _prepare_checkout(self, cwd):
+        script = (self.raw.get("hooks") or {}).get("after_create")
+        if not script:
+            return
+        log.info("hook.started", hook="after_create", cwd=str(cwd))
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-lc", script, cwd=cwd, env=self._env(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        async with child_deadline(proc, self.tick_timeout):
+            stdout, stderr = await proc.communicate()
+        if stdout or stderr:
+            log.debug("hook.output", hook="after_create", stdout=stdout[:4096].decode(errors="replace"),
+                      stderr=stderr[:4096].decode(errors="replace"))
+        if proc.returncode:
+            raise ProtocolError(f"after_create workspace hook exited {proc.returncode}")
 
     def _record(self, task):
         return self.directory / task.ref.key / (task.attempt.id + ".json")
@@ -299,12 +313,6 @@ class WorkerExecution:
                                                    self._record(task).parent, self.pool.root,
                                                    self.raw.get("worker") or {}, instructions=self.instructions,
                                                    host_tool=lambda name, args: self._tool(task, name, args)))
-
-    async def _workspace_hook(self, cwd, name, created=False):
-        if name != "after_create" or created:
-            configured = getattr(self.hooks, name)
-            if configured and not await self.hooks.run(name, configured, cwd, self.hook_environment) and name != "after_run":
-                raise ValueError(f"{name} workspace hook failed")
 
     async def _valid_checkout(self, cwd):
         proc = await asyncio.create_subprocess_exec(
@@ -562,7 +570,7 @@ class WorkerExecution:
 
     async def _work(self, task, stop_signal):
         native = cwd = None
-        transient = workspace_owned = runs_hooks = False
+        transient = False
         jobs = []
         ident = task.attempt.id
         if task.attempt.host != "local":
@@ -588,25 +596,20 @@ class WorkerExecution:
             needs_checkout = runs_hooks and (not task.agreement or task.agreement.type != "research")
             goal = bool(runs_hooks and self.raw.get("agent", {}).get("goal_mode"))
             self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
-            workspace_owned = True
             self.event(task, EventKind.ALLOCATING, {"workspace": native.native_cwd, "goal": goal})
             if runs_hooks:
                 prepared = read_record(self.pool.lease_path(task)).get("prepared")
                 if prepared and needs_checkout and not await self._valid_checkout(cwd):
                     prepared = False
                     self.pool.set_prepared(task, False)
-                try:
-                    await self._workspace_hook(cwd, "after_create", not prepared)
-                except ValueError as exc:
-                    raise ProtocolError(str(exc)) from exc
-                if needs_checkout and not prepared and not await self._valid_checkout(cwd):
-                    raise ProtocolError("Development requires a valid Git checkout prepared by the project hook")
                 if not prepared:
+                    try:
+                        await self._prepare_checkout(cwd)
+                    except OSError as exc:
+                        raise ProtocolError(str(exc)) from exc
+                    if needs_checkout and not await self._valid_checkout(cwd):
+                        raise ProtocolError("Development requires a valid Git checkout prepared by the project hook")
                     self.pool.set_prepared(task, True)
-                await self._workspace_hook(cwd, "before_run")
-                if needs_checkout and (self.raw.get("hooks") or {}).get("before_run") and not await self._valid_checkout(cwd):
-                    self.pool.set_prepared(task, False)
-                    raise ProtocolError("before_run left no valid Git checkout")
             if stop_signal.is_set():
                 return
             if task.ref.kind == TaskKind.REVIEW:
@@ -670,11 +673,6 @@ class WorkerExecution:
                         raise outcome
                 if not isinstance(stopped, dict) or not stopped:
                     raise ProtocolError("Execution adapter returned no stop evidence")
-                if workspace_owned and runs_hooks:
-                    try:
-                        await self._workspace_hook(cwd, "after_run")
-                    except (OSError, ValueError, TimeoutError) as error:
-                        log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
                 outcome = {"transient": transient, "scheduled_stop": stop_signal.is_set()}
                 self._stopped(task, outcome, receipt=stopped)
             except (TimeoutError, OSError, RuntimeError, ValueError) as exc:

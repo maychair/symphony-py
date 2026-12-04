@@ -336,8 +336,7 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
     binding = execution_config(tmp_path, cli)
     platform = LocalFilePlatform("example", directory, Policy(backend=binding.identity), principal="owner")
     runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
-    hooks = {"after_create": "echo create >> hook.log", "before_run": "echo before >> hook.log",
-             "after_run": "echo after >> hook.log"}
+    hooks = {"after_create": "echo create >> hook.log"}
     worker = WorkerExecution(runtime, platform, {"hooks": hooks}, "{{ issue.title }}", tmp_path / "run", {}, binding)
     runtime.register_platform(platform, 1, worker)
     ref = TaskRef(source=SourceRef(platform_id="example", scope="example", kind="issue", key="survey"))
@@ -368,7 +367,7 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
         cwd = worker.pool.root / ("work-" + ref.key)
         assert not (cwd / ".git").exists()
         if has_stop_evidence:
-            assert (cwd / "hook.log").read_text().splitlines() == ["create", "before", "after"]
+            assert (cwd / "hook.log").read_text().splitlines() == ["create"]
     finally:
         runtime.stop.set()
         await effects
