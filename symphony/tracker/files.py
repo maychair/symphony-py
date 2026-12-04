@@ -14,7 +14,7 @@ from symphony.domain import (
     Agreement, Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef,
     TaskKind, TaskRef, canonical, digest,
 )
-from symphony.platform import EventSink, StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
+from symphony.platform import EventSink, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, observation_event
 from symphony.tracker.decisions import timestamp_us
 
 
@@ -235,11 +235,7 @@ class LocalFilePlatform(TaskPlatform):
         elif call.name == "request_input":
             out["question"] = task.question
         elif call.name == "publish_artifact" and self.policy.versioned and task.ref.kind == TaskKind.WORK:
-            fresh = await self.read(task.ref.source)
-            if (fresh.closed_at or fresh.native_state == "closed"
-                    or not fresh.agreement or not task.attempt.bound_to(fresh.agreement)
-                    or fresh.agreement != task.agreement):
-                raise ValueError("Issue publication lost its authorized agreement")
+            confirm_issue_publication(task, await self.read(task.ref.source), self.policy)
         out["phase"] = task.phase.value
         out["version"] = task.version
         data = {"operation_id": call.id}

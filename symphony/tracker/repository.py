@@ -12,7 +12,7 @@ from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
-from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
+from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, observation_event
 from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
@@ -752,11 +752,7 @@ class RepositoryPlatform(TaskPlatform):
         if call.name == "publish_artifact":
             obs = dict(await self.read_tasks(ref))[target.ref]
             body = target.publication["body"]
-            if (target.ref.kind == TaskKind.WORK and self.policy.versioned
-                    and (obs.closed_at or obs.native_state == "closed"
-                         or not obs.agreement or not target.attempt.bound_to(obs.agreement)
-                         or obs.agreement != target.agreement)):
-                raise ValueError("Issue publication lost its authorized agreement")
+            confirm_issue_publication(target, obs, self.policy)
             if ref.kind != "issue":
                 if (obs.native_state not in {"open", "opened"} or not self.policy.publish_results
                         or not obs.assigned_review or obs.source_data.get("plan_owners")
