@@ -17,11 +17,10 @@ from symphony.domain import Attempt, Observation, Phase, Policy, SourceRef, Task
 from symphony.execution_adapter import ExecutionBinding
 from symphony.execution import WorkerExecution, render_work_prompt, work_template
 from symphony.journal import Journal
-from symphony.judge import JudgeConfig, OpenAIJudge
 from symphony.runtime import Runtime
 from symphony.tracker.files import LocalFilePlatform
 from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
-from symphony.tracker.repository import NativeAPI, RepositoryPlatform
+from symphony.tracker.repository import NativeAPI
 from symphony.workflow import WorkflowLoader
 
 
@@ -37,7 +36,7 @@ def build_info():
             "source_dirty": provenance.get("dirty"),
             "executable": str(Path(sys.argv[0]).resolve()),
             "executable_sha256": hashlib.sha256(Path(sys.argv[0]).read_bytes()).hexdigest() if Path(sys.argv[0]).is_file() else None,
-            "capabilities": {"task_lifecycle": 1, "task_workflow": 2, "plan_schemas": [1, 2],
+            "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
                              "delegated_authority": 1}}
 
@@ -82,38 +81,31 @@ class Repository:
 class Service:
     def __init__(self, manifest: Path, state: Path | None = None, *, binding=None):
         self.path = manifest.resolve(strict=True)
-        self.definition = WorkflowLoader(self.path).load()
-        self.raw = self.definition.config
+        self.raw = WorkflowLoader(self.path).load().config
         self.state = (state or Path(self.raw.get("state_dir") or self.path.parent / ".symphony")).expanduser().resolve()
         self.repositories: list[Repository] = []
-        self.build = build_info()
-        self.topology = ""
         self.binding = binding
 
-    async def load(self, *, ingress_only=False):
-        if self.binding is None and not ingress_only:
+    async def load(self):
+        if self.binding is None:
             self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         definitions = self.raw.get("repositories")
         if definitions is None:
-            tracker = self.raw.get("tracker") or {}
-            name = self.raw.get("id") or self.path.parent.name
-            definitions = [{"id": name, "workflow": str(self.path)}]
+            definitions = [{"id": self.raw.get("id") or self.path.parent.name, "workflow": str(self.path)}]
         if not isinstance(definitions, list) or not definitions:
             raise ValueError("A service must contain at least one repository")
-        names = set()
         from symphony.platform import Registry
         registry = Registry()
         try:
             for entry in definitions:
                 name = entry["id"]
-                if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."} or name in names:
+                if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."} or name in registry.platforms:
                     raise ValueError("Invalid or duplicate repository name")
                 path = (self.path.parent / entry["workflow"]).resolve(strict=True)
                 wf = WorkflowLoader(path).load()
                 env = expand(entry.get("environment") or {}, os.environ)
                 raw = expand(wf.config, {**os.environ, **env})
                 platform, instructions = await self._platform(name, raw, env, path)
-                names.add(name)
                 self.repositories.append(Repository(name, path, raw, wf.prompt_template, env, platform, instructions))
                 if platform.policy.issue_enabled:
                     work_template(wf.prompt_template, name)
@@ -139,27 +131,27 @@ class Service:
         ws = raw.get("workspace") or {}
         worker = raw.get("worker") or {}
         hosts = worker.get("ssh_hosts") or []
-        if not isinstance(hosts, list) or not all(isinstance(h, str) and re.fullmatch(r"[\w.@:-]+", h) for h in hosts):
-            raise ValueError("Invalid SSH worker hosts")
-        host = worker.get("host") or (hosts[0] if hosts else "local")
+        if ((worker.get("host") or "local") != "local"
+                or not isinstance(hosts, list) or any(host != "local" for host in hosts)):
+            raise ValueError("Worker host must be local")
         interval = (raw.get("polling") or {}).get("interval_ms", 30000)
-        policy = Policy(assignee=str(tracker.get("assignee") or ""), versioned=provider.get("task_workflow", kind == "local"),
+        if provider.get("task_workflow", True) is not True:
+            raise ValueError("Only versioned task workflows are supported")
+        policy = Policy(assignee=str(tracker.get("assignee") or ""),
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
-                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity if self.binding else "",
-                        host=host, hosts=hosts or [host], host_slots=worker.get("max_concurrent_agents_per_host"),
+                        budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
+                        host_slots=worker.get("max_concurrent_agents_per_host"),
                         issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")))
-        if self.binding and "backend" in agent:
+        if "backend" in agent:
             raise ValueError("Move agent.backend to the deployment execution configuration")
-        if self.binding:
-            self.binding.adapter.validate([host, *hosts], bool(agent.get("goal_mode")), raw.get("hooks") or {})
+        self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})
         if kind == "local":
             directory = workflow.parent / tracker["directory"]
             return LocalFilePlatform(name, directory, policy, principal=policy.assignee or os.environ.get("USER", ""),
                                      uid=tracker.get("uid"), interval_ms=interval), ""
         if kind not in {"gitlab", "github"}:
-            from symphony.tracker.services import service_platform
-            return service_platform(name, kind, raw, policy, interval), ""
+            raise ValueError(f"{name}: unsupported tracker kind {kind!r}")
         lab = kind == "gitlab"
         slug = provider.get("project_path" if lab else "repo") or tracker.get("project_slug")
         if not isinstance(slug, str) or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", slug):
@@ -185,11 +177,6 @@ class Service:
                 raise ValueError("Configured repository identity differs from native API")
             project_id = info["id"]
         provider["routing_labels"] = tracker.get("required_labels", ["symphony:ready"])
-        if lab and not tracker.get("provider"):
-            provider["active_states"] = tracker.get("active_states", ["Todo", "In Progress"])
-            provider["terminal_states"] = tracker.get("terminal_states", ["Done", "Closed", "Cancelled"])
-        if "merge_cleanup_command" in ws:
-            provider["merge_cleanup"] = True
         if provider.get("delegated_authority"):
             delegation = provider["delegated_authority"]
             principal = delegation.get("principal")
@@ -209,7 +196,6 @@ class Service:
         policy_inputs = [inputs, review.get("result_command")]
         provider["review_policy_inputs"] = policy_inputs
         provider["previous_review_policy"] = digest([*policy_inputs, review.get("model_settings")])
-        provider["legacy_review_policy"] = digest(inputs) if inputs else ""
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform
         platform = cls(name, str(project_id), policy, host=native_host, slug=slug, api=api, provider=provider,
@@ -220,21 +206,13 @@ class Service:
     def make_runtime(self, *, shadow=False):
         if not self.binding:
             raise ValueError("Execution configuration required for a scheduler")
-        judge_config = None if shadow else JudgeConfig.load(os.environ.get("SYMPHONY_JUDGE_CONFIG"))
-        judge = OpenAIJudge(judge_config, os.environ.get("SYMPHONY_JUDGE_API_KEY", "")) if judge_config else None
-        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, judge=judge)
-        runtime.repositories = self.repositories
-        runtime.build = self.build
+        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow)
         for repo in self.repositories:
-            if isinstance(repo.platform, RepositoryPlatform):
-                repo.platform.judge_mode = judge_config.mode if judge_config else ""
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)
             runtime.register_platform(repo.platform, slots, worker,
                                       state_slots=(repo.raw.get("agent") or {}).get("max_concurrent_agents_by_state"))
-        from symphony.plan_native import NativePlans
-        runtime.plans = NativePlans(runtime, self.repositories)
         return runtime
 
     async def preflight(self, issue=None):
@@ -248,7 +226,6 @@ class Service:
                    "backend": p.policy.backend, "goal_mode": bool(repo.raw.get("agent", {}).get("goal_mode")),
                    "listener": "webhook" if getattr(p, "event_driven", False) else "poll/watch",
                    "workflow_sha256": hashlib.sha256(repo.path.read_bytes()).hexdigest()}
-            row["native_tools"] = [s["name"] for s in getattr(p, "agent_tools", [])]
             ref = SourceRef(platform_id=p.platform_id, scope=p.scope, kind="issue", key=str(issue or "1"))
             obs = Observation(source=ref, title="Preflight", description="Workflow prompt preflight")
             if issue is not None:
@@ -257,10 +234,10 @@ class Service:
                                  "routed": obs.routed, "agreement": obs.agreement.ref if obs.agreement else None}
             if p.policy.issue_enabled:
                 attempt = Attempt(id="preflight", owner="preflight", generation=1, input_version=digest(obs),
-                                  role="work", backend=p.policy.backend, host=p.policy.host)
+                                  role="work", backend=p.policy.backend, host="local")
                 task = Task(ref=TaskRef(source=ref), phase=Phase.RUNNING, started=True, generation=1, attempt=attempt,
                             observation=obs, agreement=obs.agreement, budget_ms=p.policy.budget_ms)
                 render_work_prompt(repo.prompt, task)
                 row["prompt_rendered"] = True
             rows.append(row)
-        return {"build": self.build, "repositories": rows}
+        return {"build": build_info(), "repositories": rows}

@@ -306,87 +306,6 @@ async def test_gitlab_ready_issue_runs_cursor_and_registers_pinned_mr(tmp_path, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('role', ['developer', 'verifier'])
-async def test_cursor_plan_members_submit_host_bound_evidence(tmp_path, role):
-    from symphony.plan_artifacts import retain
-
-    root = 'https://gitlab.test/team/project'
-    policy = {'engine_actor': '22', 'checks': {'inspect': {'kind': 'review'}}}
-    platform = GitLabPlatform('consumer', '1', Policy(backend='cursor'), host='gitlab.test',
-                              slug='team/project', api=SimpleNamespace(), provider={}, interval_ms=100,
-                              web_base=root, instructions='c' * 64)
-    upstream = {'repository_id': '2', 'provider': 'gitlab', 'host': 'gitlab.test', 'kind': 'issue', 'number': 9}
-    own = {**upstream, 'repository_id': '1', 'number': 8}
-    store = tmp_path / 'artifacts'
-    upstream_report = await retain(store, platform, upstream, {'id': 'input', 'kind': 'report'},
-                                  {'body': 'Fixed upstream report'})
-    candidate = await retain(store, platform, own, {'id': 'report', 'kind': 'report'}, {'body': 'Candidate'})
-    runtime = Runtime(Journal(tmp_path / 'tasks.sqlite3'))
-    runtime.plans = SimpleNamespace(directory=store, peers=lambda _: set())
-    producer = GitLabPlatform('producer', '2', Policy(backend='cursor'), host='gitlab.test',
-                              slug='team/upstream', api=SimpleNamespace(), provider={}, interval_ms=100,
-                              web_base='https://gitlab.test/team/upstream', instructions='c' * 64)
-    upstream_ref = TaskRef(source=producer.source('issue', 9), kind=TaskKind.MEMBER)
-    own_ref = TaskRef(source=platform.source('issue', 8), kind=TaskKind.MEMBER)
-    from symphony.plan import work
-
-    upstream_facts = {'work': upstream, 'binding': {}, 'candidate': {'artifacts': [upstream_report]}}
-    facts = {'work': own, 'role': role, 'binding_sha': 'member-binding', 'binding': {}, 'policy': policy,
-             'scope': {'contract_sha': 'contract', 'criteria': ['correct'],
-                       'deliverables': [{'id': 'report', 'kind': 'report'}],
-                       'verification_checks': {'correct': ['inspect']}},
-             'inputs': [{'producer': work(upstream), 'id': 'input', 'version': upstream_report['version']}],
-             'candidate': {'digest': 'candidate', 'artifacts': [candidate]} if role == 'verifier' else None}
-    observations = {ref: Observation(source=ref.source, source_data={'plan': info})
-                    for ref, info in ((upstream_ref, upstream_facts), (own_ref, facts))}
-
-    async def read_tasks(source):
-        return [(ref, obs) for ref, obs in observations.items() if ref.source == source]
-
-    platform.read_tasks = read_tasks
-    tool = 'task_candidate' if role == 'developer' else 'task_verification'
-    arguments = ({'artifacts': [{'id': 'report', 'body': 'New report'}]} if role == 'developer' else
-                 {'reviews': {'inspect': {'passed': True, 'rationale': 'Pinned candidate inspected'}}})
-    cli = tmp_path / 'member_cli.py'
-    cli.write_text(FAKE_CLI.replace(
-        "submission = json.dumps({'tool': 'workflow_submit', 'arguments': {'items': []}})",
-        "from pathlib import Path\n"
-        "assert any(p.read_text() == 'Fixed upstream report' for p in Path('inputs').glob('*/report.md'))\n"
-        f"assert ('--mode' in sys.argv) is {role == 'verifier'}\n"
-        f"submission = json.dumps({{'tool': {tool!r}, 'arguments': {arguments!r}}})"))
-    binding = execution_config(tmp_path, cli)
-    platform.policy.backend = binding.identity
-    worker = WorkerExecution(runtime, platform, {'agent': {'goal_mode': True}}, '', tmp_path / 'run', {}, binding)
-    worker._artifact = AsyncMock(return_value={'url': root + '/-/issues/8#note_1'})
-    runtime.register_platform(platform, 1, worker)
-    runtime.register_platform(producer, 0, WorkerExecution(runtime, producer, {}, '', tmp_path / 'producer', {}, binding))
-    for ref, obs in observations.items():
-        runtime.internal(observation_event(ref, obs, None, 'observe:' + ref.source.key))
-    runtime.reduce()
-    runtime.schedule(now_ms())
-    effects = asyncio.create_task(runtime._effects())
-    try:
-        async with asyncio.timeout(5):
-            while True:
-                runtime.reduce()
-                task = runtime.journal.get(own_ref)
-                if task.attempt and task.stopped:
-                    break
-                await asyncio.sleep(0.05)
-        assert not task.last_error
-        assert task.attempt.backend == binding.identity
-        assert task.attempt.goal is (role == 'developer')
-        assert task.attempt.submitted['binding'] == facts['binding_sha']
-        expected = 'candidate' if role == 'developer' else 'verification'
-        assert task.attempt.submitted['kind'] == expected
-        assert worker._artifact.await_args.args[1] == expected
-    finally:
-        runtime.stop.set()
-        await effects
-        await worker.shutdown()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("has_stop_evidence", [True, False])
 async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path, monkeypatch, has_stop_evidence):
     from symphony.domain import SourceRef, digest
@@ -417,8 +336,7 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
     binding = execution_config(tmp_path, cli)
     platform = LocalFilePlatform("example", directory, Policy(backend=binding.identity), principal="owner")
     runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
-    hooks = {"after_create": "echo create >> hook.log", "before_run": "echo before >> hook.log",
-             "after_run": "echo after >> hook.log"}
+    hooks = {"after_create": "echo create >> hook.log"}
     worker = WorkerExecution(runtime, platform, {"hooks": hooks}, "{{ issue.title }}", tmp_path / "run", {}, binding)
     runtime.register_platform(platform, 1, worker)
     ref = TaskRef(source=SourceRef(platform_id="example", scope="example", kind="issue", key="survey"))
@@ -449,7 +367,7 @@ async def test_cursor_research_publishes_body_and_binds_native_receipt(tmp_path,
         cwd = worker.pool.root / ("work-" + ref.key)
         assert not (cwd / ".git").exists()
         if has_stop_evidence:
-            assert (cwd / "hook.log").read_text().splitlines() == ["create", "before", "after"]
+            assert (cwd / "hook.log").read_text().splitlines() == ["create"]
     finally:
         runtime.stop.set()
         await effects

@@ -3,43 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
-import shlex
 import signal
 from pathlib import Path
 
-from symphony.domain import TaskKind, canonical
-from symphony.execution_adapter import CommandAdapter, ProtocolError
-from symphony.plan_worker import member_context
+from symphony.domain import TaskKind
+from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
+from symphony.process import signal_group, wait_group
 from symphony.tracker.files import write_atomic
 
 
-class CursorNative:
-    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False, request=None):
+class CursorNative(CommandSession):
+    def __init__(self, config, cwd, env, *, model=None, review=False, research=False, request=None):
         self.review = review
-        self.member_role = member_role
         self.research = research
         self.request = request
-        self.submission_tools = {
-            "developer": ("task_candidate",),
-            "verifier": ("task_verification",),
-        }.get(member_role, ("workflow_submit",) if review else ("task_handoff", "workflow_submit"))
-        self.argv = shlex.split(config["command"])
-        self.cwd, self.env = cwd, env
-        self.native_cwd = str(cwd)
-        self.model, self.effort = model or "", ""
-        self.thread, self.turn = "", ""
+        self.submission_tools = ("workflow_submit",) if review else ("task_handoff", "workflow_submit")
+        super().__init__(config["command"], cwd, env, model=model or "", effort="")
         self.tools = []
-        self.allocated = False
-        self.proc = None
-        self.goal = False
         self.goal_completed = False
         self.settled = False
-
-    @property
-    def pid(self):
-        return self.proc.pid if self.proc else None
 
     @property
     def can_halt(self):
@@ -66,22 +49,6 @@ class CursorNative:
                                  "gaps, findings and responses. Symphony runs the validator and builds the comment.")
             return prompt + ("Return status, body, findings and axes as applicable. "
                              "Describe concrete gaps for needs_input. Do not publish or add a marker.")
-        if self.member_role:
-            task = self.request.task
-            facts = task.observation.source_data["plan"]
-            context = member_context(facts, self.request.records / task.attempt.id)
-            instructions = facts["policy"].get("role_instructions") or ""
-            if isinstance(instructions, dict):
-                instructions = instructions.get(self.member_role, "")
-            if self.member_role == "developer":
-                submission = ('{"tool":"task_candidate","arguments":{"artifacts":[...],"summary":"..."}}. '
-                              "Return each declared artifact by ID with the report body or the change URL and fixed revision.")
-            else:
-                submission = ('{"tool":"task_verification","arguments":{"reviews":{},"findings":[],"summary":"..."}}. '
-                              "Give each review check passed and rationale. Include criterion, classification, rationale "
-                              "and evidence for each finding. Symphony runs command checks on the pinned candidate.")
-            return (f"Act as this plan member's {self.member_role}. {instructions}\nUse the sealed context below.\n"
-                    + canonical(context) + "\nReturn only JSON: " + submission)
         return prompt + (
             '\nReturn only JSON: {"tool":"workflow_submit","arguments":{"items":[...]}}. '
             "Give every item its declared ID, kind and criteria. For an MR give the verified URL and fixed revision. "
@@ -98,7 +65,7 @@ class CursorNative:
             args.extend(("--resume", self.thread))
         self.goal = goal
         activation = ("/goal " if goal else "") + "/poteto-mode "
-        if self.review or self.member_role == "verifier":
+        if self.review:
             args.extend(("--mode", "ask"))
             instructions = "Verify the supplied fixed inputs. Use read-only tools. Symphony owns checks and publication."
         elif self.research:
@@ -180,25 +147,13 @@ class CursorNative:
 
     async def halt(self):
         if self.proc is not None and not self.settled:
-            pid = self.proc.pid
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            signal_group(self.proc, signal.SIGTERM)
             try:
                 async with asyncio.timeout(5):
                     await self.proc.communicate()
-                    while True:
-                        try:
-                            os.killpg(pid, 0)
-                        except ProcessLookupError:
-                            break
-                        await asyncio.sleep(0.1)
+                    await wait_group(self.proc, interval=0.1)
             except TimeoutError as exc:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                signal_group(self.proc, signal.SIGKILL)
                 await self.proc.wait()
                 raise ProtocolError("Cursor process group did not confirm shutdown") from exc
             self.settled = True
@@ -214,20 +169,15 @@ class CursorNative:
 
 
 class CursorAdapter(CommandAdapter):
-    def validate(self, hosts, goal, hooks):
-        if any(host != "local" for host in hosts):
-            raise ValueError("Cursor requires a local worker")
-
     def can_resume(self, previous, cwd) -> bool:
         return bool(previous["stop"].get("resumable")) and previous.get("workspace") == str(cwd)
 
     def session(self, request):
         review = request.task.ref.kind == TaskKind.REVIEW
-        role = request.task.attempt.role if request.task.ref.kind == TaskKind.MEMBER else None
         model = self.options.get("model")
         if review:
             model = self.options.get("review_model", model)
         agreement = request.task.agreement
         research = request.task.ref.kind == TaskKind.WORK and agreement is not None and agreement.type == "research"
-        return CursorNative(self.options, request.cwd, request.env, model=model, review=review, member_role=role,
+        return CursorNative(self.options, request.cwd, request.env, model=model, review=review,
                             research=research, request=request)

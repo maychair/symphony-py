@@ -1,6 +1,7 @@
 """Deployment-selected execution adapter and the session contract consumed by workers."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import os
@@ -91,6 +92,21 @@ class ExecutionAdapter(ABC):
 
     @abstractmethod
     def session(self, request: SessionRequest) -> SessionView: ...
+
+
+class CommandSession:
+    def __init__(self, command, cwd, env, *, model, effort):
+        self.argv = shlex.split(command)
+        self.cwd, self.env = cwd, env
+        self.native_cwd = str(cwd)
+        self.model, self.effort = model, effort
+        self.thread = self.turn = ""
+        self.proc: asyncio.subprocess.Process | None = None
+        self.allocated = self.goal = False
+
+    @property
+    def pid(self):
+        return self.proc.pid if self.proc else None
 
 
 class CommandAdapter(ExecutionAdapter):

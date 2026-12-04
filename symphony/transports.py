@@ -1,16 +1,12 @@
-"""Native execution transports. Stop receipts come from a bound thread or settled OMP session."""
+"""Codex App Server transport and thread stop receipts."""
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import os
-import shlex
-from pathlib import Path
-from uuid import uuid4
 
 from symphony.domain import TaskKind, canonical
-from symphony.execution_adapter import CommandAdapter, ProtocolError
+from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
 
 SPECS = [
     {"name": "task_handoff", "description": "Record a concrete question for the task owner or hand off an intermediate MR.",
@@ -29,22 +25,17 @@ SPECS = [
 ]
 
 
-class JsonProcess:
-    def __init__(self, argv, cwd, env, timeout=30):
-        self.argv, self.cwd, self.env, self.timeout = argv, cwd, env, timeout
-        self.native_cwd = str(cwd)
-        self.goal = False
-        self.proc = None
+class CodexNative(CommandSession):
+    def __init__(self, config, cwd, env, *, model, effort):
+        super().__init__(config["command"], cwd, env, model=model, effort=effort)
+        self.timeout = config.get("read_timeout_ms", 30000) / 1000
+        self.config = config
         self.reader = None
         self.pending = {}
         self.notifications = asyncio.Queue()
         self.stderr = bytearray()
         self.counter = 0
         self.tools = list(SPECS)
-
-    @property
-    def pid(self):
-        return self.proc.pid if self.proc else None
 
     @property
     def can_halt(self):
@@ -73,7 +64,7 @@ class JsonProcess:
                     continue
                 ident = frame.get("id")
                 if ident in self.pending and not frame.get("method") and (
-                    "result" in frame or "error" in frame or frame.get("type") == "response"
+                    "result" in frame or "error" in frame
                 ):
                     future = self.pending[ident]
                     if not future.done():
@@ -90,16 +81,6 @@ class JsonProcess:
         self.proc.stdin.write((canonical(frame) + "\n").encode())
         await self.proc.stdin.drain()
 
-    async def exchange(self, frame):
-        self.counter += 1
-        ident = "symphony-" + str(self.counter)
-        self.pending[ident] = asyncio.get_running_loop().create_future()
-        try:
-            await self.send({**frame, "id": ident})
-            return await asyncio.wait_for(self.pending[ident], self.timeout)
-        finally:
-            self.pending.pop(ident, None)
-
     async def end(self):
         if self.proc and self.proc.returncode is None:
             self.proc.stdin.close()
@@ -115,22 +96,15 @@ class JsonProcess:
         if self.reader:
             await asyncio.gather(self.reader, self.stderr_reader, return_exceptions=True)
 
-
-class CodexNative(JsonProcess):
-    def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
-        args = shlex.split(config["command"])
-        if host != "local":
-            remote_cwd = remote_cwd or str(cwd)
-            command = "cd -- " + shlex.quote(remote_cwd) + " && exec " + shlex.join(args)
-            args = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
-        super().__init__(args, cwd, env, config.get("read_timeout_ms", 30000) / 1000)
-        self.native_cwd = remote_cwd or str(cwd)
-        self.config, self.model, self.effort = config, model, effort
-        self.thread = self.turn = ""
-        self.allocated = False
-
     async def rpc(self, method, params):
-        frame = await self.exchange({"method": method, "params": params})
+        self.counter += 1
+        ident = "symphony-" + str(self.counter)
+        pending = self.pending[ident] = asyncio.get_running_loop().create_future()
+        try:
+            await self.send({"method": method, "params": params, "id": ident})
+            frame = await asyncio.wait_for(pending, self.timeout)
+        finally:
+            self.pending.pop(ident, None)
         if "error" in frame:
             err = frame["error"]
             raise ProtocolError(f"{method}: {err.get('message', err.get('code', 'failed'))}")
@@ -143,9 +117,10 @@ class CodexNative(JsonProcess):
         await self.send({"method": "initialized", "params": {}})
 
     async def bind(self, previous=""):
-        common = {"cwd": self.native_cwd, "model": self.model, "config": {"model_reasoning_effort": self.effort},
+        common = {"cwd": self.native_cwd, "model": self.model,
+                  "config": {"model_reasoning_effort": self.effort} if self.effort else {},
                   "approvalPolicy": self.config.get("approval_policy", "never"),
-                  "sandbox": self.config.get("thread_sandbox", "workspace-write")}
+                  "sandbox": self.config.get("thread_sandbox", "danger-full-access")}
         if previous:
             self.thread = previous
             if not await self.idle():
@@ -206,6 +181,9 @@ class CodexNative(JsonProcess):
                 for turn in active:
                     await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": turn["id"]})
                 await asyncio.sleep(0.15)
+        # Until the App Server exits, it can still hold the session's writer even
+        # when thread/read reports idle.
+        await self.end()
         return {"thread": self.thread, "turn": self.turn, "native_state": "idle", "backend": "codex"}
 
     async def consume(self, tool, record):
@@ -257,110 +235,6 @@ class CodexNative(JsonProcess):
                     return
 
 
-class OmpNative(JsonProcess):
-    def __init__(self, config, cwd, env, *, model, effort, sessions, previous=None):
-        args = shlex.split(config["command"])
-        sessions.mkdir(parents=True, exist_ok=True)
-        args += ["--session-dir", str(sessions), "--model", model, "--thinking", effort]
-        if previous:
-            path = Path(previous["file"])
-            if hashlib.sha256(path.read_bytes()).hexdigest() != previous["sha256"]:
-                raise ProtocolError("OMP transcript boundary changed")
-            args.extend(("--resume", str(path)))
-        super().__init__(args, cwd, env)
-        self.model, self.effort, self.thread, self.turn = model, effort, "", ""
-        self.allocated, self.previous = False, previous
-        self.transcript = None
-
-    async def rpc(self, action, **params):
-        reply = await self.exchange({"type": action, **params})
-        if not reply.get("success"):
-            raise ProtocolError(f"OMP {action} failed: {reply.get('error', '')}")
-        return reply.get("data") or {}
-
-    async def connect(self):
-        await self.open()
-        if (await asyncio.wait_for(self.notifications.get(), self.timeout)).get("type") != "ready":
-            raise ProtocolError("OMP readiness missing")
-        await self.rpc("negotiate_protocol", protocolVersion=2)
-
-    async def bind(self, previous=""):
-        if not previous:
-            self.allocated = True
-            await self.rpc("new_session")
-        await self.rpc("set_auto_retry", enabled=False)
-        await self.rpc("set_host_tools", tools=[{"name": s["name"], "description": s["description"],
-                                                 "parameters": s["inputSchema"]} for s in self.tools])
-        state = await self.rpc("get_state")
-        if state.get("isSettled") is not True or not state.get("sessionId") or previous and previous != state["sessionId"]:
-            raise ProtocolError("OMP session does not match a settled owner")
-        self.thread, self.transcript = state["sessionId"], state["sessionFile"]
-        model = state.get("model") or {}
-        if self.model not in {model.get("id"), f"{model.get('provider')}/{model.get('id')}"}:
-            catalog = (await self.rpc("get_available_models")).get("models", [])
-            matches = [m for m in catalog if self.model in {m["id"], f"{m['provider']}/{m['id']}"}]
-            preferred = [m for m in matches if m["provider"] == model.get("provider")]
-            matches = preferred or matches
-            if len(matches) != 1:
-                raise ProtocolError(f"OMP cannot uniquely resolve configured model {self.model}")
-            await self.rpc("set_model", provider=matches[0]["provider"], modelId=matches[0]["id"])
-        await self.rpc("set_thinking_level", level=self.effort)
-        state = await self.rpc("get_state")
-        model = state.get("model") or {}
-        if (state.get("sessionId") != self.thread or self.model not in {
-                model.get("id"), f"{model.get('provider')}/{model.get('id')}"}
-                or state.get("thinkingLevel") != self.effort):
-            raise ProtocolError("OMP did not apply the configured model and reasoning effort to this session")
-
-    async def launch(self, prompt, goal):
-        if goal:
-            raise ProtocolError("Native goal requires Codex")
-        self.turn = uuid4().hex
-        await self.send({"id": self.turn, "type": "prompt", "message": prompt})
-
-    async def consume(self, tool, record):
-        while True:
-            msg = await self.notifications.get()
-            if msg.get("_closed"):
-                raise ProtocolError("OMP transport exited")
-            kind = msg.get("type")
-            if kind == "host_tool_call":
-                try:
-                    result = canonical(await tool(msg["toolName"], msg.get("arguments", {})))
-                    failed = False
-                except (ValueError, RuntimeError) as exc:
-                    result, failed = str(exc), True
-                await self.send({"type": "host_tool_result", "id": msg["id"], "isError": failed,
-                                 "result": {"content": [{"type": "text", "text": result}]}})
-            elif kind == "prompt_result" and msg.get("id") == self.turn:
-                if msg.get("status") not in {"completed", "aborted"}:
-                    raise ProtocolError("OMP prompt failed")
-                return
-            elif kind == "response" and msg.get("id") == self.turn and not msg.get("success", False):
-                raise ProtocolError("OMP rejected prompt")
-            elif kind == "message_end":
-                usage = (msg.get("message") or {}).get("usage") or {}
-                input_tokens = sum(usage.get(k, 0) for k in ("input", "cacheRead", "cacheWrite"))
-                output_tokens = usage.get("output", 0)
-                record({"delta_tokens": {"inputTokens": input_tokens, "outputTokens": output_tokens,
-                                         "totalTokens": input_tokens + output_tokens}})
-
-    async def halt(self):
-        await self.rpc("abort_and_restore_queue")
-        async with asyncio.timeout(20):
-            while True:
-                state = await self.rpc("get_state")
-                if state.get("sessionId") != self.thread or state.get("sessionFile") != self.transcript:
-                    raise ProtocolError("OMP stop no longer identifies the same native session")
-                if state.get("isSettled") is True:
-                    break
-                await asyncio.sleep(0.15)
-        await self.end()
-        path = Path(state["sessionFile"])
-        return {"native_state": "settled", "thread": self.thread, "turn": self.turn, "backend": "omp",
-                "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "model": self.model}
-
-
 class CodexAdapter(CommandAdapter):
     recover_by_thread = True
 
@@ -368,28 +242,8 @@ class CodexAdapter(CommandAdapter):
         return True  # bind confirms the native thread is idle and owns this workspace.
 
     def session(self, request):
-        remote = request.worker
-        host = request.task.attempt.host
-        remote_cwd = str(Path(remote.get("workspace_root", request.workspace_root)) / request.cwd.name)
         model, effort = _model_options(self.options, request.task)
-        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort, host=host,
-                           remote_cwd=remote_cwd if host != "local" else None, ssh_config=remote.get("ssh_config"))
-
-
-class OmpAdapter(CommandAdapter):
-    def validate(self, hosts, goal, hooks):
-        if goal or any(host != "local" for host in hosts):
-            raise ValueError("OMP supports local ordinary turns")
-        if not self.options.get("model") or not self.options.get("effort"):
-            raise ValueError("OMP requires model and effort options")
-
-    def can_resume(self, previous, cwd):
-        return bool(previous["stop"].get("file") and previous["stop"].get("sha256"))
-
-    def session(self, request):
-        model, effort = _model_options(self.options, request.task)
-        return OmpNative(self.options, request.cwd, request.env, model=model, effort=effort,
-                         sessions=request.records / "omp-sessions", previous=request.previous.get("stop"))
+        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort)
 
 
 def _model_options(options, task):

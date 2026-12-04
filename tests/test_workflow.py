@@ -3,7 +3,6 @@
 import pytest
 
 from symphony.errors import WorkflowError
-from symphony.models import WorkflowDefinition
 from symphony.workflow import WorkflowLoader
 
 
@@ -51,18 +50,3 @@ class TestWorkflowParsing:
         with pytest.raises(WorkflowError) as exc_info:
             loader.load()
         assert exc_info.value.code == "workflow_parse_error"
-
-    def test_effective_returns_last_good_after_bad_reload(self, tmp_path):
-        wf_file = tmp_path / "WORKFLOW.md"
-        wf_file.write_text("---\ntracker:\n  kind: gitlab\n---\nPrompt v1")
-        loader = WorkflowLoader(wf_file)
-        loader.load()
-        assert "Prompt v1" in loader.effective.prompt_template
-        # Break the file
-        wf_file.write_text("---\n: broken\n---\n")
-        try:
-            loader.load()
-        except WorkflowError:
-            pass
-        # effective still returns last good
-        assert "Prompt v1" in loader.effective.prompt_template

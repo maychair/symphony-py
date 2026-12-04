@@ -52,6 +52,10 @@ class TaskKind(StrEnum):
     PLAN = "plan"
     MEMBER = "member"
 
+    @property
+    def retired(self) -> bool:
+        return self in {TaskKind.PLAN, TaskKind.MEMBER}
+
 
 class TaskRef(Record):
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -164,30 +168,6 @@ class Agreement(Record):
         return self
 
 
-class JudgeQuestion(Record):
-    id: str
-    notice_ref: str
-    at: int
-    native_id: int = 0
-    message: str = ""
-
-    @classmethod
-    def from_task(cls, question: dict | None) -> JudgeQuestion | None:
-        if question and question.get("kind") != "review" and question.get("notice_ref"):
-            return cls(**{key: question[key] for key in cls.model_fields if key in question})
-        return None
-
-
-class JudgeComment(Record):
-    ref: str
-    actor: str
-    at: int
-    native_id: int
-    body: str
-    agreement_version: str
-    question: JudgeQuestion | None = None
-
-
 class Observation(Record):
     """The current native snapshot. It makes no decision about execution."""
     source: SourceRef
@@ -215,16 +195,11 @@ class Observation(Record):
     review_inputs: dict = Field(default_factory=dict)
     source_data: dict = Field(default_factory=dict)
 
-    @property
-    def judge_comments(self) -> list[JudgeComment]:
-        return [JudgeComment.model_validate(comment) for comment in self.source_data.get("judge_comments", ())]
-
-
 class EventKind(StrEnum):
     OBSERVED = "observed"
     READINESS_CHANGED = "readiness_changed"
     REPLY_RECORDED = "reply_recorded"
-    COMMENT_JUDGED = "comment_judged"
+    COMMENT_JUDGED = "comment_judged"  # Retained journal events still need to decode.
     EVIDENCE_CHANGED = "evidence_changed"
     MERGE_REQUESTED = "merge_requested"
     CLAIM = "claim"
@@ -293,7 +268,7 @@ class Attempt(Record):
     allocation_intent: bool = False
     stopped: bool = False
     stop_evidence: str = ""
-    legacy: bool = False
+    legacy: bool = False  # Old journal snapshots include this field.
     error: str = ""
     submitted: dict | None = None
     model: str = ""
@@ -305,6 +280,9 @@ class Attempt(Record):
 
     def bound_to(self, agreement: Agreement | None) -> bool:
         return self.agreement_version == (digest(agreement) if agreement else "")
+
+    def owns_agreement(self, agreement: Agreement | None, observed: Agreement | None) -> bool:
+        return observed == agreement and self.bound_to(agreement)
 
     @field_validator("model", "effort", mode="before")
     @classmethod
@@ -327,11 +305,12 @@ class Policy(Record):
     publish_results: bool = True
     budget_ms: int = Field(default=21600000, gt=0)
     backend: str = ""
-    host: str = "local"
-    hosts: list[str] = Field(default_factory=list)
     host_slots: int | None = Field(default=None, gt=0)
     issue_cleanup: bool = False
     retry_backoff_ms: int = Field(default=1000, ge=0)
+
+    def allows_assignee(self, assignees: list[str], login: str | None) -> bool:
+        return not self.assignee or len(assignees) == 1 and self.assignee in (assignees[0], login)
 
 
 class Task(Record):
@@ -363,7 +342,7 @@ class Task(Record):
     intermediate: dict | None = None
     question: dict | None = None
     last_reply: dict | None = None
-    judged_resume_at: int = 0
+    judged_resume_at: int = 0  # Stored by earlier versions.
     delivery_ready: bool = False
     review_url: str = ""
     review_result: dict | None = None

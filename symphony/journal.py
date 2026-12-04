@@ -8,17 +8,12 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 from symphony.domain import (
-    EventKind, Invocation, Phase, Receipt, SourceRef, Task, TaskEvent, TaskRef, Transition,
+    EventKind, Invocation, NATIVE_EVENTS, Phase, Receipt, SourceRef, Task, TaskEvent, TaskRef, Transition,
     canonical, digest,
 )
 
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS legacy (
-    task TEXT NOT NULL, source TEXT NOT NULL, version TEXT NOT NULL, body TEXT NOT NULL,
-    PRIMARY KEY(task,source,version)
-);
 CREATE TABLE IF NOT EXISTS cursors (platform TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox (
     seq INTEGER PRIMARY KEY, task TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL,
@@ -114,10 +109,24 @@ class Journal:
     def ready_tasks(self, platform: str) -> list[Task]:
         rows = self.lookup(
             "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
+            "AND coalesce(json_extract(t.body,'$.ref.kind'),'work') IN ('work','review') "
             "ORDER BY (SELECT min(h.at) FROM history h WHERE h.task=t.key AND h.version > coalesce("
             "(SELECT max(p.version) FROM history p WHERE p.task=t.key AND json_extract(p.body,'$.phase')!='ready'),0)), t.key",
             (platform,))
         return [Task.model_validate_json(row[0]) for row in rows]
+
+    @staticmethod
+    def save_snapshot(db: sqlite3.Connection, task: Task, event_id: str, at: int) -> None:
+        body = task.model_dump_json()
+        db.execute("INSERT OR REPLACE INTO tasks(key,platform,phase,active,version,body) VALUES(?,?,?,?,?,?)",
+                   (task.ref.key, task.ref.source.platform_id, task.phase, int(not task.stopped), task.version, body))
+        db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (task.ref.key, task.version, event_id, at, body))
+
+    def callback_for_target(self, ref: TaskRef, target: str, name: str | None = None) -> sqlite3.Row | None:
+        rows = self.lookup("SELECT id,status,receipt FROM outbox WHERE task=? AND json_extract(body,'$.target')=? "
+                           "AND (? IS NULL OR json_extract(body,'$.name')=?) ORDER BY seq LIMIT 1",
+                           (ref.key, target, name, name))
+        return rows[0] if rows else None
 
     def reduce_one(
         self, decide: Callable[[Task, TaskEvent], Transition | None],
@@ -133,33 +142,36 @@ class Journal:
             db.execute("UPDATE inbox SET consumed=1 WHERE seq=?", (row["seq"],))
             scope = event.task.source.platform_id
             if event.kind == EventKind.CLAIM:
-                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1", (scope,)).fetchone()[0]
+                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1 AND coalesce(json_extract(body,'$.ref.kind'),'work') IN ('work','review')", (scope,)).fetchone()[0]
                 if active >= capacity(scope):
                     return True
             transition = decide(before, event)
             if transition is None:
-                return True
-            after = transition.after
-            if after.version != before.version + 1 or after.ref != before.ref:
-                raise ValueError("invalid transition version or source")
-            body = after.model_dump_json()
-            db.execute(
-                "INSERT OR REPLACE INTO tasks(key,platform,phase,active,version,body) VALUES(?,?,?,?,?,?)",
-                (row["task"], scope, after.phase.value, int(not after.stopped), after.version, body),
-            )
-            db.execute("INSERT INTO history VALUES(?,?,?,?,?)",
-                       (row["task"], after.version, event.id, event.at, body))
+                if event.kind not in NATIVE_EVENTS or before.ref.kind.retired or not before.question:
+                    return True
+                # Unchanged observations can recover a missing notice without a new task version.
+                transition = Transition(before=before, after=before, event=event, changed=[])
+            else:
+                after = transition.after
+                if after.version != before.version + 1 or after.ref != before.ref:
+                    raise ValueError("invalid transition version or source")
+                self.save_snapshot(db, after, event.id, event.at)
             for call in match_callbacks(transition):
+                if call.name == "request_input" and db.execute(
+                    "SELECT 1 FROM outbox WHERE task=? AND json_extract(body,'$.name')='request_input' "
+                    "AND json_extract(body,'$.target')=? LIMIT 1", (row["task"], call.target),
+                ).fetchone():
+                    continue
                 db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                           (call.id, row["task"], after.version, call.model_dump_json()))
+                           (call.id, row["task"], transition.after.version, call.model_dump_json()))
         return True
 
     def next_call(self, now: int, *, draining: bool = False) -> tuple[Invocation, bool] | None:
         with self.transaction() as db:
             row = db.execute(
                 "SELECT * FROM outbox o WHERE status IN ('pending','uncertain') AND due<=? "
-                "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') IN ('@execution','@plans') "
-                "OR json_extract(body,'$.name') IN ('publish_artifact','close','close_plan','publish_manifest')) "
+                "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') = '@execution' "
+                "OR json_extract(body,'$.name') IN ('publish_artifact','close')) "
                 "AND NOT EXISTS (SELECT 1 FROM outbox busy WHERE busy.task=o.task AND busy.status='sending') "
                 "ORDER BY due,seq LIMIT 1",
                 (now, draining),
@@ -191,15 +203,14 @@ class Journal:
             db.execute("UPDATE outbox SET status='uncertain',due=0 WHERE status='sending'")
             db.execute("UPDATE hints SET tries=0,due=0 WHERE tries>=0")
 
-    def notify(self, platform: str, refs: Sequence[SourceRef], delivery: str = "", *, events: Sequence[TaskEvent] = ()) -> None:
-        if any(ref.platform_id != platform for ref in refs) or any(event.task.source not in refs for event in events):
+    def notify(self, platform: str, refs: Sequence[SourceRef], delivery: str = "") -> None:
+        if any(ref.platform_id != platform for ref in refs):
             raise ValueError("hint outside registered source")
         with self.transaction() as db:
             if delivery:
                 row = db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?)", (platform, delivery))
                 if not row.rowcount:
                     return
-            self._enqueue(db, events)
             for ref in refs:
                 db.execute(
                     "INSERT INTO hints(key,platform,ref,generation) VALUES(?,?,?,1) "
@@ -231,17 +242,3 @@ class Journal:
             if [ref.kind, ref.key] in facts.get("watches", []):
                 targets.append(task.ref.source)
         return targets
-
-    def counts(self, owner: str | None = None) -> dict:
-        if owner is not None:
-            return {
-                "inbox": self.lookup("SELECT count(*) FROM inbox WHERE consumed=0 AND json_extract(body,'$.task.source.platform_id')=?", (owner,))[0][0],
-                "hints": self.lookup("SELECT count(*) FROM hints WHERE tries>=0 AND platform=?", (owner,))[0][0],
-                "callbacks": dict(self.lookup("SELECT o.status,count(*) FROM outbox o JOIN tasks t ON o.task=t.key "
-                                              "WHERE t.platform=? GROUP BY o.status", (owner,))),
-            }
-        return {
-            "inbox": self.lookup("SELECT count(*) FROM inbox WHERE consumed=0")[0][0],
-            "hints": self.lookup("SELECT count(*) FROM hints WHERE tries>=0")[0][0],
-            "callbacks": dict(self.lookup("SELECT status,count(*) FROM outbox GROUP BY status")),
-        }

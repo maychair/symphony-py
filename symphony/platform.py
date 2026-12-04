@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from symphony.domain import (
-    EventKind, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task,
+    EventKind, Invocation, NATIVE_EVENTS, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task,
     TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 
@@ -33,38 +33,52 @@ class StateCallback:
     target: Callable[[Transition], str] = lambda t: t.after.ref.key
 
 
-def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str) -> TaskEvent:
-    kind = EventKind.OBSERVED
-    changes = {}
-    actor, evidence = "", obs.url
+def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str,
+                      *, revision: str = "") -> TaskEvent:
+    kind, actor, evidence = EventKind.OBSERVED, "", obs.url
     facts = obs.model_dump(mode="json")
-    baseline = ""
+    changes = {}
     if previous:
-        changed = {k for k in facts if getattr(obs, k) != getattr(previous, k)}
-        readiness = {"routed", "routing_removal", "assigned_review", "assignees"} & changed
-        evidence_fields = {"versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
-                           "review_revision", "review_inputs", "prior_review", "marked_comments"} & changed
-        if readiness:
-            changes["readiness"] = {k: facts.pop(k) for k in readiness}
-            kind = EventKind.READINESS_CHANGED
+        changed = {key: value for key, value in facts.items() if getattr(obs, key) != getattr(previous, key)}
+        readiness = ("routed", "routing_removal", "assigned_review", "assignees")
+        fields = ("versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
+                  "review_revision", "review_inputs", "prior_review", "marked_comments")
         replies = [d for d in obs.decisions if d.action == "reply" and d not in previous.decisions]
+        for group, keys in (("readiness", readiness), ("replies", ("decisions",) if replies else ()),
+                            ("evidence", fields)):
+            if values := {key: changed.pop(key) for key in keys if key in changed}:
+                changes[group] = values
+        if changed:
+            changes["attributes"] = changed
         if replies:
-            changes["replies"] = {"decisions": facts.pop("decisions")}
-            actor, evidence = replies[-1].actor, replies[-1].ref
-            kind = EventKind.REPLY_RECORDED
-        if evidence_fields:
-            changes["evidence"] = {k: facts.pop(k) for k in evidence_fields}
-            if kind == EventKind.OBSERVED:
-                kind = EventKind.EVIDENCE_CHANGED
-        remaining = changed.intersection(facts)
-        if remaining:
-            changes["attributes"] = {k: facts.pop(k) for k in remaining}
-        if changes:
-            baseline = digest(previous)
-    revision = digest(obs)
+            kind, actor, evidence = EventKind.REPLY_RECORDED, replies[-1].actor, replies[-1].ref
+        elif "readiness" in changes:
+            kind = EventKind.READINESS_CHANGED
+        elif "evidence" in changes:
+            kind = EventKind.EVIDENCE_CHANGED
+    revision = revision or digest(obs)
     return TaskEvent(task=ref, kind=kind, id=digest([ref.key, serial, revision]), at=now_ms(),
-                     source_version=revision, baseline_revision=baseline, actor=actor, evidence=evidence,
-                     changes=changes, data=facts)
+                     source_version=revision, actor=actor, evidence=evidence, changes=changes, data=facts)
+
+
+class ObservationCursor:
+    def __init__(self, cursor: dict, previous: Callable[[TaskRef], Task | None], *, prefix: str = ""):
+        self.data = {**cursor, "versions": dict(cursor.get("versions", {})),
+                     "sequence": int(cursor.get("sequence", 0))}
+        self.previous = previous
+        self.prefix = prefix
+
+    def event(self, key: str, ref: TaskRef, obs: Observation,
+              previous: Observation | None = None) -> TaskEvent | None:
+        revision = digest(obs)
+        if self.data["versions"].get(key) == revision:
+            return None
+        self.data["versions"][key] = revision
+        self.data["sequence"] += 1
+        serial = self.prefix + str(self.data["sequence"])
+        if previous is None and (task := self.previous(ref)):
+            previous = task.observation
+        return observation_event(ref, obs, previous, serial, revision=revision)
 
 
 class TaskPlatform(ABC):
@@ -117,7 +131,6 @@ class TaskPlatform(ABC):
                 try:
                     events = await self.read_events(ref, f"hint:{row['generation']}")
                     queue.consume_hint(row["key"], row["generation"], events)
-                    health["last_read"] = ref.model_dump()
                     log.info("source.targeted_read", repository=owner, kind=ref.kind, key=ref.key,
                              generation=row["generation"], count=len(events))
                     wake.set()
@@ -177,13 +190,14 @@ class Registry:
         platform.check_scope(ref.source)
         return platform
 
-    def actions(self, change: Transition) -> list[Invocation]:
+    def actions(self, change: Transition, *, only: str | None = None) -> list[Invocation]:
         task = change.after
         platform = self.for_task(task.ref)
         return [
             invocation(change, platform.platform_id, name, cb.target(change))
             for (handler, phase, name), cb in self.callbacks.items()
-            if handler == platform.platform_id and phase == task.phase and cb.matches(change)
+            if handler == platform.platform_id and phase == task.phase
+            and (only is None or name == only) and cb.matches(change)
         ]
 
     def callback(self, call: Invocation) -> StateCallback:
@@ -204,19 +218,27 @@ def needs_notice(t: Transition) -> bool:
     if not t.after.stopped or not t.after.question or t.after.phase != Phase.WAITING_INPUT:
         return False
     question = t.after.question
-    if question.get("legacy_notice_retry"):
-        open_issue = t.after.observation and t.after.observation.native_state != "closed"
-        return bool(open_issue and (not (t.before.question or {}).get("legacy_notice_retry")
-                                    or t.before.phase != Phase.WAITING_INPUT
-                                    or t.before.observation and t.before.observation.native_state == "closed"))
-    return (not question.get("notice_ref") and not question.get("legacy_notice_digest")
-            and (t.before.question != question or not t.before.stopped))
+    return (not question.get("notice_ref")
+            and (t.event.kind in NATIVE_EVENTS or t.before.question != question or not t.before.stopped
+                 or t.before.phase != Phase.WAITING_INPUT))
 
 
 def allows_close(task: Task) -> bool:
     return bool(task.ref.kind == TaskKind.WORK and task.phase == Phase.FINALIZING and task.stopped
                 and task.agreement and task.agreement.close_on_conclusion and task.observation
                 and task.observation.native_state != "closed" and (task.cancelled_ref or task.delivery_ready))
+
+
+def owns_review(fresh: Observation, revision: str) -> bool:
+    return fresh.assigned_review and fresh.review_revision == revision
+
+
+def confirm_issue_publication(task: Task, fresh: Observation, policy: Policy) -> None:
+    if not policy.versioned or task.ref.kind != TaskKind.WORK:
+        return
+    if (fresh.closed_at or fresh.native_state == "closed" or not fresh.agreement
+            or not task.attempt or not task.attempt.owns_agreement(task.agreement, fresh.agreement)):
+        raise ValueError("Issue publication lost its authorized agreement")
 
 
 def confirm_closure(task: Task, fresh: Observation, policy: Policy) -> None:

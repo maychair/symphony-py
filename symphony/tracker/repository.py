@@ -6,19 +6,22 @@ import json
 import os
 import re
 from abc import abstractmethod
-from urllib.parse import urlencode, urlsplit, unquote
+from itertools import count
+from urllib.parse import urlencode, urlsplit
 
+from symphony.process import child_deadline
 from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
-from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
-from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
+from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
+from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
            Phase.WAITING_CONDITION: "symphony:blocked", Phase.WAITING_INPUT: "symphony:blocked",
            Phase.FAILED: "symphony:failed"}
+_COMMENTS = {"request_input", "publish_candidate", "publish_artifact"}
 _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- symphony-engine-notice -->\Z")
 
 
@@ -62,10 +65,10 @@ class NativeAPI:
         if protected:
             self.env["AGENT_GITLAB_REQUIRED"] = "1"
 
-    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None, *, include_status=False):
+    async def request(self, suffix: str = "", method: str = "GET", data: dict | None = None):
         if suffix and not suffix.startswith(("/", "?")) or ".." in suffix or "#" in suffix:
             raise ValueError("Invalid repository API route")
-        return await self._request(self.root + suffix, method, data, include_status=include_status)
+        return await self._request(self.root + suffix, method, data)
 
     async def github_query(self, query: str, variables: dict) -> dict:
         if self.protected:
@@ -75,26 +78,21 @@ class NativeAPI:
             raise ValueError("GitHub returned no verified Issue edit metadata")
         return result["data"]
 
-    async def _request(self, route: str, method: str, data: dict | None, *, include_status=False):
+    async def _request(self, route: str, method: str, data: dict | None):
         if self.identity_error:
             raise self.identity_error
         if self.rate_available_at > now_ms():
             raise NativeRequestError(route, method, 429, False, retry_at=self.rate_available_at)
         args = [self.cli, "api", "--hostname", self.host, "--method", method, route]
-        if include_status or not self.protected:
+        if not self.protected:
             args.append("--include")
         if data is not None:
             args.extend(("--header", "Content-Type: application/json", "--input", "-"))
         proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                    env=self.env, limit=32 * 1024 * 1024)
-        try:
-            async with asyncio.timeout(45):
-                stdout, stderr = await proc.communicate(canonical(data).encode() if data is not None else None)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        async with child_deadline(proc, 45):
+            stdout, stderr = await proc.communicate(canonical(data).encode() if data is not None else None)
         headers, delimiter, body = stdout.partition(b"\r\n\r\n")
         if not delimiter:
             headers, delimiter, body = stdout.partition(b"\n\n")
@@ -128,31 +126,33 @@ class NativeAPI:
             if error.identity_failure:
                 self.identity_error = error
             raise error
-        if not include_status:
-            return json.loads(body) if body.strip() else {}
-        if not response:
-            raise ValueError("Unrecognized native REST response")
-        return {"status": status_code, "body": json.loads(body) if body.strip() else None}
+        return json.loads(body) if body.strip() else {}
 
     async def pages(self, suffix: str, *, key: str | None = None) -> list[dict]:
-        result = []
-        sep = "&" if "?" in suffix else "?"
-        page = 1
-        while True:
-            items = await self.request(f"{suffix}{sep}per_page=100&page={page}")
+        separator = "&" if "?" in suffix else "?"
+        rows = []
+        for page in count(1):
+            items = await self.request(f"{suffix}{separator}per_page=100&page={page}")
             if key:
                 items = items[key]
             if not isinstance(items, list):
                 raise ValueError("Native list response must be an array")
-            result.extend(items)
+            rows.extend(items)
             if len(items) < 100:
-                return result
-            page += 1
+                return rows
 
 
 class RepositoryPlatform(TaskPlatform):
     provider: str
     change_kind: str
+    change_route: str
+    web_issue_route: str
+    web_change_route: str
+    issue_update_method: str
+    issue_close: dict[str, str]
+    identity_login: str
+    number_field: str
+    open_state: str
 
     def __init__(self, name: str, project_id: str, policy: Policy, *, host: str, slug: str,
                  api: NativeAPI, provider: dict, interval_ms: int, web_base: str, instructions: str):
@@ -166,7 +166,6 @@ class RepositoryPlatform(TaskPlatform):
         self.reviewer = str((provider.get("review_lane") or {}).get("reviewer_id") or "")
         self.delegation = provider.get("delegated_authority") or {}
         self.instructions = instructions
-        self.legacy_review_policy = provider.get("legacy_review_policy", "")
         self._review_policy_inputs = provider.get("review_policy_inputs")
         self._previous_review_policy = provider.get("previous_review_policy")
         self.secret = provider.get("webhook_secret") or ""
@@ -176,95 +175,11 @@ class RepositoryPlatform(TaskPlatform):
         if "ready_since" in provider and (not isinstance(provider["ready_since"], str) or not self.ready_since):
             raise ValueError("ready_since requires a timestamp with timezone")
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
-        self.health = {}
-        self.judge_mode = ""
-        self.legacy_states = provider.get("active_states", [])
-        self.legacy_terminal = set(provider.get("terminal_states", []))
         self.only = provider.get("include", {})
-        self.enable_merge_cleanup = provider.get("merge_cleanup") is True
-        self.merge_cleanup_since = 0
-        if "merge_cleanup_since" in provider:
-            value = provider["merge_cleanup_since"]
-            if (not self.enable_merge_cleanup or self.event_driven or not isinstance(value, str)
-                    or not 0 < timestamp_us(value) <= now_ms() * 1000):
-                raise ValueError("merge_cleanup_since requires polling, merge cleanup, and a past timestamp with timezone")
-            self.merge_cleanup_since = timestamp_us(value)
 
     @property
     def native_scope(self):
         return self.provider, self.host, self.scope
-
-    @property
-    def tool_name(self):
-        return self.provider + "_api"
-
-    @property
-    def agent_tools(self):
-        methods = ["GET", "POST", "PUT", "DELETE"]
-        if self.provider == "github":
-            methods.append("PATCH")
-        query_key = "query" if self.provider == "gitlab" else "params"
-        return [{"name": self.tool_name, "description": "Call the registered repository's native REST API.",
-                 "inputSchema": {"type": "object", "additionalProperties": False, "required": ["method", "path"],
-                                 "properties": {"method": {"enum": methods}, "path": {"type": "string"},
-                                                query_key: {"type": ["object", "null"]}, "body": {}}}}]
-
-    async def native_tool(self, args):
-        schema = self.agent_tools[0]["inputSchema"]["properties"]
-        method = args.get("method", "")
-        method = method.strip().upper() if isinstance(method, str) else ""
-        path = args.get("path")
-        query = args.get("query" if self.provider == "gitlab" else "params")
-        data = args.get("body")
-        if (not set(args) <= set(schema) or method not in schema["method"]["enum"] or not isinstance(path, str)
-                or not path.startswith("/") or re.search(r"[:?#\\\s\x00-\x1f\x7f]", path)
-                or query is not None and not isinstance(query, dict)
-                or data is not None and not isinstance(data, dict)):
-            raise ValueError("Invalid native REST request")
-        paths = ["/" + self.api.root]
-        if self.provider == "gitlab":
-            paths.append("/projects/" + self.scope)
-        root = next((r for r in paths if path == r or path.startswith(r + "/")), "")
-        suffix = path[len(root):]
-        decoded = unquote(suffix)
-        if (not root or re.search(r"[%:?#\\\s\x00-\x1f\x7f]", decoded)
-                or "//" in decoded or method != "GET" and re.search(r"%2f", suffix, re.I)
-                or any(part in {".", ".."} for part in decoded.split("/"))):
-            raise ValueError("Native REST request must stay in the registered repository")
-        if method == "POST" and decoded.rstrip("/") == "/issues":
-            raise ValueError("Issue creation requires explicit authorization through the repository CLI")
-        if method != "GET":
-            self._guard_native_write(decoded, method, query or {}, data or {})
-        if query:
-            if any(not isinstance(k, str) or not isinstance(v, (str, int, float, bool, list))
-                   for k, v in query.items()):
-                raise ValueError("Invalid REST query")
-            suffix += "?" + urlencode(query, doseq=True)
-        try:
-            return await self.api.request(suffix, method, data, include_status=True)
-        except NativeRequestError as exc:
-            if not exc.status or exc.identity_failure:
-                raise
-            return {"status": exc.status, "body": {"message": str(exc)}}
-
-    def _guard_native_write(self, path, method, query, body):
-        if re.match(r"^/(?:hooks|members|access_tokens|deploy_(?:keys|tokens)|keys|invitations|collaborators)(?:/|$)", path):
-            raise ValueError("Repository access and delivery settings require operator authorization")
-        if not self.policy.versioned or not path.startswith("/issues/"):
-            return
-        if method != "POST" or not re.fullmatch(r"/issues/[1-9][0-9]*/(?:notes|discussions|comments)", path):
-            raise ValueError("Issue state and authority belong to the assignee")
-        field = "body"
-        if (set(query) - {field} or set(body) - {field} or field in query and field in body
-                or not isinstance(text := body.get(field, query.get(field)), str)
-                or PAUSE.fullmatch(text.strip()) or RESUME.fullmatch(text.strip())
-                or re.search(r"(?m)^\s*/[A-Za-z]\w*(?:\s|$)", text)):
-            raise ValueError("Worker comments cannot change Issue state or authority")
-        if "<!-- symphony-" in text:
-            block = parse_block(text, {"workflow"}, final=True)
-            if (not block or block[1].get("action") != "manifest" or "authority" in block[1]
-                    or text.count("<!-- symphony-") != 1):
-                raise ValueError("Human control decisions cannot be authored by a worker")
 
     def source(self, kind: str, number) -> SourceRef:
         if kind not in {"issue", self.change_kind} or not re.fullmatch(r"[1-9][0-9]*", str(number)):
@@ -274,8 +189,27 @@ class RepositoryPlatform(TaskPlatform):
     def included(self, ref: SourceRef) -> bool:
         return not self.only or ref.key in {str(i) for i in self.only.get(ref.kind, [])}
 
-    @abstractmethod
-    async def list_refs(self) -> list[SourceRef]: ...
+    async def list_refs(self) -> list[SourceRef]:
+        lab = self.provider == "gitlab"
+        refs = []
+        if self.policy.issue_enabled:
+            labels = self.issue_labels + ["symphony:todo"]
+            for label in set(labels):
+                query = urlencode({"state": self.open_state, "labels": label})
+                refs.extend(self.source("issue", row[self.number_field])
+                            for row in await self.api.pages("/issues?" + query) if lab or "pull_request" not in row)
+        review = self.policy.review_enabled and (self.reviewer or not lab)
+        if not review:
+            return refs
+        filters = {"state": self.open_state}
+        if lab:
+            filters["reviewer_id"] = self.reviewer
+        route = self.change_route.rstrip("/") + "?" + urlencode(filters)
+        for row in await self.api.pages(route):
+            if lab or any(
+                    str(actor["id"]) == self.reviewer for actor in row["requested_reviewers"]):
+                refs.append(self.source(self.change_kind, row[self.number_field]))
+        return refs
 
     @abstractmethod
     async def object(self, ref: SourceRef) -> dict:
@@ -301,11 +235,39 @@ class RepositoryPlatform(TaskPlatform):
     @abstractmethod
     async def set_labels(self, ref: SourceRef, add: set[str], remove: set[str]) -> None: ...
 
-    @abstractmethod
-    async def close_issue(self, ref: SourceRef) -> None: ...
+    def route(self, ref: SourceRef, *, issue=False) -> str:
+        self.check_scope(ref)
+        self.source(ref.kind, ref.key)
+        return ("/issues/" if issue or ref.kind == "issue" else self.change_route) + ref.key
 
-    @abstractmethod
-    def change_number(self, url: str) -> str: ...
+    def url(self, ref: SourceRef) -> str:
+        if self.provider == "gitlab":
+            self.check_scope(ref)
+            self.source(ref.kind, ref.key)
+        route = self.web_issue_route if ref.kind == "issue" else self.web_change_route
+        return self.web_base + route + ref.key
+
+    def change_number(self, url):
+        match = re.fullmatch(re.escape(self.web_base + self.web_change_route) + r"([1-9][0-9]*)", url)
+        return match[1] if match else ""
+
+    async def close_issue(self, ref):
+        if ref.kind != "issue":
+            raise ValueError("Issue closure requires an Issue")
+        await self.api.request(self.route(ref), self.issue_update_method, self.issue_close)
+
+    def object_fields(self, item, url, description, labels):
+        people = item.get("assignees") or []
+        fields = dict(title=item["title"], description=description or "", state=item["state"], url=url,
+                      labels=labels, closed_at=item.get("closed_at"), assignees=[str(a["id"]) for a in people])
+        if len(people) == 1:
+            fields["owner_login"] = people[0][self.identity_login]
+        return fields
+
+    def reviewer_fields(self, reviewers):
+        return {"reviewers": [str(r["id"]) for r in reviewers],
+                "reviewer_login": next((r[self.identity_login] for r in reviewers
+                                        if str(r["id"]) == self.reviewer), "")}
 
     @abstractmethod
     def hint(self, payload: dict, event: str) -> list[SourceRef]: ...
@@ -313,9 +275,17 @@ class RepositoryPlatform(TaskPlatform):
     def review_work(self, ref: SourceRef) -> dict:
         return dict(provider=self.provider, host=self.host, repository_id=self.scope, kind=ref.kind, number=int(ref.key))
 
+    @staticmethod
+    def review_inputs(obj: dict) -> dict:
+        return {key: obj[key] for key in ("base", "head", "target")}
+
+    @staticmethod
+    def review_marker(work: dict) -> str:
+        return f"<!-- symphony-review: {digest(work)} -->"
+
     def wants(self, ref: SourceRef) -> bool:
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
-                                      else (self.policy.review_enabled or self.enable_merge_cleanup))
+                                      else self.policy.review_enabled)
 
     def stopped_review_result(self, attempt, fixed):
         if not (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
@@ -333,15 +303,7 @@ class RepositoryPlatform(TaskPlatform):
             policies.add(self._previous_review_policy)
         if self._review_policy_inputs is not None:
             policies.add(digest([*self._review_policy_inputs, attempt.backend]))
-        if attempt.legacy:
-            # Imported Elixir evidence retains its rules digest and is also bound
-            # to the Python Review policy that admitted it to the journal.
-            if self._review_policy_inputs is not None:
-                policies.add(digest([*self._review_policy_inputs, self.policy.backend]))
-            if policy_sha == self.legacy_review_policy and any(
-                    attempt.input_version == digest([fixed, policy]) for policy in policies):
-                return result
-        elif policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
+        if policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
             return result
         return None
 
@@ -386,60 +348,26 @@ class RepositoryPlatform(TaskPlatform):
                   "policy_sha": self.instructions, "round": task.generation, "work": snapshot.source_data["work"]}
         return {"url": snapshot.url, "revision": fixed, "record": record, "files": result, "marker": snapshot.review_marker}
 
-    @abstractmethod
-    async def merged_refs(self, since: int) -> list[SourceRef]:
-        """Find native changes updated within the polling watermark."""
-
     async def listen(self, cursor: dict, emit) -> None:
-        cursor = dict(cursor)
-        versions = dict(cursor.get("versions", {}))
-        cursor.update(versions=versions, sequence=int(cursor.get("sequence", 0)))
-        scan_merges = self.enable_merge_cleanup and not self.event_driven
-        if scan_merges and "merge_poll_start" not in cursor:
-            start = self.merge_cleanup_since or now_ms() // 1000 * 1_000_000
-            cursor.update(merge_poll_start=start, merge_poll_cursor=start)
-            await emit([], cursor)
+        observed = ObservationCursor(cursor, self.previous, prefix="poll:")
+        cursor = observed.data
         while True:
             if not self.event_driven or self.refresh.is_set():
                 self.refresh.clear()
-                watermark = now_ms() * 1000
-                since, recent = 0, set()
-                if scan_merges:
-                    since = max(cursor["merge_poll_start"], cursor["merge_poll_cursor"] - 2_000_000)
-                    recent = set(await self.merged_refs(since))
                 refs = ([self.source(kind, key) for kind, keys in self.only.items() for key in keys]
                         if self.only else list(await self.list_refs()))
                 refs.extend(self.tracked_sources())
-                refs.extend(sorted(recent, key=lambda ref: int(ref.key)))
-                merge_reads_complete = True
                 for ref in dict.fromkeys(refs):
                     if not self.wants(ref):
                         continue
                     try:
                         for tr, obs in await self.read_tasks(ref):
-                            prev = self.previous(tr)
-                            prior = prev.observation if prev else None
-                            if scan_merges and obs.native_state == "merged":
-                                merged_at = obs.source_data.get("merged_at", 0)
-                                scan_confirmed = ref in recent and since <= merged_at
-                                if scan_confirmed or prior and prior.source_data.get("merge_cleanup_scan") is True:
-                                    obs.source_data["merge_cleanup_scan"] = True
-                            revision = digest(obs)
-                            if versions.get(tr.key) == revision:
-                                continue
-                            cursor["sequence"] += 1
-                            event = observation_event(tr, obs, prior, f"poll:{cursor['sequence']}")
-                            versions[tr.key] = revision
-                            await emit([event], cursor)
+                            if event := observed.event(tr.key, tr, obs):
+                                await emit([event], cursor)
                     except NativeRequestError as exc:
                         if exc.identity_failure or exc.retry_at:
                             raise
-                        if ref in recent:
-                            merge_reads_complete = False
-                        self.health[ref.key] = str(exc)
-                if scan_merges and merge_reads_complete:
-                    cursor["merge_poll_cursor"] = max(cursor["merge_poll_cursor"], watermark)
-                    await emit([], cursor)
+
             try:
                 await asyncio.wait_for(self.refresh.wait(), None if self.event_driven else self.interval)
             except TimeoutError:
@@ -450,36 +378,32 @@ class RepositoryPlatform(TaskPlatform):
         if not self.included(ref):
             raise ValueError("Object outside configured observation scope")
         if ref.kind == "issue":
-            obj = await self.object(ref)
-            notes = await self.notes(ref)
+            obj, notes = await self.object(ref), await self.notes(ref)
         else:
             obj, notes = await asyncio.gather(self.object(ref), self.notes(ref))
         common = dict(source=ref, title=obj["title"], description=obj["description"], url=obj["url"],
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
-            fixed = {k: obj[k] for k in ("base", "head", "target")}
-            work = self.review_work(ref)
-            marker = f"<!-- symphony-review: {digest(work)} -->"
-            marked = {n["url"]: n["body"].rstrip() for n in notes if not n.get("system") and n.get("url")
-                      and (n.get("body") or "").rstrip().endswith("\n\n" + marker)}
+            fixed, work = self.review_inputs(obj), self.review_work(ref)
+            marker = self.review_marker(work)
+            marked = {}
             prior = obj.get("approved", False)
-            for n in notes:
-                body = (n.get("body") or "").rstrip()
+            for note in notes:
+                body = (note.get("body") or "").rstrip()
+                state, system = note.get("state"), note.get("system")
+                if not system and note.get("url") and body.endswith("\n\n" + marker):
+                    marked[note["url"]] = body
                 if _STATUS_NOTE.search(body):
                     continue
-                if (n.get("system") and re.search(r"\bapproved\b", body, re.I)) or n.get("state") == "APPROVED":
-                    prior = True
-                actor = (n.get("author") or {}).get("id")
-                if (not n.get("system") and actor and str(actor) != obj["author"]
-                        and (body or n.get("state") in {"CHANGES_REQUESTED", "COMMENTED"})):
+                actor = (note.get("author") or {}).get("id")
+                if (state == "APPROVED" or system and re.search(r"\bapproved\b", body, re.I)
+                        or not system and actor and str(actor) != obj["author"]
+                        and (body or state in {"CHANGES_REQUESTED", "COMMENTED"})):
                     prior = True
             return Observation(**common, assigned_review=self.reviewer in obj["reviewers"], prior_review=prior,
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
-                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
-                                            "merged_version": obj.get("merged_version", ""),
-                                            "merged_at": timestamp_us(obj.get("merged_at")),
-                                            "merge_cleanup_enabled": self.enable_merge_cleanup})
+                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
@@ -490,50 +414,17 @@ class RepositoryPlatform(TaskPlatform):
         if drafting or any(label.get("action") == "add" and (label.get("label") or {}).get("name") == "symphony:ready"
                            for label in history):
             ready_body_since = await self.issue_body_since(ref, obj, notes)
-        legacy_notice = None
-        matching_legacy_notice = (question and question.get("legacy_notice_digest")
-                                  and not question.get("legacy_notice_retry") and not question.get("legacy_notice_replaced"))
-        if matching_legacy_notice:
-            cutoff = question.get("legacy_notice_before", 0)
-            matches = []
-            for note in notes:
-                if note.get("system") or type(note.get("id")) is not int or not note.get("url"):
-                    continue
-                body, at = note.get("body"), timestamp_us(note.get("created_at"))
-                if not isinstance(body, str) or not at:
-                    continue
-                if (digest(body) != question["legacy_notice_digest"]
-                        and digest(body.replace("\r\n", "\n").rstrip()) != question.get("legacy_notice_normalized")):
-                    continue
-                # The original posting identity may differ from the current publisher.
-                # Allow small timestamp skew only for a note from the known publisher.
-                known = self.delivery_publisher and str((note.get("author") or {}).get("id")) == self.delivery_publisher
-                if at <= cutoff or (known and at <= cutoff + 5_000_000):
-                    matches.append(note)
-            if len(matches) == 1 and (at := timestamp_us(matches[0].get("created_at"))):
-                note = matches[0]
-                legacy_notice = {"id": question["id"], "notice_ref": note["url"], "at": at, "native_id": note["id"]}
-                question = {**question, **legacy_notice}
-            else:
-                question = {**question, "notice_ref": ""}
-        judge_mode = (self.judge_mode if self.policy.versioned and self.policy.issue_enabled
-                      and common["native_state"] != "closed" and not common["closed_at"]
-                      and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))) else "")
-        agreement, decisions, removal, signed, proposal, judge_comments = issue_decisions(
+        owner_matches = self.policy.allows_assignee(obj["assignees"], obj.get("owner_login"))
+        agreement, decisions, removal, signed, proposal = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
             self.delivery_publisher, ready_body_since=ready_body_since,
-            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, judge_mode=judge_mode)
+            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
-        if matching_legacy_notice:
-            facts["legacy_notice"] = legacy_notice
-        if judge_comments:
-            facts["judge_mode"] = judge_mode
-            facts["judge_comments"] = [comment.model_dump(mode="json") for comment in judge_comments]
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
-        if proposal and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
+        if proposal and owner and owner_matches:
             facts["candidate"] = proposal
         versions = {n["url"]: digest(n["body"]) for n in notes if not n.get("system") and n.get("url")
                     and isinstance(n.get("body"), str)}
@@ -579,11 +470,6 @@ class RepositoryPlatform(TaskPlatform):
             if state == ("merged" if target.kind != "issue" else "closed"):
                 deps.append(dep["id"])
         route = all(s in labels for s in self.issue_labels) if self.issue_labels else True
-        if self.legacy_states and not self.policy.versioned:
-            route = bool(set(self.legacy_states) & set(labels))
-            if self.legacy_terminal & set(labels):
-                common["native_state"] = "closed"
-                route = False
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal,
                            dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
@@ -592,40 +478,21 @@ class RepositoryPlatform(TaskPlatform):
     async def read_tasks(self, ref):
         old = TaskRef(source=ref)
         previous = self.previous(old) if ref.kind == "issue" else None
-        obs = await self.read(ref, question=previous.question if previous else None,
-                              retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
-                              signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
-                              intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None)
+        options = dict(
+            question=previous.question if previous else None,
+            signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
+            intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None,
+            retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
+        )
+        obs = await self.read(ref, **options)
         if ref.kind != "issue":
-            if manager := getattr(self, "plans", None):
-                owners = await manager.candidate_owners(self, ref, obs.review_inputs["head"])
-                if owners:
-                    obs.source_data["plan_owners"] = owners
             return [(TaskRef(source=ref, kind=TaskKind.REVIEW), obs)]
-        from symphony.plan import PlanGap, block
-        root = None
-        kind = TaskKind.WORK
-        try:
-            contract = block(obs.description, "contract") or {}
-            proposal = block(obs.description, "plan")
-            if proposal is not None:
-                kind, root = TaskKind.PLAN, proposal.get("parent")
-            elif "parent" in contract or contract.get("schema_version") not in (None, 1):
-                kind, root = TaskKind.MEMBER, contract.get("parent")
-        except PlanGap:
-            kind = TaskKind.PLAN if "<!-- symphony-plan" in obs.description else TaskKind.MEMBER
-        if kind != TaskKind.WORK:
-            obs.source_data.pop("judge_mode", None)
-            obs.source_data.pop("judge_comments", None)
-            if manager := getattr(self, "plans", None):
-                obs = await manager.project(self, obs, kind, root)
-            else:
-                obs = obs.model_copy(update={"routed": False, "agreement": None,
-                    "source_data": {**obs.source_data, "plan": {"gap": "Native plan root is not registered"}}})
-        tasks = [(TaskRef(source=ref, kind=kind), obs)]
-        if kind != TaskKind.WORK and previous:
-            tasks.append((old, obs.model_copy(update={"agreement": None, "routed": False})))
-        return tasks
+        body = re.sub(r"<!--\s*(?=symphony-)", "<!-- ", obs.description)
+        tag, contract = parse_block(body, {"contract"}, final=False) or ("", {})
+        if ("<!-- symphony-plan" in body or tag == "invalid"
+                or "parent" in contract or contract.get("schema_version") not in (None, 1)):
+            obs = obs.model_copy(update={"routed": False, "board_member": False, "agreement": None, "decisions": []})
+        return [(old, obs)]
 
     def state_callbacks(self):
         def need_sync(t):
@@ -657,28 +524,12 @@ class RepositoryPlatform(TaskPlatform):
                    StateCallback("close", lambda t: allows_close(t.after) and not allows_close(t.before), self._write)]
         entries.append(StateCallback("publish_artifact", lambda t: t.event.kind.value == "publication",
                                      self._write, lambda t: t.after.publication["key"]))
-        def changed(t, name):
-            if not t.after.observation or t.after.ref.kind not in {TaskKind.MEMBER, TaskKind.PLAN}:
-                return False
-            current = t.after.observation.source_data.get("plan") or {}
-            old = (t.before.observation.source_data.get("plan") or {}) if t.before.observation else {}
-            if name == "publish_manifest":
-                return bool(current.get("manifest") and not current.get("published") and not current.get("holds")
-                            and current["manifest"] != old.get("manifest"))
-            if name == "reopen_member":
-                return bool(current.get("reopen") and t.after.stopped and t.after.used_ms < t.after.budget_ms
-                            and t.after.phase == Phase.FINALIZING and not current.get("holds")
-                            and (not old.get("reopen") or old.get("epoch") != current["epoch"]
-                                 or not t.before.stopped or t.before.phase != Phase.FINALIZING))
-            return bool(t.after.stopped and t.after.phase == Phase.FINALIZING and not t.after.observation.closed_at
-                        and (current.get("closeable") or current.get("accepted"))
-                        and (not t.before.stopped or t.before.phase != Phase.FINALIZING))
-        for action in ("publish_manifest", "close_plan", "reopen_member"):
-            entries.append(StateCallback(action, lambda t, n=action: changed(t, n), self._write))
         return {phase: entries for phase in Phase}
 
     def _text(self, call: Invocation) -> str:
         task = call.transition.after
+        if call.name == "publish_artifact":
+            return task.publication["body"]
         if call.name == "publish_candidate":
             payload = task.observation.source_data["candidate"]
             contract = payload["data"]
@@ -703,33 +554,26 @@ class RepositoryPlatform(TaskPlatform):
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
                     "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
         message = q["message"]
-        if q.get("legacy_notice_retry"):
-            action = "请按任务约定确认是否继续。" if q.get("kind") == "review" else "请任务负责人直接回复此 Issue。"
-            message = f"Symphony 已恢复此任务，仍需要你的答复。\n\n{message.replace('<', '&lt;')}\n\n{action}"
         return message + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
 
     async def readback(self, call: Invocation) -> Readback:
         task, name = call.transition.after, call.name
         ref = task.ref.source
         self.check_scope(ref)
-        if name in {"publish_manifest", "close_plan", "reopen_member"}:
-            return await self.plans.effect(self, call, write=False)
-        if name in ("request_input", "publish_candidate", "publish_artifact"):
-            expected = task.publication["body"] if name == "publish_artifact" else self._text(call)
+        if name in _COMMENTS:
+            expected = self._text(call).rstrip()
             for note in await self.notes(ref):
-                if not note.get("system") and (note.get("body") or "").rstrip() == expected.rstrip():
-                    if (name == "publish_artifact" and task.ref.kind == TaskKind.WORK and self.delivery_publisher
+                if note.get("system") or (note.get("body") or "").rstrip() != expected:
+                    continue
+                if name == "publish_artifact":
+                    if (task.ref.kind == TaskKind.WORK and self.delivery_publisher
                             and str((note.get("author") or {}).get("id")) != self.delivery_publisher):
                         continue
-                    if task.ref.kind == TaskKind.MEMBER and name == "publish_artifact":
-                        from symphony.plan_native import native_fact
-                        if not native_fact(note, task.observation.source_data["plan"]["policy"]["engine_actor"]):
-                            return Readback(status="unknown")
-                    data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
-                    if name == "request_input":
-                        data["question"] = task.question["id"]
-                    return Readback(status="matched", receipt=Receipt(native_ref=note["url"],
-                                    version=digest(note["body"]), data=data))
+                data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
+                if name == "request_input":
+                    data["question"] = task.question["id"]
+                return Readback(status="matched", receipt=Receipt(
+                    native_ref=note["url"], version=digest(note["body"]), data=data))
             return Readback(status="absent")
         obj = await self.object(ref)
         if name == "close" and obj["state"] == "closed" and obj["closed_at"]:
@@ -740,60 +584,46 @@ class RepositoryPlatform(TaskPlatform):
                 return Readback(status="matched", receipt=Receipt(native_ref=obj["url"], version=digest(obj["labels"])))
         return Readback(status="absent")
 
+    async def _write_comment(self, call: Invocation) -> None:
+        task = call.transition.after
+        ref = task.ref.source
+        if call.name == "publish_candidate" and self.provider == "github":
+            payload = task.observation.source_data["candidate"]
+            if payload["action"] == "authorize":
+                # GitHub timestamps comments in whole seconds.
+                observed = call.transition.event.at // 1000 * 1000 + 1000
+                scoped = (payload.get("scope_since", 0) + 999_999) // 1_000_000 * 1000
+                await asyncio.sleep(max(0, max(observed, scoped) - now_ms()) / 1000)
+        if call.name == "publish_artifact":
+            fresh = dict(await self.read_tasks(ref))[task.ref]
+            confirm_issue_publication(task, fresh, self.policy)
+            if ref.kind != "issue":
+                if (fresh.native_state not in {"open", "opened"} or not self.policy.publish_results
+                        or not owns_review(fresh, task.attempt.input_version)):
+                    raise ValueError("Review publication is no longer authorized")
+                if fresh.marked_comments or not self._text(call).rstrip().endswith("\n\n" + fresh.review_marker):
+                    raise ValueError("Review already delivered or final marker missing")
+        elif task.ref.kind == TaskKind.REVIEW:
+            from symphony.execution import workspace_failure
+            fresh = dict(await self.read_tasks(ref))[task.ref]
+            if (not task.stopped or workspace_failure(task.review_result or {}) or fresh.marked_comments
+                    or not owns_review(fresh, task.attempt.input_version)):
+                raise ValueError("Review evidence request no longer applies")
+        await self.add_note(ref, self._text(call), call.name != "publish_artifact" and task.ref.kind == TaskKind.REVIEW)
+
     async def _write(self, call: Invocation) -> Receipt:
-        target = call.transition.after
+        target, name = call.transition.after, call.name
         ref = target.ref.source
         self.check_scope(ref)
-        if call.name in {"publish_manifest", "close_plan", "reopen_member"}:
-            result = await self.plans.effect(self, call, write=True)
-            if not result.receipt:
-                raise RuntimeError("Native plan operation awaiting confirmation")
-            return result.receipt
-        if call.name == "publish_artifact":
-            obs = dict(await self.read_tasks(ref))[target.ref]
-            body = target.publication["body"]
-            if (target.ref.kind == TaskKind.WORK and self.policy.versioned
-                    and (obs.closed_at or obs.native_state == "closed"
-                         or not obs.agreement or not target.attempt.bound_to(obs.agreement)
-                         or obs.agreement != target.agreement)):
-                raise ValueError("Issue publication lost its authorized agreement")
-            if ref.kind != "issue":
-                if (obs.native_state not in {"open", "opened"} or not self.policy.publish_results
-                        or not obs.assigned_review or obs.source_data.get("plan_owners")
-                        or obs.review_revision != target.attempt.input_version):
-                    raise ValueError("Review publication is no longer authorized")
-                if obs.marked_comments or not body.rstrip().endswith("\n\n" + obs.review_marker):
-                    raise ValueError("Review already delivered or final marker missing")
-            if target.ref.kind == TaskKind.MEMBER:
-                projected = (await self.read_tasks(ref))[0][1].source_data.get("plan", {})
-                if projected.get("binding_sha") != target.attempt.input_version or projected.get("holds") or projected.get("gap"):
-                    raise ValueError("Member publication lost its execution binding")
-            await self.add_note(ref, body, False)
-        elif call.name in {"request_input", "publish_candidate"}:
-            if call.name == "publish_candidate" and self.provider == "github":
-                payload = target.observation.source_data["candidate"]
-                if payload["action"] == "authorize":
-                    # GitHub timestamps comments in whole seconds.
-                    observed = call.transition.event.at // 1000 * 1000 + 1000
-                    scoped = (payload.get("scope_since", 0) + 999_999) // 1_000_000 * 1000
-                    await asyncio.sleep(max(0, max(observed, scoped) - now_ms()) / 1000)
-            if target.ref.kind == TaskKind.REVIEW:
-                from symphony.execution import workspace_failure
-                snapshot = dict(await self.read_tasks(ref))[target.ref]
-                if (not target.stopped or workspace_failure(target.review_result or {}) or not snapshot.assigned_review
-                        or snapshot.marked_comments or snapshot.source_data.get("plan_owners")
-                        or snapshot.review_revision != target.attempt.input_version):
-                    raise ValueError("Review evidence request no longer applies")
-            await self.add_note(ref, self._text(call), target.ref.kind == TaskKind.REVIEW)
-        elif call.name == "sync_status":
-            obj = await self.object(ref)
-            actual = set(obj["labels"]) & _ENGINE
+        if name in _COMMENTS:
+            await self._write_comment(call)
+        elif name == "sync_status":
+            actual = set((await self.object(ref))["labels"]) & _ENGINE
             label = _STATES.get(target.phase)
             wanted = {label} if label else set()
             await self.set_labels(ref, wanted - actual, actual - wanted)
-        elif call.name == "close":
-            fresh = dict(await self.read_tasks(ref))[target.ref]
-            confirm_closure(target, fresh, self.policy)
+        elif name == "close":
+            confirm_closure(target, dict(await self.read_tasks(ref))[target.ref], self.policy)
             await self.close_issue(ref)
         else:
             raise ValueError("Unknown repository callback")
