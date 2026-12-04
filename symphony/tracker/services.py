@@ -7,8 +7,8 @@ from urllib.parse import quote, urlsplit, unquote
 
 import httpx
 
-from symphony.domain import Observation, Phase, Readback, SourceRef, TaskRef, canonical, digest
-from symphony.platform import TaskPlatform, observation_event
+from symphony.domain import Observation, Phase, Readback, SourceRef, TaskRef, canonical
+from symphony.platform import ObservationCursor, TaskPlatform
 
 
 class PollingPlatform(TaskPlatform):
@@ -18,8 +18,7 @@ class PollingPlatform(TaskPlatform):
         self.refresh = asyncio.Event()
 
     async def listen(self, cursor, emit):
-        versions = dict(cursor.get("versions", {}))
-        serial = int(cursor.get("sequence", 0))
+        cursor = ObservationCursor({"versions": cursor.get("versions", {}), "sequence": cursor.get("sequence", 0)}, self.previous)
         while True:
             self.refresh.clear()
             seen = set()
@@ -33,14 +32,9 @@ class PollingPlatform(TaskPlatform):
                 if key in seen:
                     continue
                 seen.add(key)
-                revision = digest(obs)
-                if versions.get(key) != revision:
-                    ref = TaskRef(source=obs.source)
-                    previous = self.previous(ref)
-                    serial += 1
-                    versions[key] = revision
-                    await emit([observation_event(ref, obs, previous.observation if previous else None, str(serial))],
-                               {"versions": versions, "sequence": serial})
+                ref = TaskRef(source=obs.source)
+                if event := cursor.event(key, ref, obs):
+                    await emit([event], cursor.data)
             try:
                 await asyncio.wait_for(self.refresh.wait(), max(0.1, self.interval))
             except TimeoutError:

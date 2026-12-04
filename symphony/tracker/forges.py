@@ -14,6 +14,9 @@ from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 class GitLabPlatform(RepositoryPlatform):
     provider, change_kind = "gitlab", "mr"
+    change_route, web_issue_route, web_change_route = "/merge_requests/", "/-/issues/", "/-/merge_requests/"
+    issue_update_method, identity_login = "PUT", "username"
+    issue_states = ({"state_event": "close"}, {"state_event": "reopen"})
 
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
@@ -32,14 +35,6 @@ class GitLabPlatform(RepositoryPlatform):
                     raise ValueError("GitLab ref_template must be a ref pattern containing {sha} or {short_sha}")
         self.delivery_checks = checks
 
-    def route(self, ref: SourceRef) -> str:
-        self.check_scope(ref)
-        self.source(ref.kind, ref.key)
-        return ("/issues/" if ref.kind == "issue" else "/merge_requests/") + ref.key
-
-    def url(self, ref: SourceRef) -> str:
-        return self.web_base + "/-" + self.route(ref)
-
     async def object(self, ref: SourceRef) -> dict:
         item = await self.api.request(self.route(ref))
         if str(item["project_id"]) != self.scope or str(item["iid"]) != ref.key:
@@ -47,13 +42,10 @@ class GitLabPlatform(RepositoryPlatform):
         url = self.url(ref)
         if item["web_url"] not in (url, url.replace("/-/issues/", "/-/work_items/")):
             raise ValueError("Unexpected GitLab object URL")
-        obj = dict(title=item["title"], description=item.get("description") or "", state=item["state"], url=url,
-                   labels=item.get("labels", []), closed_at=item.get("closed_at"),
-                   assignees=[str(a["id"]) for a in item.get("assignees") or []], created_at=item.get("created_at"))
+        obj = self.object_fields(item, url, item.get("description"), item.get("labels", []))
+        obj["created_at"] = item.get("created_at")
         if ref.kind == "issue" and type(item.get("weight")) is int:
             obj["priority"] = item["weight"]
-        if len(item.get("assignees") or []) == 1:
-            obj["owner_login"] = item["assignees"][0]["username"]
         if ref.kind == "mr":
             reviewers = item.get("reviewers") or []
             approved = item.get("approved") is True or item.get("detailed_merge_status") == "approved" or bool(item.get("approved_by"))
@@ -61,8 +53,7 @@ class GitLabPlatform(RepositoryPlatform):
                        pipeline=item.get("head_pipeline") or {},
                        target=item.get("target_branch") or "", source_branch=item.get("source_branch") or "",
                        author=str(item["author"]["id"]),
-                       reviewers=[str(r["id"]) for r in reviewers], approved=approved,
-                       reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
+                       approved=approved, **self.reviewer_fields(reviewers),
                        merged_at=item.get("merged_at"),
                        merged_version=(item.get("merge_commit_sha") or item.get("squash_commit_sha") or item.get("sha") or "")
                        if item["state"] == "merged" else "")
@@ -196,20 +187,6 @@ class GitLabPlatform(RepositoryPlatform):
         if changes:
             await self.api.request(self.route(ref), "PUT", changes)
 
-    async def close_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Issue closure requires an Issue")
-        await self.api.request(self.route(ref), "PUT", {"state_event": "close"})
-
-    async def reopen_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Reopen requires an Issue")
-        await self.api.request(self.route(ref), "PUT", {"state_event": "reopen"})
-
-    def change_number(self, url):
-        match = re.fullmatch(re.escape(self.web_base) + r"/-/merge_requests/([1-9][0-9]*)", url)
-        return match[1] if match else ""
-
     def hint(self, payload, event):
         kind = payload.get("object_kind")
         obj = payload.get("object_attributes") or {}
@@ -235,14 +212,9 @@ class GitLabPlatform(RepositoryPlatform):
 
 class GitHubPlatform(RepositoryPlatform):
     provider, change_kind = "github", "pr"
-
-    def route(self, ref, *, issue=False):
-        self.check_scope(ref)
-        self.source(ref.kind, ref.key)
-        return ("/issues/" if issue or ref.kind == "issue" else "/pulls/") + ref.key
-
-    def url(self, ref):
-        return self.web_base + ("/issues/" if ref.kind == "issue" else "/pull/") + ref.key
+    change_route, web_issue_route, web_change_route = "/pulls/", "/issues/", "/pull/"
+    issue_update_method, identity_login = "PATCH", "login"
+    issue_states = ({"state": "closed"}, {"state": "open"})
 
     async def object(self, ref):
         item = await self.api.request(self.route(ref))
@@ -251,18 +223,13 @@ class GitHubPlatform(RepositoryPlatform):
             raise ValueError("GitHub returned a different repository, kind or number")
         if ref.kind == "issue" and "pull_request" in item:
             raise ValueError("GitHub PR returned for Issue")
-        obj = dict(title=item["title"], description=item.get("body") or "", state=item["state"], url=url,
-                   labels=[x["name"] for x in item.get("labels", [])], closed_at=item.get("closed_at"),
-                   assignees=[str(a["id"]) for a in item.get("assignees") or []])
-        if len(item.get("assignees") or []) == 1:
-            obj["owner_login"] = item["assignees"][0]["login"]
+        obj = self.object_fields(item, url, item.get("body"), [label["name"] for label in item.get("labels", [])])
         if ref.kind == "pr":
             if str(item["base"]["repo"]["id"]) != self.scope:
                 raise ValueError("PR base repository changed")
             reviewers = item["requested_reviewers"]
             obj.update(head=(item.get("head") or {}).get("sha") or "", base=item["base"]["sha"], target=item["base"]["ref"],
-                       author=str(item["user"]["id"]), reviewers=[str(r["id"]) for r in reviewers],
-                       reviewer_login=next((r["login"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
+                       author=str(item["user"]["id"]), **self.reviewer_fields(reviewers),
                        state="merged" if item.get("merged") else item["state"], approved=False,
                        merged_at=item.get("merged_at"),
                        merged_version=item.get("merge_commit_sha") if item.get("merged") else "")
@@ -379,20 +346,6 @@ class GitHubPlatform(RepositoryPlatform):
                     raise
         if add:
             await self.api.request(base, "POST", {"labels": sorted(add)})
-
-    async def close_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Issue closure requires an Issue")
-        await self.api.request(self.route(ref), "PATCH", {"state": "closed"})
-
-    async def reopen_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Reopen requires an Issue")
-        await self.api.request(self.route(ref), "PATCH", {"state": "open"})
-
-    def change_number(self, url):
-        match = re.fullmatch(re.escape(self.web_base) + r"/pull/([1-9][0-9]*)", url)
-        return match[1] if match else ""
 
     def hint(self, payload, event):
         repo = payload.get("repository") or {}

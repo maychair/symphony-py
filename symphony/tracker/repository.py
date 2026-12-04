@@ -13,7 +13,7 @@ from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
 )
-from symphony.platform import StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, observation_event
+from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms
 from symphony.tracker.decisions import MARKER, PAUSE, RESUME, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
@@ -149,6 +149,12 @@ class NativeAPI:
 class RepositoryPlatform(TaskPlatform):
     provider: str
     change_kind: str
+    change_route: str
+    web_issue_route: str
+    web_change_route: str
+    issue_update_method: str
+    issue_states: tuple[dict[str, str], dict[str, str]]
+    identity_login: str
 
     def __init__(self, name: str, project_id: str, policy: Policy, *, host: str, slug: str,
                  api: NativeAPI, provider: dict, interval_ms: int, web_base: str, instructions: str):
@@ -297,11 +303,44 @@ class RepositoryPlatform(TaskPlatform):
     @abstractmethod
     async def set_labels(self, ref: SourceRef, add: set[str], remove: set[str]) -> None: ...
 
-    @abstractmethod
-    async def close_issue(self, ref: SourceRef) -> None: ...
+    def route(self, ref: SourceRef, *, issue=False) -> str:
+        self.check_scope(ref)
+        self.source(ref.kind, ref.key)
+        return ("/issues/" if issue or ref.kind == "issue" else self.change_route) + ref.key
 
-    @abstractmethod
-    def change_number(self, url: str) -> str: ...
+    def url(self, ref: SourceRef) -> str:
+        if self.provider == "gitlab":
+            self.check_scope(ref)
+            self.source(ref.kind, ref.key)
+        route = self.web_issue_route if ref.kind == "issue" else self.web_change_route
+        return self.web_base + route + ref.key
+
+    def change_number(self, url):
+        match = re.fullmatch(re.escape(self.web_base + self.web_change_route) + r"([1-9][0-9]*)", url)
+        return match[1] if match else ""
+
+    async def close_issue(self, ref):
+        if ref.kind != "issue":
+            raise ValueError("Issue closure requires an Issue")
+        await self.api.request(self.route(ref), self.issue_update_method, self.issue_states[0])
+
+    async def reopen_issue(self, ref):
+        if ref.kind != "issue":
+            raise ValueError("Reopen requires an Issue")
+        await self.api.request(self.route(ref), self.issue_update_method, self.issue_states[1])
+
+    def object_fields(self, item, url, description, labels):
+        people = item.get("assignees") or []
+        fields = dict(title=item["title"], description=description or "", state=item["state"], url=url,
+                      labels=labels, closed_at=item.get("closed_at"), assignees=[str(a["id"]) for a in people])
+        if len(people) == 1:
+            fields["owner_login"] = people[0][self.identity_login]
+        return fields
+
+    def reviewer_fields(self, reviewers):
+        return {"reviewers": [str(r["id"]) for r in reviewers],
+                "reviewer_login": next((r[self.identity_login] for r in reviewers
+                                        if str(r["id"]) == self.reviewer), "")}
 
     @abstractmethod
     def hint(self, payload: dict, event: str) -> list[SourceRef]: ...
@@ -387,9 +426,8 @@ class RepositoryPlatform(TaskPlatform):
         """Find native changes updated within the polling watermark."""
 
     async def listen(self, cursor: dict, emit) -> None:
-        cursor = dict(cursor)
-        versions = dict(cursor.get("versions", {}))
-        cursor.update(versions=versions, sequence=int(cursor.get("sequence", 0)))
+        observed = ObservationCursor(cursor, self.previous, prefix="poll:")
+        cursor = observed.data
         scan_merges = self.enable_merge_cleanup and not self.event_driven
         if scan_merges and "merge_poll_start" not in cursor:
             start = self.merge_cleanup_since or now_ms() // 1000 * 1_000_000
@@ -413,20 +451,16 @@ class RepositoryPlatform(TaskPlatform):
                         continue
                     try:
                         for tr, obs in await self.read_tasks(ref):
-                            prev = self.previous(tr)
-                            prior = prev.observation if prev else None
+                            prior = None
                             if scan_merges and obs.native_state == "merged":
+                                prev = self.previous(tr)
+                                prior = prev.observation if prev else None
                                 merged_at = obs.source_data.get("merged_at", 0)
                                 scan_confirmed = ref in recent and since <= merged_at
                                 if scan_confirmed or prior and prior.source_data.get("merge_cleanup_scan") is True:
                                     obs.source_data["merge_cleanup_scan"] = True
-                            revision = digest(obs)
-                            if versions.get(tr.key) == revision:
-                                continue
-                            cursor["sequence"] += 1
-                            event = observation_event(tr, obs, prior, f"poll:{cursor['sequence']}")
-                            versions[tr.key] = revision
-                            await emit([event], cursor)
+                            if event := observed.event(tr.key, tr, obs, prior):
+                                await emit([event], cursor)
                     except NativeRequestError as exc:
                         if exc.identity_failure or exc.retry_at:
                             raise

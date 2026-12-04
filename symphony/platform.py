@@ -33,7 +33,8 @@ class StateCallback:
     target: Callable[[Transition], str] = lambda t: t.after.ref.key
 
 
-def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str) -> TaskEvent:
+def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str,
+                      *, revision: str = "") -> TaskEvent:
     kind = EventKind.OBSERVED
     changes = {}
     actor, evidence = "", obs.url
@@ -61,10 +62,30 @@ def observation_event(ref: TaskRef, obs: Observation, previous: Observation | No
             changes["attributes"] = {k: facts.pop(k) for k in remaining}
         if changes:
             baseline = digest(previous)
-    revision = digest(obs)
+    revision = revision or digest(obs)
     return TaskEvent(task=ref, kind=kind, id=digest([ref.key, serial, revision]), at=now_ms(),
                      source_version=revision, baseline_revision=baseline, actor=actor, evidence=evidence,
                      changes=changes, data=facts)
+
+
+class ObservationCursor:
+    def __init__(self, cursor: dict, previous: Callable[[TaskRef], Task | None], *, prefix: str = ""):
+        self.data = {**cursor, "versions": dict(cursor.get("versions", {})),
+                     "sequence": int(cursor.get("sequence", 0))}
+        self.previous = previous
+        self.prefix = prefix
+
+    def event(self, key: str, ref: TaskRef, obs: Observation,
+              previous: Observation | None = None) -> TaskEvent | None:
+        revision = digest(obs)
+        if self.data["versions"].get(key) == revision:
+            return None
+        self.data["versions"][key] = revision
+        self.data["sequence"] += 1
+        serial = self.prefix + str(self.data["sequence"])
+        if previous is None and (task := self.previous(ref)):
+            previous = task.observation
+        return observation_event(ref, obs, previous, serial, revision=revision)
 
 
 class TaskPlatform(ABC):

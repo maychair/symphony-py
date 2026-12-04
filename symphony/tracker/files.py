@@ -14,7 +14,7 @@ from symphony.domain import (
     Agreement, Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef,
     TaskKind, TaskRef, canonical, digest,
 )
-from symphony.platform import EventSink, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, observation_event
+from symphony.platform import EventSink, ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms
 from symphony.tracker.decisions import timestamp_us
 
 
@@ -185,12 +185,10 @@ class LocalFilePlatform(TaskPlatform):
         return self._observe(*entry)
 
     async def listen(self, cursor: dict, emit: EventSink) -> None:
-        seen = dict(cursor.get("versions", {}))
-        serial = int(cursor.get("sequence", 0))
+        cursor = ObservationCursor({"versions": cursor.get("versions", {}), "sequence": cursor.get("sequence", 0)}, self.previous)
         previous = {}
 
         async def scan() -> None:
-            nonlocal serial
             events = []
             for key, (path, doc) in self._documents().items():
                 try:
@@ -198,17 +196,12 @@ class LocalFilePlatform(TaskPlatform):
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     self.health[key] = str(error)
                     continue
-                revision = digest(obs)
-                if seen.get(key) != revision:
-                    serial += 1
-                    ref = TaskRef(source=obs.source)
-                    retained = self.previous(ref)
-                    prior = previous.get(key) or (retained.observation if retained else None)
-                    events.append(observation_event(ref, obs, prior, str(serial)))
-                    seen[key] = revision
+                ref = TaskRef(source=obs.source)
+                if event := cursor.event(key, ref, obs, previous.get(key)):
+                    events.append(event)
                 previous[key] = obs
             if events:
-                await emit(events, {"versions": seen, "sequence": serial})
+                await emit(events, cursor.data)
 
         await scan()
         async for _ in awatch(self.directory, recursive=False, yield_on_timeout=True, rust_timeout=self.interval):
