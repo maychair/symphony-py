@@ -182,10 +182,9 @@ class WorkerExecution:
         self.cleanup_lock = asyncio.Lock()
         self.environment = dict(environment)
         self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
-        from symphony.config import HooksConfig, WorkspaceConfig
-        from symphony.workspace import WorkspaceManager
-        self.hooks = WorkspaceManager(WorkspaceConfig(root=self.pool.root), HooksConfig(**(raw.get("hooks") or {})),
-                                      environment=self._env())
+        from symphony.workspace import WorkspaceHooks
+        self.hooks = WorkspaceHooks(**(raw.get("hooks") or {}))
+        self.hook_environment = self._env()
 
     def _record(self, task):
         return self.directory / task.ref.key / (task.attempt.id + ".json")
@@ -347,8 +346,8 @@ class WorkerExecution:
         if task.attempt.host != "local":
             await self._remote(task, native, "hook", name, script, str(self.tick_timeout))
         elif name != "after_create" or created:
-            hook = getattr(self.hooks, "run_" + name)
-            if await hook(cwd) is False:
+            configured = getattr(self.hooks, name)
+            if configured and not await self.hooks.run(name, configured, cwd, self.hook_environment) and name != "after_run":
                 raise ValueError(f"{name} workspace hook failed")
 
     async def _valid_checkout(self, cwd):

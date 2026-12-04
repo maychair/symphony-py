@@ -11,7 +11,7 @@ from pathlib import Path
 
 import uvicorn
 
-from symphony.errors import ConfigError, SymphonyError, WorkflowError
+from symphony.errors import SymphonyError
 from symphony.logging_ import configure_logging, get_logger
 from symphony.observability import task_app
 from symphony.settings import Service, expand

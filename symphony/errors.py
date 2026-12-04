@@ -12,19 +12,3 @@ class SymphonyError(Exception):
 
 class WorkflowError(SymphonyError):
     """Workflow loading/parsing errors."""
-
-
-class ConfigError(SymphonyError):
-    """Configuration validation errors."""
-
-
-class TrackerError(SymphonyError):
-    """Issue tracker communication errors."""
-
-
-class WorkspaceError(SymphonyError):
-    """Workspace creation/management errors."""
-
-
-class AgentError(SymphonyError):
-    """Codex agent session errors."""

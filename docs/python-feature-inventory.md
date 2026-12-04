@@ -15,7 +15,7 @@
 | `global`／`nonlocal` 语句 | 0／2 | 0／3 | 0／0 | [校验进程](../symphony/check_runner.py) 的信号回调设置取消标志；[文件监听器](../symphony/tracker/files.py) 的扫描回调更新本轮共享的序号。 |
 | 局部 `def/async def`／`:=` 节点 | 33／14 | 20／1 | 0／0 | 局部函数按最近的类或函数定义是函数计。既有捕获会话的异步回调，也有框架路由。局部定义数量不等于闭包数量。 |
 | `Any` 名称引用／字典字面量（其中含其他字典） | 2／661（78） | 0／286（69） | 0／1（0） | `Any` 用于序列化、摘要的开放输入。[domain](../symphony/domain.py) 已有 Task、Observation 等模型；事件 JSON、外部载荷和测试数据仍大量使用 dict。嵌套次数衡量语法形状，无法识别未类型化的跨层契约。 |
-| P2　类定义／多基类／名字含 Mixin | 104／1／0 | 28／0／0 | 1／0／0 | 唯一多基类为 [RunStatus(str, Enum)](../symphony/models.py)。基类数无法区分枚举值类型和业务实现继承。 |
+| P2　类定义／多基类／名字含 Mixin | 104／1／0 | 28／0／0 | 1／0／0 | 唯一多基类为 基线中的 `RunStatus(str, Enum)`。基类数无法区分枚举值类型和业务实现继承。 |
 | 以 ABC 或 Protocol 为直接基类 | 3／2 | 0／0 | 0／0 | 平台、执行适配器、旧 tracker 的抽象类，以及运行时执行和会话协议。插件实例按部署选择，有具体调用入口。 |
 | 名称含 Manager、Factory 或 Service 的类 | 3 | 1 | 0 | 生产是 WorkspaceManager、ServiceConfig、Service，没有含 Factory 的类。名称不说明有无状态。 |
 | 扣除 docstring 后仅一条 `return [await] obj.method(...)` 的函数 | 11 | 1 | 0 | 包括摘要计算、查询封装和闭包适配；也包含对参数做复杂计算后再调方法的函数。只能据此挑选人工审查样本。 |
@@ -29,7 +29,7 @@
 
 ### 抽象与真实调用方
 
-- [Service](../symphony/settings.py) 持有仓库集合、配置与绑定，[cli.run](../symphony/cli.py) 在初始装配和重载时使用它；ServiceConfig 是配置数据。[WorkerExecution](../symphony/execution.py) 组合 WorkspaceManager 来管理工作区及钩子，测试独立实例化它。单靠 `Service` 或 `Manager` 名称会误报这些现有对象。
+- [Service](../symphony/settings.py) 持有仓库集合、配置与绑定，[cli.run](../symphony/cli.py) 在初始装配和重载时使用它；本次盘点时，ServiceConfig 是配置数据，WorkspaceManager 负责工作区钩子。单靠 `Service` 或 `Manager` 名称会误报这些现有对象。
 - 根据生产代码中类的直接基类名称建图，只数同仓定义之间的边。104 个类按最大深度 0、1、2、3 分别有 **63、31、7、3** 个。深度为 3 的链是 [LinearPlatform、JiraPlatform、AsanaPlatform → HostedPlatform → PollingPlatform → TaskPlatform](../symphony/tracker/services.py)。HostedPlatform 持有网络客户端，PollingPlatform 负责轮询；新逻辑应先确认是否需要同一生命周期与协议。继承深度阈值可能迫使三种实现复制已有行为。
 - [WorkerExecution._transport](../symphony/execution.py) 汇集 task、工作区、上次运行信息及部署选项再构造会话；单条 return 也可能承担参数绑定。对转发层检查真实入参、资源归属和调用点后，再判断合并或保留。是否纯、是否通过别名修改状态、工厂是否必要等都不宜用 AST 计数下结论。
 

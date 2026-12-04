@@ -70,7 +70,7 @@ source_modules = ["symphony.domain", "symphony.plan", "symphony.lifecycle"]
 forbidden_modules = [
     "symphony.platform", "symphony.tracker", "symphony.runtime", "symphony.journal",
     "symphony.execution", "symphony.execution_adapter", "symphony.judge",
-    "symphony.transports", "symphony.cursor_native", "symphony.agent", "httpx",
+    "symphony.transports", "symphony.cursor_native", "httpx",
 ]
 broken_contract_guidance = """
 Convert platform observations to TaskEvent before calling lifecycle.advance.
@@ -81,7 +81,7 @@ Dispatch external actions in runtime.py (ADR-001, ADR-002, ADR-004).
 name = "Execution host uses the deployment-selected session"
 type = "forbidden"
 source_modules = ["symphony.execution", "symphony.execution_adapter"]
-forbidden_modules = ["symphony.transports", "symphony.cursor_native", "symphony.agent"]
+forbidden_modules = ["symphony.transports", "symphony.cursor_native"]
 broken_contract_guidance = """
 Use ExecutionBinding from execution_adapter.py to create the worker session.
 Select the concrete adapter through SYMPHONY_EXECUTION_CONFIG (ADR-006).
