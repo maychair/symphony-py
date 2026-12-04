@@ -479,6 +479,7 @@ class WorkerExecution:
 
     async def _tool(self, task, name, args):
         current = self.runtime.journal.get(task.ref)
+        observed = None
         if name in {"task_handoff", "publish_evidence", "workflow_submit", "review_finish",
                     "task_candidate", "task_verification"}:
             current, observed = await self._observe(task, current.observation, "submit:" + uuid4().hex, submitting=True)
@@ -501,7 +502,7 @@ class WorkerExecution:
             return await self._finish_review(current, args)
         if task.ref.kind == TaskKind.MEMBER:
             from symphony.plan_worker import execute
-            return await execute(self, current, name, args)
+            return await execute(self, current, name, args, observed)
         if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
             if review and str(args.get("method", "")).strip().upper() != "GET":
                 raise ValueError("Review writes must use the fixed-revision publication callback")
@@ -526,13 +527,12 @@ class WorkerExecution:
             if review and not self.platform.policy.publish_results:
                 raise ValueError("This Review permits local results only")
             if review:
-                obs = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
                 body = args.get("body")
-                if (not isinstance(body, str) or not owns_review(obs, task.attempt.input_version)
-                        or not body.rstrip().endswith("\n\n" + obs.review_marker)):
+                if (not isinstance(body, str) or not owns_review(observed, task.attempt.input_version)
+                        or not body.rstrip().endswith("\n\n" + observed.review_marker)):
                     raise ValueError("A final Review must bind the current revision and end with the exact native marker")
-                if obs.marked_comments:
-                    url, saved = next(iter(obs.marked_comments.items()))
+                if observed.marked_comments:
+                    url, saved = next(iter(observed.marked_comments.items()))
                     return {"url": url, "body": saved, "already_published": True}
             if not review and not current.agreement:
                 raise ValueError("Publishing an Issue delivery requires its current agreement")
@@ -551,10 +551,8 @@ class WorkerExecution:
                 raise ValueError("Contradictory Review verdict")
             reason = workspace_failure(args)
             status = args.get("status")
-            if not reason and status != "failed":
-                fixed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-                if not owns_review(fixed, task.attempt.input_version):
-                    raise ValueError("Review ownership or fixed revision changed")
+            if not reason and status != "failed" and not owns_review(observed, task.attempt.input_version):
+                raise ValueError("Review ownership or fixed revision changed")
             if reason or status == "failed":
                 self._error(task, reason or str(args.get("reason") or "Review failed"))
             elif status == "needs_input":
@@ -567,12 +565,11 @@ class WorkerExecution:
                 self.event(task, EventKind.SUBMITTED, {**args, "missing": sorted(set(missing)), "confirmed": confirmed})
             elif status in FINAL_REVIEW_STATUSES:
                 if self.platform.policy.publish_results:
-                    fresh = await self.platform.read(task.ref.source)
                     if not isinstance(args.get("body"), str) or not isinstance(args.get("artifacts", []), list):
                         raise ValueError("Published Review requires a comment body and valid native references")
                     body = args["body"].rstrip()
                     urls = [args.get("url"), *(a.get("url") for a in args.get("artifacts", []) if isinstance(a, dict))]
-                    url = next((u for u in urls if isinstance(u, str) and fresh.marked_comments.get(u) == body), None)
+                    url = next((u for u in urls if isinstance(u, str) and observed.marked_comments.get(u) == body), None)
                     if not url:
                         raise ValueError("Submitted Review does not match the final native comment and marker")
                     args = {**args, "url": url, "body": body}

@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from symphony.domain import EventKind, Phase, canonical, digest
+from symphony.domain import EventKind, canonical, digest
 from symphony.plan import require, work
 from symphony.plan_artifacts import git, pin, retain, run_check, verify_retained
 from symphony.tracker.decisions import MARKER
@@ -84,11 +84,9 @@ def member_context(facts, journal):
     return context
 
 
-async def execute(worker, task, name, args):
-    current = worker.runtime.journal.get(task.ref)
-    require(current and current.phase == Phase.RUNNING and current.attempt.owner == task.attempt.owner
-            and not current.stopped and current.attempt.thread, "Plan execution owner changed")
-    obs = dict(await worker.platform.read_tasks(task.ref.source))[task.ref]
+async def execute(worker, task, name, args, observation):
+    require(task.attempt.thread, "Plan execution owner changed")
+    obs = observation if observation is not None else dict(await worker.platform.read_tasks(task.ref.source))[task.ref]
     facts = obs.source_data["plan"]
     require(not facts.get("gap") and not facts.get("holds") and not obs.closed_at
             and facts.get("binding_sha") == task.attempt.input_version, "Plan member no longer has its execution binding")
@@ -98,7 +96,7 @@ async def execute(worker, task, name, args):
     if name == "task_context":
         return member_context(facts, journal)
     if name == "task_check":
-        return await run_check(root, current, facts, args["id"], current.attempt.workspace, journal)
+        return await run_check(root, task, facts, args["id"], task.attempt.workspace, journal)
     if name == "task_candidate":
         decl = {d["id"]: d for d in facts["scope"]["deliverables"]}
         items = args.get("artifacts")
@@ -120,7 +118,7 @@ async def execute(worker, task, name, args):
         for ident in assigned:
             cfg = policy["checks"][ident]
             if cfg["kind"] == "command":
-                result = await run_check(root, current, facts, ident, current.attempt.workspace, journal)
+                result = await run_check(root, task, facts, ident, task.attempt.workspace, journal)
             else:
                 r = reviews.get(ident)
                 require(cfg["kind"] == "review" and isinstance(r, dict) and type(r.get("passed")) is bool
@@ -137,8 +135,8 @@ async def execute(worker, task, name, args):
                        checks=checks, findings=findings,
                        passed=all(r["passed"] for r in checks) and all(f["classification"] != "required" for f in findings))
         kind = "verification"
-    envelope = dict(schema_version=1, kind=kind, binding=facts["binding"], generation=current.generation,
-                    thread_id=current.attempt.thread, actor=facts["policy"]["engine_actor"], payload=payload)
+    envelope = dict(schema_version=1, kind=kind, binding=facts["binding"], generation=task.generation,
+                    thread_id=task.attempt.thread, actor=facts["policy"]["engine_actor"], payload=payload)
     envelope["id"] = digest(envelope)
     summary = args.get("summary") or ("已提交计划成员候选。" if kind == "candidate" else "已完成独立验证。")
     require(isinstance(summary, str) and summary.strip() and "<!-- symphony-" not in summary, "Invalid publication summary")
@@ -147,9 +145,9 @@ async def execute(worker, task, name, args):
     trailer = canonical(envelope).replace("<", r"\u003c").replace(">", r"\u003e")
     body = summary + ("\n\n" + reports if reports else "") + "\n\n<!-- symphony-evidence " + trailer + " -->\n" + MARKER
     require(len(body.encode()) <= 64000, "Evidence publication exceeds native limit")
-    receipt = await worker._artifact(current, kind, body)
+    receipt = await worker._artifact(task, kind, body)
     for artifact in payload.get("artifacts", []):
         pin(root, facts["work"], artifact, {"candidate": payload["digest"], "source": receipt["url"]})
-    worker.event(current, EventKind.SUBMITTED, {"kind": kind, "evidence": receipt, "binding": facts["binding_sha"]})
-    worker.signals[current.attempt.id].set()
+    worker.event(task, EventKind.SUBMITTED, {"kind": kind, "evidence": receipt, "binding": facts["binding_sha"]})
+    worker.signals[task.attempt.id].set()
     return receipt
