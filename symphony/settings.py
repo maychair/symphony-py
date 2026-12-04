@@ -17,11 +17,10 @@ from symphony.domain import Attempt, Observation, Phase, Policy, SourceRef, Task
 from symphony.execution_adapter import ExecutionBinding
 from symphony.execution import WorkerExecution, render_work_prompt, work_template
 from symphony.journal import Journal
-from symphony.judge import JudgeConfig, OpenAIJudge
 from symphony.runtime import Runtime
 from symphony.tracker.files import LocalFilePlatform
 from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
-from symphony.tracker.repository import NativeAPI, RepositoryPlatform
+from symphony.tracker.repository import NativeAPI
 from symphony.workflow import WorkflowLoader
 
 
@@ -219,12 +218,8 @@ class Service:
     def make_runtime(self, *, shadow=False):
         if not self.binding:
             raise ValueError("Execution configuration required for a scheduler")
-        judge_config = None if shadow else JudgeConfig.load(os.environ.get("SYMPHONY_JUDGE_CONFIG"))
-        judge = OpenAIJudge(judge_config, os.environ.get("SYMPHONY_JUDGE_API_KEY", "")) if judge_config else None
-        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, judge=judge)
+        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow)
         for repo in self.repositories:
-            if isinstance(repo.platform, RepositoryPlatform):
-                repo.platform.judge_mode = judge_config.mode if judge_config else ""
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)

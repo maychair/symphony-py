@@ -12,12 +12,11 @@ from tempfile import gettempdir
 from typing import Protocol
 
 from symphony.domain import (
-    EventKind, Invocation, JudgeQuestion, Phase, Readback, Receipt,
+    EventKind, Invocation, Phase, Readback, Receipt,
     SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 from symphony.journal import Journal
-from symphony.judge import JudgeError, OpenAIJudge
-from symphony.lifecycle import advance, judge_comment, judge_comments, judged_decision
+from symphony.lifecycle import advance
 from symphony.logging_ import get_logger
 from symphony.platform import Registry, TaskPlatform, invocation, now_ms
 
@@ -47,7 +46,7 @@ def own_journal(path: Path):
 
 
 class Runtime:
-    def __init__(self, journal: Journal, *, shadow: bool = False, judge: OpenAIJudge | None = None):
+    def __init__(self, journal: Journal, *, shadow: bool = False):
         self.journal = journal
         self.registry = Registry()
         self.capacity: dict[str, int] = {}
@@ -55,7 +54,6 @@ class Runtime:
         self.executors: dict[str, Execution] = {}
         self.health: dict[str, dict] = {}
         self.shadow = shadow
-        self.judge = judge
         self.draining = False
         self.admissions: dict[str, asyncio.Task] = {}
         self.wake = asyncio.Event()
@@ -92,21 +90,6 @@ class Runtime:
             prior = old.source_data.get("plan", {}) if old else {}
             if (facts.get("peers") or prior.get("peers")) and prior != facts:
                 calls.append(invocation(change, "@plans", "refresh_plan_peers", change.after.ref.key))
-        if self.judge and "observation" in change.changed and change.after.observation:
-            task = change.after
-            policy = self.registry.for_task(task.ref).policy
-            previous = change.before.observation
-            known = {(c.ref, c.agreement_version) for c in previous.judge_comments} if previous else set()
-            eligible = judge_comments(task, task.observation, policy)
-            for comment in sorted(eligible, key=lambda c: (c.at, c.native_id)):
-                if (comment.ref, comment.agreement_version) in known:
-                    continue
-                if self.judge.config.mode == "active" and comment.ref in task.consumed:
-                    continue
-                call = invocation(change, "@judge", "judge_comment", comment.ref)
-                # One attempt per comment version and agreement, even across re-observation.
-                call.id = digest([task.ref.key, call.handler, comment.ref, comment.agreement_version])
-                calls.append(call)
         return calls
 
     async def accept(self, platform: TaskPlatform, events: Sequence[TaskEvent], cursor: dict | None):
@@ -280,60 +263,11 @@ class Runtime:
             return not current.stopped or not old.cleanup_due or current.cleanup_due != old.cleanup_due
         return False
 
-    async def _dispatch_judge(self, call: Invocation, current: Task, uncertain: bool) -> None:
-        platform = self.registry.for_task(current.ref)
-        initial = call.transition.after
-        comment = judge_comment(initial, initial.observation, call.target, platform.policy)
-        verdict = None
-        event = None
-        judge = self.judge
-        active = (judge and judge.config.mode == "active" and initial.observation
-                  and initial.observation.source_data.get("judge_mode") == "active")
-        latest = judge_comment(current, current.observation, call.target, platform.policy)
-        if uncertain:
-            outcome = "interrupted"
-        elif not judge:
-            outcome = "disabled"
-        elif (not comment or not latest or comment.agreement_version != latest.agreement_version
-              or (active and (comment != latest or comment.ref in current.consumed
-                              or comment.question and comment.question != JudgeQuestion.from_task(current.question)))):
-            outcome = "stale"
-        else:
-            try:
-                verdict = await judge.classify(comment.body, comment.question.message if comment.question else None)
-            except JudgeError as error:
-                outcome = "unavailable"
-                log.warning("judge.unavailable", repository=current.ref.source.platform_id, error=str(error))
-            else:
-                outcome = "abstained" if verdict == "abstain" else "shadow"
-                if active and verdict != "abstain":
-                    pending = TaskEvent(task=current.ref, kind=EventKind.COMMENT_JUDGED, id="judge:" + call.id,
-                                        at=now_ms(), evidence=comment.ref, actor=comment.actor,
-                                        source_version=digest(comment), data={"action": verdict})
-                    try:
-                        fresh = dict(await platform.read_tasks(current.ref.source)).get(current.ref)
-                    except Exception:
-                        outcome = "readback_failed"
-                        log.warning("judge.readback_failed", repository=current.ref.source.platform_id)
-                    else:
-                        current = self.journal.get(current.ref)
-                        if current and judged_decision(current, fresh, pending, platform.policy):
-                            event, outcome = pending, "queued"
-                        else:
-                            outcome = "stale"
-        data = {"outcome": outcome}
-        if comment:
-            data.update(agreement_version=comment.agreement_version, comment_version=comment.ref,
-                        question=comment.question.id if comment.question else None,
-                        question_version=digest(comment.question) if comment.question else None)
-        if verdict is not None:
-            data.update(intent=verdict, model=judge.config.model)
-        self.journal.finish_call(call, Receipt(native_ref="journal:" + call.id, version=str(initial.version),
-                                               data=data), event)
-        self.wake.set()
-
     async def dispatch(self, call: Invocation, uncertain: bool) -> None:
         task = call.transition.after
+        if call.handler == "@judge":
+            self.journal.skip_call(call, "Comment Judge was removed")
+            return
         if call.handler == "@plans" and call.name == "refresh_plan_peers":
             old = call.transition.before.observation
             previous = old.source_data.get("plan", {}).get("peers", []) if old else []
@@ -346,9 +280,6 @@ class Runtime:
         current = self.journal.get(task.ref)
         if current is None:
             raise RuntimeError("Committed callback has no task")
-        if call.handler == "@judge":
-            await self._dispatch_judge(call, current, uncertain)
-            return
         executor = call.handler == "@execution"
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
         member_publication = task.ref.kind == TaskKind.MEMBER and call.name == "publish_artifact"

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from symphony.domain import (
-    Attempt, Decision, EventKind, FINAL_REVIEW_STATUSES, JudgeComment, JudgeQuestion, NATIVE_EVENTS, Observation, Phase,
+    Attempt, Decision, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
 from symphony.plan import plan_phase
@@ -114,53 +114,6 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
     return True
 
 
-def judge_comments(task: Task, obs: Observation | None, policy: Policy) -> list[JudgeComment]:
-    if (task.ref.kind != TaskKind.WORK or not policy.versioned or not policy.issue_enabled
-            or not obs or obs.source != task.ref.source or obs.native_state == "closed" or obs.closed_at
-            or not (obs.routed or obs.board_member or task.started)
-            or not task.agreement or task.agreement != obs.agreement
-            or obs.assignees != [task.agreement.authorizer]
-            or not policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))
-            or "reopen" in task.restrictions):
-        return []
-    version = digest(task.agreement)
-    return [comment for comment in obs.judge_comments if comment.actor == task.agreement.authorizer
-            and comment.agreement_version == version]
-
-
-def judge_comment(task: Task, obs: Observation | None, ref: str, policy: Policy) -> JudgeComment | None:
-    return next((comment for comment in judge_comments(task, obs, policy) if comment.ref == ref), None)
-
-
-def judged_decision(task: Task, obs: Observation | None, event: TaskEvent, policy: Policy) -> Decision | None:
-    comment = judge_comment(task, obs, event.evidence, policy)
-    if (not comment or digest(comment) != event.source_version or comment.actor != event.actor
-            or comment.ref in task.consumed):
-        return None
-    action = event.data.get("action")
-    if action == "reply":
-        question = JudgeQuestion.from_task(task.question)
-        if (not question or comment.question != question
-                or (comment.at, comment.native_id) <= (question.at, question.native_id)):
-            return None
-        data = {"question": question.id, "native_id": comment.native_id, "body": comment.body}
-    elif action == "resume":
-        data = {"release_earlier_pauses": True}
-    elif action == "pause":
-        # A newer explicit resume may already have run while the model was deciding.
-        if task.judged_resume_at >= comment.at or any(
-            d.action in {"resume", "release"} and d.data.get("release_earlier_pauses")
-            and d.actor == comment.actor and d.contract == task.agreement.ref and d.at >= comment.at
-            for d in obs.decisions
-        ):
-            return None
-        data = {}
-    else:
-        return None
-    return Decision(action=action, ref=comment.ref, actor=comment.actor, at=comment.at,
-                    contract=task.agreement.ref, data=data)
-
-
 def _clear_incident(task: Task) -> None:
     task.incident = task.last_error = ""
     task.incident_epoch = None
@@ -220,7 +173,6 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 task.agreement = new
                 task.deadline_ms = new.deadline
                 task.last_reply = None
-                task.judged_resume_at = 0
                 if previous is None and not task.started and new.budget_ms:
                     task.budget_ms = new.budget_ms
                 task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
@@ -445,12 +397,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         if task.ref.kind == TaskKind.WORK:
             _issue_observed(task, obs, old, policy, at)
     elif event.kind == EventKind.COMMENT_JUDGED:
-        decision = judged_decision(task, old, event, policy)
-        if decision is None or not _decision(task, decision, old):
-            return None
-        task.consumed.append(decision.ref)
-        if decision.action == "resume":
-            task.judged_resume_at = max(task.judged_resume_at, decision.at)
+        return None
     elif event.kind == EventKind.CLAIM:
         if before.phase != Phase.READY or not task.stopped or data.get("version") != before.version or not event.owner or not event.attempt_id:
             return None

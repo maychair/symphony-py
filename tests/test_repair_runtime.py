@@ -295,3 +295,22 @@ async def test_targeted_observation_enqueues_external_readiness_callback(tmp_pat
     assert call.transition.event.changes == {"readiness": {"routed": True}, "attributes": {
         "native_state": "todo", "source_data": after.source_data,
     }}
+
+
+@pytest.mark.asyncio
+async def test_retired_comment_classifier_work_does_not_block_journal(tmp_path):
+    runtime, platform = scheduler(tmp_path)
+    ref = seed(runtime, issue(platform, key="1"))
+    task = runtime.journal.get(ref)
+    old_event = TaskEvent(task=ref, kind="comment_judged", id="old-result", at=1)
+    call = invocation(Transition(before=task, after=task, event=old_event, changed=[]), "@judge", "judge_comment", "note")
+    with runtime.journal.transaction() as db:
+        db.execute("INSERT INTO outbox(id,task,version,body,status) VALUES(?,?,?,?,'sending')",
+                   (call.id, ref.key, task.version, call.model_dump_json()))
+    runtime.journal.ingest(platform.platform_id, [old_event])
+    runtime.journal.recover()
+    runtime.reduce()
+    await runtime.dispatch(*runtime.journal.next_call(10**15))
+
+    assert runtime.journal.get(ref) == task
+    assert runtime.journal.lookup("SELECT status FROM outbox")[0]["status"] == "obsolete"
