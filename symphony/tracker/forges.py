@@ -112,22 +112,12 @@ class GitLabPlatform(RepositoryPlatform):
             fixed = self.review_inputs(change)
             if result := self.stopped_review_result(attempt, fixed):
                 if self.policy.publish_results:
-                    candidates = [result.get("url")]
-                    if attempt.legacy:
-                        candidates.append(result.get("comment_url"))
-                        if isinstance(result.get("artifacts"), list):
-                            candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
-                    pattern = re.compile(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*")
-                    anchors = {url for url in candidates if isinstance(url, str) and pattern.fullmatch(url)}
-                    body = result.get("body")
+                    url, body = result.get("url"), result.get("body")
                     marker = self.review_marker(self.review_work(ref))
-                    if isinstance(body, str) and body.strip():
-                        expected = body.rstrip()
-                        # Older published records were verified before stable markers were introduced.
-                        # Technical proof is bound by the stopped attempt and exact original comment.
-                        if attempt.legacy or expected.endswith("\n\n" + marker):
-                            reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
-                                       and (note.get("body") or "").rstrip() == expected]
+                    if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*", url)
+                            and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
+                        reviews = [note["url"] for note in notes if note.get("url") == url and not note.get("system")
+                                   and (note.get("body") or "").rstrip() == body.rstrip()]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}

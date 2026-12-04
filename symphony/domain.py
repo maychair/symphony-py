@@ -268,7 +268,7 @@ class Attempt(Record):
     allocation_intent: bool = False
     stopped: bool = False
     stop_evidence: str = ""
-    legacy: bool = False
+    legacy: bool = False  # Old journal snapshots include this field.
     error: str = ""
     submitted: dict | None = None
     model: str = ""
