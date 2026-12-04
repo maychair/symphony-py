@@ -36,7 +36,7 @@ def build_info():
             "source_dirty": provenance.get("dirty"),
             "executable": str(Path(sys.argv[0]).resolve()),
             "executable_sha256": hashlib.sha256(Path(sys.argv[0]).read_bytes()).hexdigest() if Path(sys.argv[0]).is_file() else None,
-            "capabilities": {"task_lifecycle": 1, "task_workflow": 2, "plan_schemas": [1, 2],
+            "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
                              "delegated_authority": 1}}
 
@@ -225,8 +225,6 @@ class Service:
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)
             runtime.register_platform(repo.platform, slots, worker,
                                       state_slots=(repo.raw.get("agent") or {}).get("max_concurrent_agents_by_state"))
-        from symphony.plan_native import NativePlans
-        runtime.plans = NativePlans(runtime, self.repositories)
         return runtime
 
     async def preflight(self, issue=None):

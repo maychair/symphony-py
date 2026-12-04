@@ -21,7 +21,6 @@ _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
            Phase.WAITING_CONDITION: "symphony:blocked", Phase.WAITING_INPUT: "symphony:blocked",
            Phase.FAILED: "symphony:failed"}
-_PLAN_EFFECTS = {"publish_manifest", "close_plan", "reopen_member"}
 _COMMENTS = {"request_input", "publish_candidate", "publish_artifact"}
 _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- symphony-engine-notice -->\Z")
 
@@ -509,10 +508,6 @@ class RepositoryPlatform(TaskPlatform):
                 pass
 
     async def read(self, ref: SourceRef, *, question=None, signed_pins=None, intermediate_url=None, retained_agreement="") -> Observation:
-        observation, _ = await self._read(ref, question, signed_pins, intermediate_url, retained_agreement)
-        return observation
-
-    async def _read(self, ref, question, signed_pins, intermediate_url, retained_agreement):
         self.check_scope(ref)
         if not self.included(ref):
             raise ValueError("Object outside configured observation scope")
@@ -520,7 +515,6 @@ class RepositoryPlatform(TaskPlatform):
             obj, notes = await self.object(ref), await self.notes(ref)
         else:
             obj, notes = await asyncio.gather(self.object(ref), self.notes(ref))
-        native = (obj, notes)
         common = dict(source=ref, title=obj["title"], description=obj["description"], url=obj["url"],
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
@@ -546,7 +540,7 @@ class RepositoryPlatform(TaskPlatform):
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
                                             "merged_version": obj.get("merged_version", ""),
                                             "merged_at": timestamp_us(obj.get("merged_at")),
-                                            "merge_cleanup_enabled": self.enable_merge_cleanup}), native
+                                            "merge_cleanup_enabled": self.enable_merge_cleanup})
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
@@ -649,7 +643,7 @@ class RepositoryPlatform(TaskPlatform):
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal,
                            dependencies_met=deps, versions=versions, artifact_kinds=artifact_kinds,
-                           delivered=sorted(delivered), change_evidence=evidence, source_data=facts), native
+                           delivered=sorted(delivered), change_evidence=evidence, source_data=facts)
 
     async def read_tasks(self, ref):
         old = TaskRef(source=ref)
@@ -660,39 +654,15 @@ class RepositoryPlatform(TaskPlatform):
             intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None,
             retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
         )
-        read = self.read
-        if getattr(read, "__func__", None) is RepositoryPlatform.read:
-            obs, native = await self._read(ref, **options)
-        else:
-            obs, native = await read(ref, **options), None
+        obs = await self.read(ref, **options)
         if ref.kind != "issue":
-            if manager := getattr(self, "plans", None):
-                owners = await manager.candidate_owners(self, ref, obs.review_inputs["head"])
-                if owners:
-                    obs.source_data["plan_owners"] = owners
             return [(TaskRef(source=ref, kind=TaskKind.REVIEW), obs)]
-        from symphony.plan import PlanGap, block
-        root = None
-        kind = TaskKind.WORK
-        try:
-            contract = block(obs.description, "contract") or {}
-            proposal = block(obs.description, "plan")
-            if proposal is not None:
-                kind, root = TaskKind.PLAN, proposal.get("parent")
-            elif "parent" in contract or contract.get("schema_version") not in (None, 1):
-                kind, root = TaskKind.MEMBER, contract.get("parent")
-        except PlanGap:
-            kind = TaskKind.PLAN if "<!-- symphony-plan" in obs.description else TaskKind.MEMBER
-        if kind != TaskKind.WORK:
-            if manager := getattr(self, "plans", None):
-                obs = await manager.project(self, obs, kind, root, native)
-            else:
-                obs = obs.model_copy(update={"routed": False, "agreement": None,
-                    "source_data": {**obs.source_data, "plan": {"gap": "Native plan root is not registered"}}})
-        tasks = [(TaskRef(source=ref, kind=kind), obs)]
-        if kind != TaskKind.WORK and previous:
-            tasks.append((old, obs.model_copy(update={"agreement": None, "routed": False})))
-        return tasks
+        block = parse_block(obs.description, {"contract"}, final=False)
+        contract = block[1] if block else {}
+        if ("<!-- symphony-plan" in obs.description
+                or "parent" in contract or contract.get("schema_version") not in (None, 1)):
+            obs = obs.model_copy(update={"routed": False, "board_member": False, "agreement": None, "decisions": []})
+        return [(old, obs)]
 
     def state_callbacks(self):
         def need_sync(t):
@@ -724,24 +694,6 @@ class RepositoryPlatform(TaskPlatform):
                    StateCallback("close", lambda t: allows_close(t.after) and not allows_close(t.before), self._write)]
         entries.append(StateCallback("publish_artifact", lambda t: t.event.kind.value == "publication",
                                      self._write, lambda t: t.after.publication["key"]))
-        def changed(t, name):
-            if not t.after.observation or t.after.ref.kind not in {TaskKind.MEMBER, TaskKind.PLAN}:
-                return False
-            current = t.after.observation.source_data.get("plan") or {}
-            old = (t.before.observation.source_data.get("plan") or {}) if t.before.observation else {}
-            if name == "publish_manifest":
-                return bool(current.get("manifest") and not current.get("published") and not current.get("holds")
-                            and current["manifest"] != old.get("manifest"))
-            if name == "reopen_member":
-                return bool(current.get("reopen") and t.after.stopped and t.after.used_ms < t.after.budget_ms
-                            and t.after.phase == Phase.FINALIZING and not current.get("holds")
-                            and (not old.get("reopen") or old.get("epoch") != current["epoch"]
-                                 or not t.before.stopped or t.before.phase != Phase.FINALIZING))
-            return bool(t.after.stopped and t.after.phase == Phase.FINALIZING and not t.after.observation.closed_at
-                        and (current.get("closeable") or current.get("accepted"))
-                        and (not t.before.stopped or t.before.phase != Phase.FINALIZING))
-        for action in ("publish_manifest", "close_plan", "reopen_member"):
-            entries.append(StateCallback(action, lambda t, n=action: changed(t, n), self._write))
         return {phase: entries for phase in Phase}
 
     def _text(self, call: Invocation) -> str:
@@ -781,8 +733,6 @@ class RepositoryPlatform(TaskPlatform):
         task, name = call.transition.after, call.name
         ref = task.ref.source
         self.check_scope(ref)
-        if name in _PLAN_EFFECTS:
-            return await self.plans.effect(self, call, write=False)
         if name in _COMMENTS:
             expected = self._text(call).rstrip()
             for note in await self.notes(ref):
@@ -792,10 +742,6 @@ class RepositoryPlatform(TaskPlatform):
                     if (task.ref.kind == TaskKind.WORK and self.delivery_publisher
                             and str((note.get("author") or {}).get("id")) != self.delivery_publisher):
                         continue
-                    if task.ref.kind == TaskKind.MEMBER:
-                        from symphony.plan_native import native_fact
-                        if not native_fact(note, task.observation.source_data["plan"]["policy"]["engine_actor"]):
-                            return Readback(status="unknown")
                 data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
                 if name == "request_input":
                     data["question"] = task.question["id"]
@@ -830,10 +776,6 @@ class RepositoryPlatform(TaskPlatform):
                     raise ValueError("Review publication is no longer authorized")
                 if fresh.marked_comments or not self._text(call).rstrip().endswith("\n\n" + fresh.review_marker):
                     raise ValueError("Review already delivered or final marker missing")
-            if task.ref.kind == TaskKind.MEMBER:
-                plan = fresh.source_data.get("plan", {})
-                if plan.get("binding_sha") != task.attempt.input_version or plan.get("holds") or plan.get("gap"):
-                    raise ValueError("Member publication lost its execution binding")
         elif task.ref.kind == TaskKind.REVIEW:
             from symphony.execution import workspace_failure
             fresh = dict(await self.read_tasks(ref))[task.ref]
@@ -846,11 +788,6 @@ class RepositoryPlatform(TaskPlatform):
         target, name = call.transition.after, call.name
         ref = target.ref.source
         self.check_scope(ref)
-        if name in _PLAN_EFFECTS:
-            outcome = await self.plans.effect(self, call, write=True)
-            if not outcome.receipt:
-                raise RuntimeError("Native plan operation awaiting confirmation")
-            return outcome.receipt
         if name in _COMMENTS:
             await self._write_comment(call)
         elif name == "sync_status":

@@ -67,7 +67,7 @@ def test_architecture_reports_the_bad_edge_and_the_supported_entrypoint(tmp_path
     package = tmp_path / "symphony"
     shutil.copytree(ROOT / "symphony", package, ignore=shutil.ignore_patterns("__pycache__"))
     (package / "subset_probe.py").write_text("from symphony.tracker.forges import GitLabPlatform\n")
-    with (package / "plan.py").open("a") as stream:
+    with (package / "lifecycle.py").open("a") as stream:
         stream.write("\nfrom symphony import subset_probe\n")
     with (package / "execution.py").open("a") as stream:
         stream.write("\nfrom symphony import cursor_native\n")

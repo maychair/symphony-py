@@ -7,23 +7,18 @@ import re
 import signal
 from pathlib import Path
 
-from symphony.domain import TaskKind, canonical
+from symphony.domain import TaskKind
 from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
-from symphony.plan_worker import member_context
 from symphony.process import signal_group, wait_group
 from symphony.tracker.files import write_atomic
 
 
 class CursorNative(CommandSession):
-    def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False, request=None):
+    def __init__(self, config, cwd, env, *, model=None, review=False, research=False, request=None):
         self.review = review
-        self.member_role = member_role
         self.research = research
         self.request = request
-        self.submission_tools = {
-            "developer": ("task_candidate",),
-            "verifier": ("task_verification",),
-        }.get(member_role, ("workflow_submit",) if review else ("task_handoff", "workflow_submit"))
+        self.submission_tools = ("workflow_submit",) if review else ("task_handoff", "workflow_submit")
         super().__init__(config["command"], cwd, env, model=model or "", effort="")
         self.tools = []
         self.goal_completed = False
@@ -54,22 +49,6 @@ class CursorNative(CommandSession):
                                  "gaps, findings and responses. Symphony runs the validator and builds the comment.")
             return prompt + ("Return status, body, findings and axes as applicable. "
                              "Describe concrete gaps for needs_input. Do not publish or add a marker.")
-        if self.member_role:
-            task = self.request.task
-            facts = task.observation.source_data["plan"]
-            context = member_context(facts, self.request.records / task.attempt.id)
-            instructions = facts["policy"].get("role_instructions") or ""
-            if isinstance(instructions, dict):
-                instructions = instructions.get(self.member_role, "")
-            if self.member_role == "developer":
-                submission = ('{"tool":"task_candidate","arguments":{"artifacts":[...],"summary":"..."}}. '
-                              "Return each declared artifact by ID with the report body or the change URL and fixed revision.")
-            else:
-                submission = ('{"tool":"task_verification","arguments":{"reviews":{},"findings":[],"summary":"..."}}. '
-                              "Give each review check passed and rationale. Include criterion, classification, rationale "
-                              "and evidence for each finding. Symphony runs command checks on the pinned candidate.")
-            return (f"Act as this plan member's {self.member_role}. {instructions}\nUse the sealed context below.\n"
-                    + canonical(context) + "\nReturn only JSON: " + submission)
         return prompt + (
             '\nReturn only JSON: {"tool":"workflow_submit","arguments":{"items":[...]}}. '
             "Give every item its declared ID, kind and criteria. For an MR give the verified URL and fixed revision. "
@@ -86,7 +65,7 @@ class CursorNative(CommandSession):
             args.extend(("--resume", self.thread))
         self.goal = goal
         activation = ("/goal " if goal else "") + "/poteto-mode "
-        if self.review or self.member_role == "verifier":
+        if self.review:
             args.extend(("--mode", "ask"))
             instructions = "Verify the supplied fixed inputs. Use read-only tools. Symphony owns checks and publication."
         elif self.research:
@@ -195,11 +174,10 @@ class CursorAdapter(CommandAdapter):
 
     def session(self, request):
         review = request.task.ref.kind == TaskKind.REVIEW
-        role = request.task.attempt.role if request.task.ref.kind == TaskKind.MEMBER else None
         model = self.options.get("model")
         if review:
             model = self.options.get("review_model", model)
         agreement = request.task.agreement
         research = request.task.ref.kind == TaskKind.WORK and agreement is not None and agreement.type == "research"
-        return CursorNative(self.options, request.cwd, request.env, model=model, review=review, member_role=role,
+        return CursorNative(self.options, request.cwd, request.env, model=model, review=review,
                             research=research, request=request)

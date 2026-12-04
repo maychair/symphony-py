@@ -234,7 +234,7 @@ def allows_close(task: Task) -> bool:
 
 
 def owns_review(fresh: Observation, revision: str) -> bool:
-    return fresh.assigned_review and fresh.review_revision == revision and not fresh.source_data.get("plan_owners")
+    return fresh.assigned_review and fresh.review_revision == revision
 
 
 def confirm_issue_publication(task: Task, fresh: Observation, policy: Policy) -> None:

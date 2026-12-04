@@ -128,9 +128,7 @@ class WorkspacePool:
                 if occupied >= self.limit:
                     raise ValueError("No free clean workspace slot")
             name = task.ref.kind.value + "-" + task.ref.key
-            if task.ref.kind == TaskKind.MEMBER:
-                name += f"-{task.attempt.role}-{task.generation}"
-            elif task.ref.kind == TaskKind.REVIEW:
+            if task.ref.kind == TaskKind.REVIEW:
                 name += f"-{task.generation}"
             directory = self.root / name
             if directory.is_symlink() or directory.exists() and (not directory.is_dir() or not row and any(directory.iterdir())):
@@ -229,7 +227,7 @@ class WorkerExecution:
             actions["stop"] = task.attempt.id
         if task.cleanup_due and task.cleanup_due != before.cleanup_due:
             actions["release_workspace"] = task.cleanup_due
-        if task.ref.kind in {TaskKind.REVIEW, TaskKind.MEMBER} and not before.stopped and task.stopped and task.attempt.workspace:
+        if task.ref.kind == TaskKind.REVIEW and not before.stopped and task.stopped and task.attempt.workspace:
             actions["return_execution_workspace"] = task.attempt.owner
         if (task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command")
                 and task.merge_cleanup == "queued" and before.merge_cleanup != "queued"):
@@ -323,15 +321,6 @@ class WorkerExecution:
     def _prompt(self, task):
         obs = task.observation
         issue = prompt_issue(task)
-        if task.ref.kind == TaskKind.MEMBER:
-            facts = obs.source_data["plan"]
-            role = task.attempt.role
-            instructions = (facts["policy"].get("role_instructions") or {})
-            if isinstance(instructions, dict):
-                instructions = instructions.get(role, "")
-            return (f"Act only as this plan member's {role}. Read task_context for the fixed inputs, "
-                    "scope, prior findings and allowed checks. Use the bound role tools to submit your result.\n"
-                    + str(instructions) + "\n" + canonical(facts["scope"]))
         if task.ref.kind == TaskKind.REVIEW:
             return (self.instructions + "\n\nReview only this native change request. Fixed input:\n" +
                     canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
@@ -385,8 +374,6 @@ class WorkerExecution:
         if not isinstance(body, str) or not body.strip():
             raise ValueError("Publication requires a body")
         key = digest([task.attempt.id, kind, body])
-        if task.ref.kind == TaskKind.MEMBER and task.publication and task.publication["key"] != key:
-            raise ValueError("This member generation already has a committed publication awaiting reconciliation")
         event_id = "publish:" + key
         self.event(task, EventKind.PUBLICATION, {"key": key, "kind": kind, "body": body, **extra}, ident=event_id)
         async with asyncio.timeout(60):
@@ -474,9 +461,6 @@ class WorkerExecution:
             if current.attempt.submitted:
                 raise ValueError("This execution already submitted its result")
             return await self._finish_review(current, args)
-        if task.ref.kind == TaskKind.MEMBER:
-            from symphony.plan_worker import execute
-            return await execute(self, current, name, args, observed)
         if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
             if review and str(args.get("method", "")).strip().upper() != "GET":
                 raise ValueError("Review writes must use the fixed-revision publication callback")
@@ -608,13 +592,9 @@ class WorkerExecution:
                             and previous.get("agreement_version", "") == task.attempt.agreement_version
                             and self.binding.adapter.can_resume(previous, cwd))
             native = self._transport(task, cwd, previous if reusable else {})
-            developer = task.ref.kind == TaskKind.MEMBER and task.attempt.role == "developer"
-            needs_checkout = (task.ref.kind == TaskKind.WORK
-                              and (not task.agreement or task.agreement.type != "research")) or (
-                                  developer and any(artifact["kind"] in {"mr", "pr"} for artifact
-                                                    in current.observation.source_data["plan"]["scope"]["deliverables"]))
-            runs_hooks = task.ref.kind == TaskKind.WORK or needs_checkout
-            goal = bool(self.raw.get("agent", {}).get("goal_mode") and (task.ref.kind == TaskKind.WORK or developer))
+            runs_hooks = task.ref.kind == TaskKind.WORK
+            needs_checkout = runs_hooks and (not task.agreement or task.agreement.type != "research")
+            goal = bool(runs_hooks and self.raw.get("agent", {}).get("goal_mode"))
             self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
             workspace_owned = True
             self.event(task, EventKind.ALLOCATING, {"workspace": native.native_cwd, "goal": goal})
@@ -635,18 +615,12 @@ class WorkerExecution:
                 if needs_checkout and (self.raw.get("hooks") or {}).get("before_run") and not await self._valid_checkout(cwd):
                     self.pool.set_prepared(task, False)
                     raise ProtocolError("before_run left no valid Git checkout")
-            if task.ref.kind == TaskKind.MEMBER:
-                from symphony.plan_worker import materialize_inputs
-                await materialize_inputs(self, task, cwd)
             if stop_signal.is_set():
                 return
             native.tools.extend(getattr(self.platform, "agent_tools", []))
             if task.ref.kind == TaskKind.REVIEW:
                 native.tools.append({"name": "review_context", "description": "Read the native fixed revision and changed files.",
                                      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}})
-            if task.ref.kind == TaskKind.MEMBER:
-                from symphony.plan_worker import tools_for
-                native.tools = tools_for(task.attempt.role)
             await native.connect()
             self._save(task, stage="allocation_intent", pid=native.pid)
             await native.bind(previous.get("thread", "") if reusable else "")

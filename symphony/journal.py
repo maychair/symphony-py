@@ -110,6 +110,7 @@ class Journal:
     def ready_tasks(self, platform: str) -> list[Task]:
         rows = self.lookup(
             "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
+            "AND json_extract(t.body,'$.ref.kind') IN ('work','review') "
             "ORDER BY (SELECT min(h.at) FROM history h WHERE h.task=t.key AND h.version > coalesce("
             "(SELECT max(p.version) FROM history p WHERE p.task=t.key AND json_extract(p.body,'$.phase')!='ready'),0)), t.key",
             (platform,))
@@ -142,7 +143,7 @@ class Journal:
             db.execute("UPDATE inbox SET consumed=1 WHERE seq=?", (row["seq"],))
             scope = event.task.source.platform_id
             if event.kind == EventKind.CLAIM:
-                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1", (scope,)).fetchone()[0]
+                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1 AND json_extract(body,'$.ref.kind') IN ('work','review')", (scope,)).fetchone()[0]
                 if active >= capacity(scope):
                     return True
             transition = decide(before, event)
@@ -161,8 +162,8 @@ class Journal:
         with self.transaction() as db:
             row = db.execute(
                 "SELECT * FROM outbox o WHERE status IN ('pending','uncertain') AND due<=? "
-                "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') IN ('@execution','@plans') "
-                "OR json_extract(body,'$.name') IN ('publish_artifact','close','close_plan','publish_manifest')) "
+                "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') = '@execution' "
+                "OR json_extract(body,'$.name') IN ('publish_artifact','close')) "
                 "AND NOT EXISTS (SELECT 1 FROM outbox busy WHERE busy.task=o.task AND busy.status='sending') "
                 "ORDER BY due,seq LIMIT 1",
                 (now, draining),

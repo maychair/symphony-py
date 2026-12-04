@@ -50,7 +50,7 @@ make check
 
 - 启用上述 Ruff 子集后，生产、测试与构建钩子的扫描无违规。原有两处 Any 参数改为 object；为部署插件的唯一动态导入保留了一个定点 TID251 例外，其他调用点仍受检查。
 - 已分析但未启用的规则有真实存量。例如 Ruff 的 C901 默认复杂度阈值在生产命中 39 处、测试命中 2 处，PLR0912 分支阈值在生产命中 32 处。wemake 的全局赋值、继承数量、嵌套函数等规则还会命中声明表、枚举和合法回调。它们作为评审样本，未将历史范围一律认定为缺陷。[分组统计与计数定义](python-feature-inventory.md) · [四种工具的语义、版本和冲突实测](python-subset-tools.md)
-- 对 lifecycle、plan、runtime 额外试跑 Pyright standard，分别报告 13、17、31 条诊断，包含可空值访问及参数类型等。此次未改写这些运行路径，也未屏蔽诊断；新代码若写在这三个文件里，同样不属于本轮必过的类型扫描范围。仍需通过源码和依赖检查。
+- 对 lifecycle 和 runtime 额外试跑 Pyright standard，历史记录分别报告 13 和 31 条诊断，包含可空值访问及参数类型等。此次未改写这些运行路径，也未屏蔽诊断；新代码若写在这两个文件里，同样不属于本轮必过的类型扫描范围。仍需通过源码和依赖检查。
 - `make check-static` 验证合法项目；`make check` 再运行 pytest。针对子集的样例逐项检查实际 Ruff 规则号，另验证 Pyright 会拒绝不匹配的回调返回类型，以及 Import Linter 会报告违规导入链。单独回放用 `uv run --locked pytest -q tests/test_python_subset.py`。
 
 子集规则首次落地时（`bbb002f`），本地 Python 3.12 和 3.13 的完整检查均通过，含 147 项原有测试和 20 项子集用例。

@@ -64,7 +64,7 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Task transitions consume domain facts"
 type = "forbidden"
-source_modules = ["symphony.domain", "symphony.plan", "symphony.lifecycle"]
+source_modules = ["symphony.domain", "symphony.lifecycle"]
 forbidden_modules = [
     "symphony.platform", "symphony.tracker", "symphony.runtime", "symphony.journal",
     "symphony.execution", "symphony.execution_adapter",

@@ -33,7 +33,6 @@ flowchart LR
 |---|---|
 | 哪个平台、哪类对象、哪次执行？ | [domain.py](../symphony/domain.py) 的 `SourceRef`、`TaskRef` 和 `Attempt`。工作任务、审查、父计划、计划成员共享事件模型。 |
 | 为什么在等待？ | [lifecycle.py](../symphony/lifecycle.py) 根据约定、限制、待答问题、执行和交付证据计算阶段。查看阶段时一并查看这些字段。 |
-| 跨仓任务受什么依赖约束？ | [plan.py](../symphony/plan.py) 描述依赖、输入和返工范围，[plan_native.py](../symphony/plan_native.py) 对接平台事实。 |
 | 平台上实际发生了什么？ | [tracker/](../symphony/tracker/) 读取原生对象和操作凭证。任务快照、消费顺序及待执行动作由 [journal.py](../symphony/journal.py) 保存。 |
 
 任务的 `Phase` 由事件更新后的事实计算。待启动、可领取和执行中分别对应 `PENDING`、`READY`、`RUNNING`。等待负责人、外部条件或验收分别对应 `WAITING_INPUT`、`WAITING_CONDITION`、`AWAITING_ACCEPTANCE`。收尾使用 `FINALIZING`，完成、失败和取消分别使用 `COMPLETED`、`FAILED`、`CANCELLED`。这些阶段没有固定的遍历顺序。排查任务为何没有再次派工时，还要查看当前执行的停止凭证。[阶段定义](../symphony/domain.py) · [事件处理](../symphony/lifecycle.py)

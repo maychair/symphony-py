@@ -5,7 +5,6 @@ from symphony.domain import (
     Attempt, Decision, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
-from symphony.plan import plan_phase
 
 
 def _hold(task: Task, key: str, kind: str, source: str, at: int, message: str = "",
@@ -116,7 +115,6 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
 
 def _clear_incident(task: Task) -> None:
     task.incident = task.last_error = ""
-    task.incident_epoch = None
     task.failures = task.retry_at = 0
 
 
@@ -129,22 +127,7 @@ def _billable(task: Task) -> bool:
         return False
     if task.retry_at > task.clock_at:
         return True
-    if task.ref.kind == TaskKind.MEMBER and task.observation:
-        facts = task.observation.source_data.get("plan", {})
-        publication = task.observation.source_data.get("publication_operation") or {}
-        return bool(publication.get("status") == "pending" or (
-            facts.get("role") and task.attempt and task.attempt.submitted
-            and task.attempt.input_version == facts.get("binding_sha")))
     return False
-
-
-def _recover_member(task: Task, facts: dict) -> None:
-    if not task.stopped or not task.incident or facts.get("gap") or facts.get("holds"):
-        return
-    released = task.incident in facts.get("released_incidents", [])
-    reworked = facts.get("epoch") and task.incident_epoch is not None and facts["epoch"] != task.incident_epoch
-    if released or reworked:
-        _clear_incident(task)
 
 
 def _issue_observed(task: Task, obs: Observation, old: Observation | None, policy: Policy, at: int) -> None:
@@ -338,11 +321,6 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
         if not task.stopped:
             return Phase.FINALIZING
         return Phase.CANCELLED if task.started else Phase.PENDING
-    owners = obs.source_data.get("plan_owners", [])
-    if owners:
-        if not task.stopped:
-            return Phase.FINALIZING
-        return Phase.WAITING_INPUT if len(owners) != 1 or owners[0].startswith("unconfirmed:") else Phase.WAITING_CONDITION
     if task.incident or task.last_error:
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     result = task.review_result
@@ -370,6 +348,8 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
 def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None:
     if event.task != before.ref:
         raise ValueError("event belongs to another task")
+    if before.ref.kind.retired:
+        return None
     task = before.model_copy(deep=True)
     task.budget_ms = task.budget_ms or policy.budget_ms
     at = event.at
@@ -386,14 +366,6 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                 and obs.source_data.get("merge_cleanup_enabled") is True
                 and (old and old.native_state != "merged" or obs.source_data.get("merge_cleanup_scan") is True)):
             task.merge_cleanup = "pending"
-        if task.ref.kind == TaskKind.MEMBER:
-            facts = obs.source_data.get("plan") or {}
-            if not task.started:
-                task.budget_ms = facts.get("budget_ms") or task.budget_ms
-            prior = old.source_data.get("plan", {}) if old else {}
-            if task.incident and task.incident_epoch is None:
-                task.incident_epoch = prior.get("epoch", "")
-            _recover_member(task, facts)
         if task.ref.kind == TaskKind.WORK:
             _issue_observed(task, obs, old, policy, at)
     elif event.kind == EventKind.COMMENT_JUDGED:
@@ -411,9 +383,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
                                input_version=event.source_version, role=task.ref.kind.value,
                                backend=policy.backend, host=data.get("host", "local"))
-        if task.ref.kind == TaskKind.MEMBER:
-            task.attempt.role = task.observation.source_data["plan"]["role"]
-        elif task.ref.kind == TaskKind.REVIEW:
+        if task.ref.kind == TaskKind.REVIEW:
             task.attempt.review_inputs = dict(task.observation.review_inputs)
         elif task.ref.kind == TaskKind.WORK and task.agreement:
             task.attempt.agreement_version = digest(task.agreement)
@@ -482,28 +452,16 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             attempt.stop_evidence = event.evidence
             if attempt.error:
                 task.failures += 1
-                retries = 1
-                if task.ref.kind == TaskKind.MEMBER:
-                    retries = (task.observation.source_data.get("plan", {}).get("policy") or {}).get("max_retries", 0)
-                if task.ref.kind == TaskKind.REVIEW or task.failures > retries or not data.get("transient"):
+                if task.ref.kind == TaskKind.REVIEW or task.failures > 1 or not data.get("transient"):
                     task.incident = f"execution_failed@{at}"
                 else:
                     task.retry_at = at + policy.retry_backoff_ms
-            elif (task.ref.kind == TaskKind.MEMBER and not attempt.submitted and not task.publication
-                  and before.phase == Phase.RUNNING and not data.get("scheduled_stop")):
-                task.last_error = "Member execution stopped without submitting its bound work"
-                task.incident = f"missing_handoff@{at}"
             elif (task.ref.kind == TaskKind.WORK and attempt.submitted is None and not task.question and not task.manifest and before.phase == Phase.RUNNING
                   and not data.get("scheduled_stop")):
                 task.last_error = "Execution stopped without a handoff or delivery"
                 task.incident = f"missing_handoff@{at}"
             if task.ref.kind == TaskKind.WORK and policy.versioned and task.observation:
                 _issue_observed(task, task.observation, task.observation, policy, at)
-        if task.ref.kind == TaskKind.MEMBER and task.incident and task.observation:
-            facts = task.observation.source_data.get("plan", {})
-            if task.incident_epoch is None:
-                task.incident_epoch = facts.get("epoch", "")
-            _recover_member(task, facts)
     if at < task.clock_at and event.kind == EventKind.CLOCK:
         _hold(task, "clock", "decision", "clock", task.clock_at * 1000, "Clock moved backwards")
     if _billable(before):
@@ -515,10 +473,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         if (task.merge_cleanup == "pending" and task.stopped
                 and task.observation and task.observation.native_state == "merged"):
             task.merge_cleanup = "queued"
-    elif task.ref.kind == TaskKind.WORK:
-        task.phase = _issue_phase(task, policy, at)
     else:
-        task.phase = plan_phase(task)
+        task.phase = _issue_phase(task, policy, at)
     task.charging = _billable(task)
     changed = [name for name in type(task).model_fields if name not in {"version", "clock_at"}
                and getattr(before, name) != getattr(task, name)]

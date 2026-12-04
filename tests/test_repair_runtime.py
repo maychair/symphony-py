@@ -177,7 +177,7 @@ def test_legacy_omp_counters_stay_bound_to_attempt_after_resave(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", [TaskKind.WORK, TaskKind.REVIEW, TaskKind.MEMBER])
+@pytest.mark.parametrize("kind", [TaskKind.WORK, TaskKind.REVIEW])
 async def test_native_publication_recovers_without_reposting_after_lost_receipt(tmp_path, kind):
     platform = GitLabPlatform(
         "repo", "20", Policy(versioned=False, review_enabled=True),
@@ -189,8 +189,7 @@ async def test_native_publication_recovers_without_reposting_after_lost_receipt(
     task_ref = TaskRef(source=ref, kind=kind)
     marker = "<!-- pinned review -->"
     body = "An artifact" + ("\n\n" + marker if kind == TaskKind.REVIEW else "")
-    observation = Observation(source=ref, assigned_review=True, review_marker=marker, review_revision="input",
-                              source_data={"plan": {"binding_sha": "input", "policy": {"engine_actor": "7"}}})
+    observation = Observation(source=ref, assigned_review=True, review_marker=marker, review_revision="input")
     task = Task(ref=task_ref, observation=observation, phase=Phase.RUNNING, attempt=attempt("owner"),
                 publication={"key": "artifact", "kind": "report", "body": body}, started=True, version=1)
     notes = []

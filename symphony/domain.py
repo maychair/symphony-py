@@ -52,6 +52,10 @@ class TaskKind(StrEnum):
     PLAN = "plan"
     MEMBER = "member"
 
+    @property
+    def retired(self) -> bool:
+        return self in {TaskKind.PLAN, TaskKind.MEMBER}
+
 
 class TaskRef(Record):
     model_config = ConfigDict(frozen=True, extra="forbid")

@@ -18,7 +18,7 @@ from symphony.domain import (
 from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.logging_ import get_logger
-from symphony.platform import Registry, TaskPlatform, invocation, now_ms
+from symphony.platform import Registry, TaskPlatform, now_ms
 
 log = get_logger(__name__)
 
@@ -58,7 +58,6 @@ class Runtime:
         self.admissions: dict[str, asyncio.Task] = {}
         self.wake = asyncio.Event()
         self.stop = asyncio.Event()
-        self.plans = None
 
     def register_platform(self, platform: TaskPlatform, slots: int, executor: Execution,
                           *, state_slots: dict[str, int] | None = None) -> None:
@@ -83,14 +82,7 @@ class Runtime:
         if self.shadow:
             return []
         owner = change.after.ref.source.platform_id
-        calls = self.registry.actions(change) + self.executors[owner].actions(change)
-        if self.plans and change.after.ref.kind in {TaskKind.PLAN, TaskKind.MEMBER} and "observation" in change.changed:
-            facts = change.after.observation.source_data.get("plan") or {}
-            old = change.before.observation
-            prior = old.source_data.get("plan", {}) if old else {}
-            if (facts.get("peers") or prior.get("peers")) and prior != facts:
-                calls.append(invocation(change, "@plans", "refresh_plan_peers", change.after.ref.key))
-        return calls
+        return self.registry.actions(change) + self.executors[owner].actions(change)
 
     async def accept(self, platform: TaskPlatform, events: Sequence[TaskEvent], cursor: dict | None):
         for event in events:
@@ -115,11 +107,6 @@ class Runtime:
                         for ref in refs if merged and ref.kind == platform.change_kind
                         and platform.enable_merge_cleanup and platform.wants(ref)]
         self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery, events=merge_events)
-        if self.plans:
-            for ref in refs:
-                for peer in self.plans.peers(ref) - {ref}:
-                    peer_id = digest([owner, delivery, ref.model_dump(), peer.model_dump()]) if delivery else ""
-                    self.journal.notify(peer.platform_id, [peer], peer_id)
         self.wake.set()
 
     async def _listen(self, platform: TaskPlatform) -> None:
@@ -145,6 +132,8 @@ class Runtime:
 
     def schedule(self, at: int) -> None:
         for task in self.journal.list_tasks():
+            if task.ref.kind.retired:
+                continue
             if task.ref.source.platform_id not in self.registry.platforms:
                 raise ValueError("Journal contains an unregistered platform")
             if not task.observation or self.health[task.ref.source.platform_id].get("identity"):
@@ -198,7 +187,7 @@ class Runtime:
         for task in self.journal.ready_tasks(scope):
             if self.draining or self.stop.is_set() or self.health[scope].get("identity"):
                 return
-            active = [t for t in self.journal.list_tasks(scope) if not t.stopped]
+            active = [t for t in self.journal.list_tasks(scope) if not t.stopped and not t.ref.kind.retired]
             if len(active) >= self.capacity[scope]:
                 return
             if self._eligible_host(platform, task, active) is None:
@@ -226,7 +215,7 @@ class Runtime:
             if (not any(e.task == task.ref for e in events) or current.phase != Phase.READY or not current.stopped
                     or self.draining or self.stop.is_set()):
                 continue
-            active = [t for t in self.journal.list_tasks(scope) if not t.stopped]
+            active = [t for t in self.journal.list_tasks(scope) if not t.stopped and not t.ref.kind.retired]
             host = self._eligible_host(platform, current, active)
             if host is None:
                 continue
@@ -235,8 +224,6 @@ class Runtime:
             revision = digest(current.observation)
             if current.ref.kind == TaskKind.REVIEW:
                 revision = current.observation.review_revision
-            elif current.ref.kind == TaskKind.MEMBER:
-                revision = current.observation.source_data["plan"]["binding_sha"]
             self.internal(TaskEvent(task=current.ref, kind=EventKind.CLAIM, at=now_ms(), id="claim:" + owner,
                                     source_version=revision, owner=owner, attempt_id=owner,
                                     data={"version": current.version, "host": host}))
@@ -268,37 +255,26 @@ class Runtime:
         if call.handler == "@judge":
             self.journal.skip_call(call, "Comment Judge was removed")
             return
-        if call.handler == "@plans" and call.name == "refresh_plan_peers":
-            old = call.transition.before.observation
-            previous = old.source_data.get("plan", {}).get("peers", []) if old else []
-            targets = [*previous, *task.observation.source_data["plan"].get("peers", [])]
-            for ref in dict.fromkeys(SourceRef.model_validate(t) for t in targets):
-                self.registry.platforms[ref.platform_id].check_scope(ref)
-                self.journal.notify(ref.platform_id, [ref], digest([call.id, ref.model_dump()]))
-            self.journal.finish_call(call, Receipt(native_ref="journal:" + call.id, version=str(task.version)))
+        if task.ref.kind.retired or call.handler == "@plans":
+            self.journal.skip_call(call, "Cross-repository plans were removed")
             return
         current = self.journal.get(task.ref)
         if current is None:
             raise RuntimeError("Committed callback has no task")
         executor = call.handler == "@execution"
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
-        member_publication = task.ref.kind == TaskKind.MEMBER and call.name == "publish_artifact"
         sending = uncertain
         try:
             read = await handler.readback(call)
             if read.status == "matched" and read.receipt:
                 receipt = read.receipt
-            elif not (uncertain and member_publication) and self._obsolete(call, current):
+            elif self._obsolete(call, current):
                 self.journal.skip_call(call, "superseded by a confirmed task version")
-                if member_publication:
-                    self.notify(task.ref.source.platform_id, [task.ref.source])
                 return
             elif read.status != "absent" or uncertain and (
-                    member_publication or self.draining and not (executor and call.name in {"start", "stop"}) or
-                    call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW
-                    or task.ref.kind in {TaskKind.MEMBER, TaskKind.PLAN} and not executor):
-                reason = "awaiting native publication readback" if uncertain and member_publication else "awaiting native readback"
-                self.journal.defer_call(call, reason, now_ms() + 5000, uncertain=True)
+                    self.draining and not (executor and call.name in {"start", "stop"}) or
+                    call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW):
+                self.journal.defer_call(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
                 return
             else:
                 sending = True
@@ -308,8 +284,7 @@ class Runtime:
                               at=now_ms(), evidence=receipt.native_ref,
                               data={**receipt.data, "action": call.name})
             self.journal.finish_call(call, receipt, event)
-            if not executor and call.name in {"close", "publish_artifact", "request_input", "publish_candidate", "sync_status",
-                                              "publish_manifest", "close_plan", "reopen_member"}:
+            if not executor and call.name in {"close", "publish_artifact", "request_input", "publish_candidate", "sync_status"}:
                 self.notify(task.ref.source.platform_id, [task.ref.source])
             self.wake.set()
         except Exception as error:
@@ -317,8 +292,6 @@ class Runtime:
                       operation=call.id, callback=call.name, error=str(error))
             retry_at = max(getattr(error, "retry_at", 0), now_ms() + 3000)
             self.journal.defer_call(call, str(error), retry_at, uncertain=sending)
-            if sending and not uncertain and member_publication:
-                self.notify(task.ref.source.platform_id, [task.ref.source])
 
     async def _effects(self) -> None:
         while not self.stop.is_set():
@@ -339,9 +312,6 @@ class Runtime:
                 for scope in sorted(self.registry.scopes):
                     ownership.enter_context(own_journal(directory / digest(scope)))
             self.journal.recover()
-            if self.plans:
-                for ref in self.plans.sources():
-                    self.notify(ref.platform_id, [ref])
             async with asyncio.TaskGroup() as group:
                 jobs = []
                 for platform in self.registry.platforms.values():
@@ -349,7 +319,7 @@ class Runtime:
                         self.journal, self.health[platform.platform_id], self.stop, self.wake))))
                 if not self.shadow:
                     for task in self.journal.list_tasks():
-                        if not task.stopped:
+                        if not task.ref.kind.retired and not task.stopped:
                             await self.executors[task.ref.source.platform_id].recover(task)
                     jobs.extend(group.create_task(self._effects()) for _ in range(max(1, len(self.registry.platforms))))
                 last_tick = 0
