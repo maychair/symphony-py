@@ -87,6 +87,8 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 由服务管理员在仓库外创建 JSON 文件，将其绝对路径设为服务环境变量 `SYMPHONY_EXECUTION_CONFIG`。单仓和多仓服务均在启动和预检时读取它。移除工作流中的 `agent.backend`，将命令、模型和审查模型迁入适配器的 `options`。更换适配器前暂停派工并等待现有执行停止，再重启服务。
 
+内置执行适配器为 `symphony.transports:CodexAdapter` 和 `symphony.cursor_native:CursorAdapter`。从 OMP 升级时，先在旧部署停止现有执行，再切换适配器。保留原状态目录以读取既有 OMP 执行历史。
+
 以下是配置结构示例。将模块和类替换为服务 Python 环境中已安装的实现。
 
 ```json
