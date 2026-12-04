@@ -105,20 +105,6 @@ async def test_direct_webhook_authenticates_and_deduplicates(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_retired_workspace_host_is_marked_for_manual_migration(tmp_path):
-    runtime, platform = scheduler(tmp_path)
-    prior = attempt("retained-remote", host="worker-old", stopped=True)
-    retired = seed(runtime, issue(platform, key="1"), previous=prior)
-    runnable = seed(runtime, issue(platform, key="2"))
-
-    await runtime._admit(platform.platform_id)
-
-    task = runtime.journal.get(retired)
-    assert task.attempt == prior and task.phase == Phase.READY
-    assert runtime.journal.get(runnable).attempt.host == "local"
-
-
-@pytest.mark.asyncio
 async def test_admission_checks_the_fresh_state_against_its_limit(tmp_path):
     runtime, platform = scheduler(tmp_path, state_slots={"TOdO": 1})
     active_obs = issue(platform, key="1", state="todo")

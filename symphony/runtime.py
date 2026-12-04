@@ -139,15 +139,10 @@ class Runtime:
             scope = task.ref.source.platform_id
             if (task.phase == Phase.READY and task.stopped and not self.shadow and not self.draining
                     and self.capacity[scope] > 0 and scope not in self.admissions
-                    and not self._remote_workspace(task)
                     and self.health[scope].get("admission_retry_at", 0) <= at):
                 job = asyncio.create_task(self._admit(scope))
                 self.admissions[scope] = job
                 job.add_done_callback(lambda _, k=scope: self.admissions.pop(k, None))
-
-    @staticmethod
-    def _remote_workspace(task: Task) -> bool:
-        return bool(task.ref.kind == TaskKind.WORK and task.attempt and task.attempt.host != "local")
 
     @staticmethod
     def _worker_state(task):
@@ -159,7 +154,7 @@ class Runtime:
     def _eligible_host(self, platform, task, active):
         scope = platform.platform_id
         policy = platform.policy
-        if len(active) >= self.capacity[scope] or self._remote_workspace(task):
+        if len(active) >= self.capacity[scope]:
             return None
         state = self._worker_state(task)
         limit = self.state_slots[scope].get(state) if state else None

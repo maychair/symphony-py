@@ -556,7 +556,7 @@ class WorkerExecution:
         jobs = []
         ident = task.attempt.id
         if task.attempt.host != "local":
-            self._uncertain(task, "Migrate the remote workspace before resuming")
+            self._uncertain(task, "Cannot start a recorded nonlocal execution")
             return
         try:
             previous = self._previous(task)
@@ -680,7 +680,7 @@ class WorkerExecution:
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
             return
         if task.attempt.host != "local":
-            reason = "Confirm the remote execution stopped before migrating its workspace"
+            reason = "Cannot verify a remote execution stop locally"
         elif stage == "stopped" or "stop" in record:
             reason = missing_stop
         elif stage == "uncertain":

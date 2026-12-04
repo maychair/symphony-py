@@ -357,7 +357,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.publication = None
         task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
                                input_version=event.source_version, role=task.ref.kind.value,
-                               backend=policy.backend, host=data.get("host", "local"))
+                               backend=policy.backend, host="local")
         if task.ref.kind == TaskKind.REVIEW:
             task.attempt.review_inputs = dict(task.observation.review_inputs)
         elif task.ref.kind == TaskKind.WORK and task.agreement:
