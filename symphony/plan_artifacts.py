@@ -42,31 +42,35 @@ def git(directory, *cmd, binary=False):
     return res.stdout if binary else res.stdout.decode().strip()
 
 
-def verify_retained(root, identity, artifact):
-    directory = root_for(root, identity, artifact["version"])
+def retained_artifact(root, producer, version, *, report=None):
+    directory = retained_directory(root, producer, version)
     require(not directory.is_symlink(), "Unexpected artifact symlink")
-    if artifact["kind"] == "report":
-        path = directory / "report.md"
-        require(path.is_file() and not path.is_symlink() and sha(path.read_bytes()) == artifact["version"],
-                "Retained report content changed")
-    else:
-        repository = directory / "source.git"
-        require(repository.is_dir() and not repository.is_symlink()
-                and git(repository, "cat-file", "-t", artifact["version"]) == "commit", "Retained Git revision unavailable")
-    return directory
+    path = directory / "report.md"
+    if report is None:
+        report = path.is_file() and not path.is_symlink()
+    if report:
+        require(path.is_file() and not path.is_symlink(), "Retained report content changed")
+        body = path.read_bytes()
+        require(sha(body) == version, "Retained report content changed")
+        return path, body
+    repository = directory / "source.git"
+    require(repository.is_dir() and not repository.is_symlink() and git(repository, "cat-file", "-t", version) == "commit",
+            "Retained Git revision unavailable")
+    return repository, None
+
+
+def verify_retained(root, identity, artifact):
+    path, _ = retained_artifact(root, digest(identity), artifact["version"], report=artifact["kind"] == "report")
+    return path.parent
 
 
 async def native_clone(platform, dest):
-    cli = platform.api.cli
-    if platform.provider == "gitlab":
-        args = [cli, "repo", "clone", platform.web_base + ".git", str(dest), "--", "--mirror"]
-    else:
-        args = [cli, "repo", "clone", platform.host + "/" + platform.slug, str(dest), "--", "--mirror"]
-    proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL,
-                                               stderr=asyncio.subprocess.DEVNULL, env=platform.api.env)
+    remote = platform.web_base + ".git" if platform.provider == "gitlab" else platform.host + "/" + platform.slug
+    proc = await asyncio.create_subprocess_exec(platform.api.cli, "repo", "clone", remote, str(dest), "--", "--mirror",
+                                               stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                                               env=platform.api.env)
     async with child_deadline(proc, 120):
-        rc = await proc.wait()
-    require(rc == 0, "Native repository clone failed")
+        require(await proc.wait() == 0, "Native repository clone failed")
 
 
 async def retain_commit(directory, platform, version):
@@ -99,7 +103,7 @@ async def retain(root, platform, identity, declared, argument):
                 stream.write(body.encode())
                 stream.flush()
                 os.fsync(stream.fileno())
-        record = dict(id=ident, kind=kind, version=version, source=digest([identity, ident, version]), body=body)
+        details = {"body": body}
     else:
         require(kind in {"pr", "mr"} and kind == platform.change_kind, "Unsupported native artifact type")
         url, version = argument.get("url", ""), argument.get("version", "")
@@ -107,10 +111,9 @@ async def retain(root, platform, identity, declared, argument):
         require(number, "Change request is outside the owning repository")
         obj = await platform.object(platform.source(kind, number))
         require(obj["head"] == version and obj["target"] == declared["target_branch"], "Change request inputs changed")
-        directory = root_for(root, identity, version)
-        await retain_commit(directory, platform, version)
-        record = dict(id=ident, kind=kind, version=version, source=digest([identity, ident, version]),
-                      url=url, target_branch=declared["target_branch"])
+        await retain_commit(root_for(root, identity, version), platform, version)
+        details = {"url": url, "target_branch": declared["target_branch"]}
+    record = dict(id=ident, kind=kind, version=version, source=digest([identity, ident, version]), **details)
     verify_retained(root, identity, record)
     return record
 
@@ -150,17 +153,8 @@ def materialize_check_inputs(root, directory, dependencies, binding, generation)
     packages = []
     directory.mkdir()
     for dep in dependencies:
-        retained = retained_directory(root, dep["producer"], dep["version"])
-        require(not retained.is_symlink(), "Unexpected artifact symlink")
-        report, repository = retained / "report.md", retained / "source.git"
-        if report.is_file() and not report.is_symlink():
-            body = report.read_bytes()
-            require(sha(body) == dep["version"], "Retained report content changed")
-            entries = [("report.md", "100644", body)]
-        else:
-            require(repository.is_dir() and not repository.is_symlink()
-                    and git(repository, "cat-file", "-t", dep["version"]) == "commit", "Retained Git revision unavailable")
-            entries = tracked_files(repository, dep["version"])
+        artifact, body = retained_artifact(root, dep["producer"], dep["version"])
+        entries = [("report.md", "100644", body)] if body is not None else tracked_files(artifact, dep["version"])
         package = digest(dep)
         dest = directory / package
         dest.mkdir()

@@ -28,10 +28,8 @@ async def materialize_inputs(worker, task, cwd, native):
     facts = task.observation.source_data["plan"]
     manager = worker.runtime.plans
     sources = {}
-    for repo in worker.runtime.registry.platforms:
-        for saved in worker.runtime.journal.list_tasks(repo):
-            if saved.ref.kind.value != "member" or not saved.observation:
-                continue
+    for saved in worker.runtime.journal.list_tasks():
+        if saved.ref.source.platform_id in worker.runtime.registry.platforms and saved.ref.kind.value == "member" and saved.observation:
             info = saved.observation.source_data.get("plan") or {}
             if info.get("work"):
                 sources[work(info["work"])] = info
@@ -100,8 +98,7 @@ async def execute(worker, task, name, args):
     if name == "task_context":
         return member_context(facts, journal)
     if name == "task_check":
-        result = await run_check(root, current, facts, args["id"], current.attempt.workspace, journal)
-        return result
+        return await run_check(root, current, facts, args["id"], current.attempt.workspace, journal)
     if name == "task_candidate":
         decl = {d["id"]: d for d in facts["scope"]["deliverables"]}
         items = args.get("artifacts")
