@@ -27,11 +27,20 @@ SPECS = [
 ]
 
 
-class JsonProcess:
-    def __init__(self, argv, cwd, env, timeout=30):
-        self.argv, self.cwd, self.env, self.timeout = argv, cwd, env, timeout
-        self.native_cwd = str(cwd)
+class CodexNative:
+    def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
+        args = shlex.split(config["command"])
+        if host != "local":
+            remote_cwd = remote_cwd or str(cwd)
+            command = "cd -- " + shlex.quote(remote_cwd) + " && exec " + shlex.join(args)
+            args = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
+        self.argv, self.cwd, self.env = args, cwd, env
+        self.timeout = config.get("read_timeout_ms", 30000) / 1000
         self.goal = False
+        self.native_cwd = remote_cwd or str(cwd)
+        self.config, self.model, self.effort = config, model, effort
+        self.thread = self.turn = ""
+        self.allocated = False
         self.proc = None
         self.reader = None
         self.pending = {}
@@ -88,16 +97,6 @@ class JsonProcess:
         self.proc.stdin.write((canonical(frame) + "\n").encode())
         await self.proc.stdin.drain()
 
-    async def exchange(self, frame):
-        self.counter += 1
-        ident = "symphony-" + str(self.counter)
-        self.pending[ident] = asyncio.get_running_loop().create_future()
-        try:
-            await self.send({**frame, "id": ident})
-            return await asyncio.wait_for(self.pending[ident], self.timeout)
-        finally:
-            self.pending.pop(ident, None)
-
     async def end(self):
         if self.proc and self.proc.returncode is None:
             self.proc.stdin.close()
@@ -113,22 +112,15 @@ class JsonProcess:
         if self.reader:
             await asyncio.gather(self.reader, self.stderr_reader, return_exceptions=True)
 
-
-class CodexNative(JsonProcess):
-    def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
-        args = shlex.split(config["command"])
-        if host != "local":
-            remote_cwd = remote_cwd or str(cwd)
-            command = "cd -- " + shlex.quote(remote_cwd) + " && exec " + shlex.join(args)
-            args = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
-        super().__init__(args, cwd, env, config.get("read_timeout_ms", 30000) / 1000)
-        self.native_cwd = remote_cwd or str(cwd)
-        self.config, self.model, self.effort = config, model, effort
-        self.thread = self.turn = ""
-        self.allocated = False
-
     async def rpc(self, method, params):
-        frame = await self.exchange({"method": method, "params": params})
+        self.counter += 1
+        ident = "symphony-" + str(self.counter)
+        pending = self.pending[ident] = asyncio.get_running_loop().create_future()
+        try:
+            await self.send({"method": method, "params": params, "id": ident})
+            frame = await asyncio.wait_for(pending, self.timeout)
+        finally:
+            self.pending.pop(ident, None)
         if "error" in frame:
             err = frame["error"]
             raise ProtocolError(f"{method}: {err.get('message', err.get('code', 'failed'))}")
