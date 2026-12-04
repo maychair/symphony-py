@@ -2,6 +2,7 @@ import ctypes
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -9,6 +10,7 @@ import pytest_asyncio
 from symphony.domain import digest
 from symphony.plan import PlanGap
 from symphony.plan_artifacts import git, retain, root_for, run_check, sha
+from symphony.plan_native import NativePlans
 
 
 CHECK = r"""
@@ -120,3 +122,32 @@ async def test_command_uses_pinned_input_files_and_attests_manifest(bound_check)
     report.chmod(0o444)
     with pytest.raises(PlanGap, match="dependency receipt mismatch"):
         await run_check(*bound_check)
+
+
+@pytest.mark.asyncio
+async def test_plan_delivery_uses_one_native_read_and_requires_verification_of_the_merge(tmp_path, monkeypatch):
+    runtime = SimpleNamespace(journal=SimpleNamespace(path=tmp_path / "tasks.sqlite3"),
+                              registry=SimpleNamespace(platforms={}))
+    manager = NativePlans(runtime, [])
+    original, merged = "a" * 40, "b" * 40
+    native = AsyncMock(return_value={"head": original, "target": "main", "state": "merged", "merged_version": merged})
+    platform = SimpleNamespace(change_kind="pr", change_number=lambda _: "1", source=lambda kind, number: (kind, number),
+                               object=native)
+    entry = {"platform": platform, "identity": {"repository_id": "9"}}
+    artifact = {"id": "change", "kind": "pr", "url": "https://example.test/pull/1", "version": original, "target_branch": "main"}
+    retain_commit = AsyncMock()
+    verify_retained = Mock()
+    monkeypatch.setattr("symphony.plan_artifacts.retain_commit", retain_commit)
+    monkeypatch.setattr("symphony.plan_artifacts.verify_retained", verify_retained)
+    candidate = {"payload": {"artifacts": [artifact]}}
+
+    assert await manager.delivery(entry, candidate, {"binding": {"revisions": {}}}) == ({"change": merged}, [])
+    verify_retained.assert_not_called()
+    native.assert_awaited_once_with(("pr", "1"))
+    native.reset_mock()
+
+    revisions, stages = await manager.delivery(entry, candidate, {"binding": {"revisions": {"change": merged}}})
+    assert revisions == {"change": merged}
+    assert stages == [{**artifact, "stages": ["verified", "delivered"], "delivered_version": merged}]
+    native.assert_awaited_once_with(("pr", "1"))
+    verify_retained.assert_called_once_with(manager.directory, entry["identity"], artifact)

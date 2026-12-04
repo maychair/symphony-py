@@ -268,9 +268,11 @@ class NativePlans:
             if (last_state.get("epoch", "") == epoch and last_state.get("revision") == plan["revision"] and
                     previous and previous.started and bound_inputs is not None and inputs != bound_inputs):
                 held.append("Consumer input changed without a new selection or rework decision")
-            role, stages, closeable = None, [], False
+            role, closeable = None, False
             failed = verification and not verification["payload"]["passed"]
-            revisions = await self.delivery_revisions(entry, cand) if cand and not failed else {}
+            revisions, stages = {}, []
+            if cand and not failed:
+                revisions, stages = await self.delivery(entry, cand, verification if inputs is not None else None)
             if inputs is not None:
                 if not cand:
                     role = "developer"
@@ -282,7 +284,6 @@ class NativePlans:
                 elif not verification or verification["binding"].get("revisions", {}) != revisions:
                     role = "verifier"
                 else:
-                    stages = await self.artifact_stages(entry, cand, revisions)
                     complete = all("delivered" in a["stages"] for a in stages)
                     accepted = not member["human_gate"] or any(
                         native_fact(n, c.get("acceptor", "")) and (d := block(n["body"], "task-acceptance"))
@@ -311,42 +312,36 @@ class NativePlans:
                           epochs=epochs, peers=[e["ref"].model_dump() for e in entries])
         return {work(root): root_state, **states}
 
-    async def delivery_revisions(self, entry, candidate):
-        from symphony.plan_artifacts import retain_commit, root_for
-        revisions = {}
-        platform = entry["platform"]
-        for a in candidate["payload"]["artifacts"]:
-            if a["kind"] not in {"mr", "pr"}:
+    async def delivery(self, entry, candidate, verification):
+        from symphony.plan_artifacts import retain_commit, root_for, verify_retained
+
+        artifacts = candidate["payload"]["artifacts"]
+        platform, identity = entry["platform"], entry["identity"]
+        merged, revisions = set(), {}
+        for artifact in artifacts:
+            if artifact["kind"] not in {"mr", "pr"}:
                 continue
-            native = await platform.object(platform.source(platform.change_kind, platform.change_number(a["url"])))
-            require(native["head"] == a["version"] and native["target"] == a["target_branch"],
+            ref = platform.source(platform.change_kind, platform.change_number(artifact["url"]))
+            native = await platform.object(ref)
+            require(native["head"] == artifact["version"] and native["target"] == artifact["target_branch"],
                     "Native change request no longer binds the selected source and target")
             if native["state"] == "merged":
                 final = native.get("merged_version")
                 require(final, "Native merge has no confirmed delivery revision")
-                if final != a["version"]:
-                    await retain_commit(root_for(self.directory, entry["identity"], final), platform, final)
-                    revisions[a["id"]] = final
-        return revisions
-
-    async def artifact_stages(self, entry, candidate, revisions):
-        result = []
-        from symphony.plan_artifacts import verify_retained
-        for artifact in candidate["payload"]["artifacts"]:
-            verify_retained(self.directory, entry["identity"], artifact)
-            stages = ["verified"]
-            version = artifact["version"]
-            if artifact["kind"] == "report":
-                stages = ["published", "verified", "delivered"]
-            elif artifact["kind"] in {"mr", "pr"}:
-                p = entry["platform"]
-                native = await p.object(p.source(p.change_kind, p.change_number(artifact["url"])))
-                if native["state"] == "merged" and native["target"] == artifact["target_branch"] and native["head"] == version:
-                    final = native.get("merged_version")
-                    if final == revisions.get(artifact["id"], version):
-                        stages.append("delivered")
-            result.append({k: v for k, v in {**artifact, "stages": stages, "delivered_version": revisions.get(artifact["id"], version)}.items() if k != "body"})
-        return result
+                merged.add(artifact["id"])
+                if final != artifact["version"]:
+                    await retain_commit(root_for(self.directory, identity, final), platform, final)
+                    revisions[artifact["id"]] = final
+        stages = []
+        if verification and verification["binding"].get("revisions", {}) == revisions:
+            for artifact in artifacts:
+                verify_retained(self.directory, identity, artifact)
+                labels = ["published", "verified", "delivered"] if artifact["kind"] == "report" else ["verified"]
+                if artifact["kind"] in {"mr", "pr"} and artifact["id"] in merged:
+                    labels.append("delivered")
+                stages.append({**{k: v for k, v in artifact.items() if k != "body"}, "stages": labels,
+                               "delivered_version": revisions.get(artifact["id"], artifact["version"])})
+        return revisions, stages
 
     async def project(self, platform, obs, kind, root):
         identity = dict(provider=platform.provider, host=platform.host, repository_id=platform.scope,
