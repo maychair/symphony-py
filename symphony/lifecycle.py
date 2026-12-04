@@ -9,7 +9,10 @@ from symphony.plan import plan_phase
 
 
 def _hold(task: Task, key: str, kind: str, source: str, at: int, message: str = "",
-          criteria: list[str] | None = None) -> None:
+          criteria: list[str] | None = None, *, when: bool = True) -> None:
+    if not when:
+        _release(task, key)
+        return
     current = task.restrictions.get(key)
     if current and current.source == source and current.message == message:
         return
@@ -117,7 +120,7 @@ def judge_comments(task: Task, obs: Observation | None, policy: Policy) -> list[
             or not (obs.routed or obs.board_member or task.started)
             or not task.agreement or task.agreement != obs.agreement
             or obs.assignees != [task.agreement.authorizer]
-            or policy.assignee not in ("", task.agreement.authorizer, obs.source_data.get("owner_login"))
+            or not policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))
             or "reopen" in task.restrictions):
         return []
     version = digest(task.agreement)
@@ -223,10 +226,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
                 task.manifest = []
                 task.publication = None
-        if new is None or new != task.agreement:
-            _hold(task, "agreement", "decision", obs.source.key, time_us, "Confirm the current task agreement")
-        else:
-            _release(task, "agreement")
+        _hold(task, "agreement", "decision", obs.source.key, time_us, "Confirm the current task agreement",
+              when=new is None or new != task.agreement)
         if task.started:
             removal = obs.routing_removal
             if removal and removal.ref != task.last_removal:
@@ -259,22 +260,15 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 if key.startswith("dependency:") and key[11:] not in declared:
                     _release(task, key)
             for key, dep in declared.items():
-                if key in obs.dependencies_met:
-                    _release(task, "dependency:" + key)
-                else:
-                    _hold(task, "dependency:" + key, "dependency", new.ref, time_us,
-                          criteria=dep.get("scope", []))
+                _hold(task, "dependency:" + key, "dependency", new.ref, time_us, criteria=dep.get("scope", []),
+                      when=key not in obs.dependencies_met)
         refs = {d.ref for d in obs.decisions}
-        if task.manifest_ref and task.manifest_ref not in refs:
-            _hold(task, "manifest_source", "decision", task.manifest_ref, time_us, "Verify changed delivery manifest")
-        else:
-            _release(task, "manifest_source")
+        _hold(task, "manifest_source", "decision", task.manifest_ref, time_us, "Verify changed delivery manifest",
+              when=bool(task.manifest_ref) and task.manifest_ref not in refs)
         if task.acceptance_source and task.acceptance_source not in refs:
             task.accepted_ref = task.acceptance_source = ""
-        if task.cancelled_ref and task.cancelled_ref not in refs:
-            _hold(task, "cancel_source", "decision", task.cancelled_ref, time_us)
-        else:
-            _release(task, "cancel_source")
+        _hold(task, "cancel_source", "decision", task.cancelled_ref, time_us,
+              when=bool(task.cancelled_ref) and task.cancelled_ref not in refs)
     if task.intermediate:
         url = task.intermediate.get("url")
         if (task.intermediate.get("continue_after") == "merged" and url in obs.delivered
@@ -311,19 +305,12 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     if not obs:
         return Phase.PENDING
     contract = task.agreement
-    if (policy.versioned and not task.stopped
-            and (obs.agreement != contract or not task.attempt.bound_to(contract))):
+    if policy.versioned and not task.stopped and not task.attempt.owns_agreement(contract, obs.agreement):
         return Phase.FINALIZING
-    owner_ok = not policy.assignee or obs.assignees == [policy.assignee] or (
-        len(obs.assignees) == 1 and obs.source_data.get("owner_login") == policy.assignee)
-    if task.started and not owner_ok:
-        _hold(task, "owner", "decision", obs.source.key, at * 1000)
-    else:
-        _release(task, "owner")
-    if task.started and task.used_ms >= task.budget_ms:
-        _hold(task, "budget", "budget", "budget", at * 1000, "Execution budget exhausted")
-    else:
-        _release(task, "budget")
+    owner_ok = policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))
+    _hold(task, "owner", "decision", obs.source.key, at * 1000, when=task.started and not owner_ok)
+    _hold(task, "budget", "budget", "budget", at * 1000, "Execution budget exhausted",
+          when=task.started and task.used_ms >= task.budget_ms)
     deadline = task.deadline_ms or (contract.deadline if contract else None)
     if deadline and at >= deadline:
         _hold(task, "deadline", "decision", contract.ref, deadline * 1000)
@@ -506,7 +493,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             return None
         if (task.ref.kind == TaskKind.WORK and policy.versioned
                 and event.kind in {EventKind.HANDOFF, EventKind.PUBLICATION, EventKind.SUBMITTED}
-                and (task.observation.agreement != task.agreement or not attempt.bound_to(task.agreement))):
+                and not attempt.owns_agreement(task.agreement, task.observation.agreement)):
             return None
         if event.kind == EventKind.ALLOCATING:
             attempt.allocation_intent = True

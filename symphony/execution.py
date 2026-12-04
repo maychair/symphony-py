@@ -428,8 +428,7 @@ class WorkerExecution:
 
     def _check_agreement(self, task, current):
         if (current.attempt is None or current.attempt.id != task.attempt.id
-                or not task.attempt.bound_to(current.agreement)
-                or current.observation.agreement != current.agreement):
+                or not task.attempt.owns_agreement(current.agreement, current.observation.agreement)):
             raise AgreementChanged("The execution's authorized agreement changed")
 
     async def _issue_manifest(self, task, agreement, items):
@@ -615,7 +614,7 @@ class WorkerExecution:
             previous = self._previous(task)
             current, fresh = await self._observe(task, task.observation, "admission:" + ident)
             if (task.ref.kind == TaskKind.WORK and self.platform.policy.versioned
-                    and (not task.attempt.bound_to(fresh.agreement) or not task.attempt.bound_to(current.agreement))):
+                    and not task.attempt.owns_agreement(current.agreement, fresh.agreement)):
                 raise AgreementChanged("The execution's authorized agreement changed")
             if self.runtime.draining or current.phase != Phase.RUNNING or self.signals[ident].is_set():
                 self.signals[ident].set()

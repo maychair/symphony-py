@@ -204,8 +204,8 @@ class Views:
                 continue
             policy = self.runtime.registry.for_task(task.ref).policy
             if task.ref.kind == TaskKind.WORK:
-                owner_matches = not policy.assignee or obs.assignees == [policy.assignee] or obs.source_data.get("owner_login") == policy.assignee
-                if not obs.board_member or len(obs.assignees) != 1 or not owner_matches:
+                if (not obs.board_member or len(obs.assignees) != 1
+                        or not policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))):
                     continue
             elif task.ref.kind == TaskKind.REVIEW and not task.started and not obs.assigned_review and not obs.marked_comments:
                 continue

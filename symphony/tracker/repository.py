@@ -580,9 +580,9 @@ class RepositoryPlatform(TaskPlatform):
                 question = {**question, **legacy_notice}
             else:
                 question = {**question, "notice_ref": ""}
-        judge_mode = (self.judge_mode if self.policy.versioned and self.policy.issue_enabled
-                      and common["native_state"] != "closed" and not common["closed_at"]
-                      and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))) else "")
+        owner_matches = self.policy.allows_assignee(obj["assignees"], obj.get("owner_login"))
+        judge_mode = (self.judge_mode if owner_matches and self.policy.versioned and self.policy.issue_enabled
+                      and common["native_state"] != "closed" and not common["closed_at"] else "")
         agreement, decisions, removal, signed, proposal, judge_comments = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
@@ -597,7 +597,7 @@ class RepositoryPlatform(TaskPlatform):
             facts["judge_comments"] = [comment.model_dump(mode="json") for comment in judge_comments]
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
-        if proposal and owner and (not self.policy.assignee or self.policy.assignee in (owner, obj.get("owner_login"))):
+        if proposal and owner and owner_matches:
             facts["candidate"] = proposal
         versions = {n["url"]: digest(n["body"]) for n in notes if not n.get("system") and n.get("url")
                     and isinstance(n.get("body"), str)}

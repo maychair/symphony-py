@@ -306,6 +306,9 @@ class Attempt(Record):
     def bound_to(self, agreement: Agreement | None) -> bool:
         return self.agreement_version == (digest(agreement) if agreement else "")
 
+    def owns_agreement(self, agreement: Agreement | None, observed: Agreement | None) -> bool:
+        return observed == agreement and self.bound_to(agreement)
+
     @field_validator("model", "effort", mode="before")
     @classmethod
     def read_nullable_session_metadata(cls, value: object) -> object:
@@ -332,6 +335,9 @@ class Policy(Record):
     host_slots: int | None = Field(default=None, gt=0)
     issue_cleanup: bool = False
     retry_backoff_ms: int = Field(default=1000, ge=0)
+
+    def allows_assignee(self, assignees: list[str], login: str | None) -> bool:
+        return not self.assignee or len(assignees) == 1 and self.assignee in (assignees[0], login)
 
 
 class Task(Record):

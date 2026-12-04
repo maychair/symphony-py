@@ -232,8 +232,7 @@ def confirm_issue_publication(task: Task, fresh: Observation, policy: Policy) ->
     if not policy.versioned or task.ref.kind != TaskKind.WORK:
         return
     if (fresh.closed_at or fresh.native_state == "closed" or not fresh.agreement
-            or fresh.agreement != task.agreement
-            or not task.attempt or not task.attempt.bound_to(fresh.agreement)):
+            or not task.attempt or not task.attempt.owns_agreement(task.agreement, fresh.agreement)):
         raise ValueError("Issue publication lost its authorized agreement")
 
 
