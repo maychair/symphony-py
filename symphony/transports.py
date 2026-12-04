@@ -8,7 +8,7 @@ import shlex
 from pathlib import Path
 
 from symphony.domain import TaskKind, canonical
-from symphony.execution_adapter import CommandAdapter, ProtocolError
+from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
 
 SPECS = [
     {"name": "task_handoff", "description": "Record a concrete question for the task owner or hand off an intermediate MR.",
@@ -27,31 +27,21 @@ SPECS = [
 ]
 
 
-class CodexNative:
+class CodexNative(CommandSession):
     def __init__(self, config, cwd, env, *, model, effort, host="local", remote_cwd=None, ssh_config=None):
-        args = shlex.split(config["command"])
+        super().__init__(config["command"], cwd, env, model=model, effort=effort)
+        self.native_cwd = remote_cwd or self.native_cwd
         if host != "local":
-            remote_cwd = remote_cwd or str(cwd)
-            command = "cd -- " + shlex.quote(remote_cwd) + " && exec " + shlex.join(args)
-            args = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
-        self.argv, self.cwd, self.env = args, cwd, env
+            command = "cd -- " + shlex.quote(self.native_cwd) + " && exec " + shlex.join(self.argv)
+            self.argv = ["ssh", "-o", "BatchMode=yes", *(["-F", str(ssh_config)] if ssh_config else []), "--", host, command]
         self.timeout = config.get("read_timeout_ms", 30000) / 1000
-        self.goal = False
-        self.native_cwd = remote_cwd or str(cwd)
-        self.config, self.model, self.effort = config, model, effort
-        self.thread = self.turn = ""
-        self.allocated = False
-        self.proc = None
+        self.config = config
         self.reader = None
         self.pending = {}
         self.notifications = asyncio.Queue()
         self.stderr = bytearray()
         self.counter = 0
         self.tools = list(SPECS)
-
-    @property
-    def pid(self):
-        return self.proc.pid if self.proc else None
 
     @property
     def can_halt(self):

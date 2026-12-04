@@ -4,18 +4,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shlex
 import signal
 from pathlib import Path
 
 from symphony.domain import TaskKind, canonical
-from symphony.execution_adapter import CommandAdapter, ProtocolError
+from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
 from symphony.plan_worker import member_context
 from symphony.process import signal_group, wait_group
 from symphony.tracker.files import write_atomic
 
 
-class CursorNative:
+class CursorNative(CommandSession):
     def __init__(self, config, cwd, env, *, model=None, review=False, member_role=None, research=False, request=None):
         self.review = review
         self.member_role = member_role
@@ -25,21 +24,10 @@ class CursorNative:
             "developer": ("task_candidate",),
             "verifier": ("task_verification",),
         }.get(member_role, ("workflow_submit",) if review else ("task_handoff", "workflow_submit"))
-        self.argv = shlex.split(config["command"])
-        self.cwd, self.env = cwd, env
-        self.native_cwd = str(cwd)
-        self.model, self.effort = model or "", ""
-        self.thread, self.turn = "", ""
+        super().__init__(config["command"], cwd, env, model=model or "", effort="")
         self.tools = []
-        self.allocated = False
-        self.proc = None
-        self.goal = False
         self.goal_completed = False
         self.settled = False
-
-    @property
-    def pid(self):
-        return self.proc.pid if self.proc else None
 
     @property
     def can_halt(self):
