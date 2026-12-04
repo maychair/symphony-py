@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import re
 import shlex
 import signal
@@ -12,6 +11,7 @@ from pathlib import Path
 from symphony.domain import TaskKind, canonical
 from symphony.execution_adapter import CommandAdapter, ProtocolError
 from symphony.plan_worker import member_context
+from symphony.process import signal_group, wait_group
 from symphony.tracker.files import write_atomic
 
 
@@ -180,25 +180,13 @@ class CursorNative:
 
     async def halt(self):
         if self.proc is not None and not self.settled:
-            pid = self.proc.pid
-            try:
-                os.killpg(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            signal_group(self.proc, signal.SIGTERM)
             try:
                 async with asyncio.timeout(5):
                     await self.proc.communicate()
-                    while True:
-                        try:
-                            os.killpg(pid, 0)
-                        except ProcessLookupError:
-                            break
-                        await asyncio.sleep(0.1)
+                    await wait_group(self.proc, interval=0.1)
             except TimeoutError as exc:
-                try:
-                    os.killpg(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                signal_group(self.proc, signal.SIGKILL)
                 await self.proc.wait()
                 raise ProtocolError("Cursor process group did not confirm shutdown") from exc
             self.settled = True

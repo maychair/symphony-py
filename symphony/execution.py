@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import jinja2
 
-from symphony.process import child_deadline
+from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
 from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
@@ -46,18 +46,10 @@ async def validator_output(command, cwd, env, timeout):
     finally:
         proc = await starting
         try:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            signal_group(proc, signal.SIGKILL)
             async with asyncio.timeout(5):
                 await proc.wait()
-                while True:
-                    try:
-                        os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    await asyncio.sleep(0.05)
+                await wait_group(proc, interval=0.05)
         except (OSError, TimeoutError) as exc:
             raise ValidatorStopUnconfirmed("Review validator process group did not confirm shutdown") from exc
     if proc.returncode:
