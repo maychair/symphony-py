@@ -8,6 +8,7 @@ import re
 from abc import abstractmethod
 from urllib.parse import urlencode, urlsplit, unquote
 
+from symphony.process import child_deadline
 from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, TaskKind, TaskRef,
     canonical, digest,
@@ -88,13 +89,8 @@ class NativeAPI:
         proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
                                                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                                                    env=self.env, limit=32 * 1024 * 1024)
-        try:
-            async with asyncio.timeout(45):
-                stdout, stderr = await proc.communicate(canonical(data).encode() if data is not None else None)
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        async with child_deadline(proc, 45):
+            stdout, stderr = await proc.communicate(canonical(data).encode() if data is not None else None)
         headers, delimiter, body = stdout.partition(b"\r\n\r\n")
         if not delimiter:
             headers, delimiter, body = stdout.partition(b"\n\n")

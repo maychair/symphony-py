@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import jinja2
 
+from symphony.process import child_deadline
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
 from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
@@ -328,13 +329,8 @@ class WorkerExecution:
         proc = await asyncio.create_subprocess_exec("ssh", "-o", "BatchMode=yes", *options, "--", task.attempt.host, command,
                 stdin=source if source is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        try:
-            async with asyncio.timeout(max(125, self.tick_timeout + 5)):
-                _, stderr = await proc.communicate()
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        async with child_deadline(proc, max(125, self.tick_timeout + 5)):
+            _, stderr = await proc.communicate()
         if proc.returncode:
             detail = stderr.decode(errors="replace").strip().splitlines()
             raise ValueError(f"Remote workspace {operation} failed: {detail[-1] if detail else proc.returncode}")
@@ -354,14 +350,9 @@ class WorkerExecution:
         proc = await asyncio.create_subprocess_exec(
             "git", "rev-parse", "--show-toplevel", cwd=cwd, env=self._env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        try:
-            async with asyncio.timeout(self.tick_timeout):
-                stdout, _ = await proc.communicate()
-            return proc.returncode == 0 and Path(os.fsdecode(stdout).rstrip("\n")).resolve() == cwd
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        async with child_deadline(proc, self.tick_timeout):
+            stdout, _ = await proc.communicate()
+        return proc.returncode == 0 and Path(os.fsdecode(stdout).rstrip("\n")).resolve() == cwd
 
     def _prompt(self, task):
         obs = task.observation
@@ -841,13 +832,8 @@ class WorkerExecution:
                        "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
                 proc = await asyncio.create_subprocess_exec("bash", "-c", command, call.name, canonical(hint),
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-                try:
-                    async with asyncio.timeout(self.tick_timeout):
-                        await proc.communicate()
-                finally:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
+                async with child_deadline(proc, self.tick_timeout):
+                    await proc.communicate()
                 if proc.returncode:
                     raise RuntimeError(f"{key} exited {proc.returncode}")
             if release:

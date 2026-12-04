@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from symphony.process import child_deadline
 from symphony.check_runner import input_snapshot
 from symphony.domain import digest
 from symphony.plan import PlanGap, require
@@ -63,13 +64,8 @@ async def native_clone(platform, dest):
         args = [cli, "repo", "clone", platform.host + "/" + platform.slug, str(dest), "--", "--mirror"]
     proc = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL,
                                                stderr=asyncio.subprocess.DEVNULL, env=platform.api.env)
-    try:
-        async with asyncio.timeout(120):
-            rc = await proc.wait()
-    finally:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+    async with child_deadline(proc, 120):
+        rc = await proc.wait()
     require(rc == 0, "Native repository clone failed")
 
 
