@@ -131,7 +131,6 @@ class TaskPlatform(ABC):
                 try:
                     events = await self.read_events(ref, f"hint:{row['generation']}")
                     queue.consume_hint(row["key"], row["generation"], events)
-                    health["last_read"] = ref.model_dump()
                     log.info("source.targeted_read", repository=owner, kind=ref.kind, key=ref.key,
                              generation=row["generation"], count=len(events))
                     wake.set()

@@ -73,7 +73,7 @@ class Runtime:
         self.capacity[platform.platform_id] = slots
         self.state_slots[platform.platform_id] = by_state
         self.executors[platform.platform_id] = executor
-        self.health[platform.platform_id] = {"source": "starting"}
+        self.health[platform.platform_id] = {}
 
     def _reduce(self, task: Task, event: TaskEvent) -> Transition | None:
         return advance(task, event, self.registry.for_task(task.ref).policy)
@@ -111,11 +111,9 @@ class Runtime:
             await self.accept(platform, events, cursor)
         while not self.stop.is_set():
             try:
-                self.health[owner]["source"] = "listening"
                 await platform.listen(self.journal.cursor(owner), emit)
                 raise RuntimeError("source listener exited")
             except Exception as error:
-                self.health[owner]["source"] = str(error)
                 log.warning("source.unavailable", repository=owner, error=str(error))
                 if getattr(error, "identity_failure", False):
                     self.health[owner]["identity"] = "binding failed; restart after correcting the binding"
@@ -192,7 +190,6 @@ class Runtime:
             try:
                 events = await platform.read_events(task.ref.source, "admission:" + owner)
             except Exception as error:
-                self.health[scope]["admission_error"] = str(error)
                 retry_at = getattr(error, "retry_at", 0)
                 if retry_at:
                     self.health[scope]["admission_retry_at"] = retry_at
@@ -215,7 +212,6 @@ class Runtime:
             host = self._eligible_host(platform, current, active)
             if host is None:
                 continue
-            self.health[scope].pop("admission_error", None)
             self.health[scope].pop("admission_retry_at", None)
             revision = digest(current.observation)
             if current.ref.kind == TaskKind.REVIEW:

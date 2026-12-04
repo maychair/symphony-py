@@ -629,7 +629,6 @@ class WorkerExecution:
 
             def record(data):
                 if "rate_limits" in data:
-                    self.runtime.health[task.ref.source.platform_id]["rate_limits"] = data["rate_limits"]
                     return
                 if "command" in data:
                     path = self._record(task).with_suffix(".events.jsonl")

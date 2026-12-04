@@ -14,7 +14,6 @@ from symphony.domain import (
 
 
 _SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS cursors (platform TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS inbox (
     seq INTEGER PRIMARY KEY, task TEXT NOT NULL, event_id TEXT NOT NULL, body TEXT NOT NULL,
@@ -110,7 +109,7 @@ class Journal:
     def ready_tasks(self, platform: str) -> list[Task]:
         rows = self.lookup(
             "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
-            "AND json_extract(t.body,'$.ref.kind') IN ('work','review') "
+            "AND coalesce(json_extract(t.body,'$.ref.kind'),'work') IN ('work','review') "
             "ORDER BY (SELECT min(h.at) FROM history h WHERE h.task=t.key AND h.version > coalesce("
             "(SELECT max(p.version) FROM history p WHERE p.task=t.key AND json_extract(p.body,'$.phase')!='ready'),0)), t.key",
             (platform,))
@@ -143,7 +142,7 @@ class Journal:
             db.execute("UPDATE inbox SET consumed=1 WHERE seq=?", (row["seq"],))
             scope = event.task.source.platform_id
             if event.kind == EventKind.CLAIM:
-                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1 AND json_extract(body,'$.ref.kind') IN ('work','review')", (scope,)).fetchone()[0]
+                active = db.execute("SELECT count(*) FROM tasks WHERE platform=? AND active=1 AND coalesce(json_extract(body,'$.ref.kind'),'work') IN ('work','review')", (scope,)).fetchone()[0]
                 if active >= capacity(scope):
                     return True
             transition = decide(before, event)
@@ -234,17 +233,3 @@ class Journal:
             if [ref.kind, ref.key] in facts.get("watches", []):
                 targets.append(task.ref.source)
         return targets
-
-    def counts(self, owner: str | None = None) -> dict:
-        if owner is not None:
-            return {
-                "inbox": self.lookup("SELECT count(*) FROM inbox WHERE consumed=0 AND json_extract(body,'$.task.source.platform_id')=?", (owner,))[0][0],
-                "hints": self.lookup("SELECT count(*) FROM hints WHERE tries>=0 AND platform=?", (owner,))[0][0],
-                "callbacks": dict(self.lookup("SELECT o.status,count(*) FROM outbox o JOIN tasks t ON o.task=t.key "
-                                              "WHERE t.platform=? GROUP BY o.status", (owner,))),
-            }
-        return {
-            "inbox": self.lookup("SELECT count(*) FROM inbox WHERE consumed=0")[0][0],
-            "hints": self.lookup("SELECT count(*) FROM hints WHERE tries>=0")[0][0],
-            "callbacks": dict(self.lookup("SELECT status,count(*) FROM outbox GROUP BY status")),
-        }

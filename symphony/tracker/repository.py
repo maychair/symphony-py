@@ -179,7 +179,6 @@ class RepositoryPlatform(TaskPlatform):
         if "ready_since" in provider and (not isinstance(provider["ready_since"], str) or not self.ready_since):
             raise ValueError("ready_since requires a timestamp with timezone")
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
-        self.health = {}
         self.legacy_states = provider.get("active_states", [])
         self.legacy_terminal = set(provider.get("terminal_states", []))
         self.only = provider.get("include", {})
@@ -387,7 +386,7 @@ class RepositoryPlatform(TaskPlatform):
                     except NativeRequestError as exc:
                         if exc.identity_failure or exc.retry_at:
                             raise
-                        self.health[ref.key] = str(exc)
+
             try:
                 await asyncio.wait_for(self.refresh.wait(), None if self.event_driven else self.interval)
             except TimeoutError:

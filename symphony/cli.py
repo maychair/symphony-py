@@ -84,10 +84,7 @@ async def reconfigure(service, runtime):
                 before.platform.policy.budget_ms = repo.platform.policy.budget_ms
                 if hasattr(before.platform, "interval"):
                     before.platform.interval = repo.platform.interval
-                runtime.health[repo.name].pop("configuration_error", None)
         except Exception as exc:
-            for row in runtime.health.values():
-                row["configuration_error"] = str(exc)
             log.warning("configuration.rejected", error=str(exc))
         finally:
             if replacement:

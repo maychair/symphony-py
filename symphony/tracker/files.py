@@ -71,7 +71,6 @@ class LocalFilePlatform(TaskPlatform):
         self.uid = os.getuid() if uid is None else uid
         self.interval = max(50, interval_ms)
         self.output = self.directory / ".symphony-output"
-        self.health: dict[str, str] = {}
 
     @property
     def native_scope(self) -> tuple[str, ...]:
@@ -83,7 +82,6 @@ class LocalFilePlatform(TaskPlatform):
 
     def _documents(self) -> dict[str, tuple[Path, dict]]:
         result = {}
-        errors = {}
         duplicates = set()
         for path in self._files():
             try:
@@ -94,12 +92,10 @@ class LocalFilePlatform(TaskPlatform):
                 if key in result:
                     duplicates.add(key)
                 result[key] = (path, data)
-            except (OSError, ValueError, yaml.YAMLError) as error:
-                errors[path.name] = str(error)
+            except (OSError, ValueError, yaml.YAMLError):
+                continue
         for key in duplicates:
-            errors[key] = f"duplicate local task id: {key}"
             del result[key]
-        self.health = errors
         return result
 
     def _output(self, ref: SourceRef) -> tuple[Path, dict]:
@@ -193,8 +189,7 @@ class LocalFilePlatform(TaskPlatform):
             for key, (path, doc) in self._documents().items():
                 try:
                     obs = self._observe(path, doc)
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    self.health[key] = str(error)
+                except (OSError, ValueError, KeyError, TypeError):
                     continue
                 ref = TaskRef(source=obs.source)
                 if event := cursor.event(key, ref, obs, previous.get(key)):
