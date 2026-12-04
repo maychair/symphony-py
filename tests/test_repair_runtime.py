@@ -5,10 +5,10 @@ import httpx
 import pytest
 
 from symphony.domain import (
-    Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition,
+    Agreement, Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 from symphony.journal import Journal
-from symphony.platform import StateCallback, TaskPlatform, invocation
+from symphony.platform import StateCallback, TaskPlatform, invocation, now_ms
 from symphony.runtime import Runtime
 from symphony.tracker.forges import GitLabPlatform
 from symphony.webhooks import webhook_app
@@ -288,3 +288,92 @@ async def test_retired_comment_classifier_work_does_not_block_journal(tmp_path):
 
     assert runtime.journal.get(ref) == task
     assert runtime.journal.lookup("SELECT status FROM outbox")[0]["status"] == "obsolete"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prebound", [False, True], ids=["unbound", "bound"])
+async def test_reopened_waiting_question_notifies_once(tmp_path, monkeypatch, prebound):
+    platform = GitLabPlatform(
+        "repo", "20", Policy(versioned=True), host="gitlab.test", slug="team/repo", api=None,
+        provider={}, interval_ms=100, web_base="https://gitlab.test/team/repo", instructions="",
+    )
+    source_ref = platform.source("issue", "42")
+    ref = TaskRef(source=source_ref)
+    url = platform.url(source_ref)
+    agreement = Agreement(ref="fixed", source_version="old", authorizer="7", acceptor="7", type="research",
+                          criteria=["A"], deliverables=[{"id": "r", "kind": "report", "criteria": ["A"]}])
+    observation = Observation(source=source_ref, agreement=agreement, native_state="opened", routed=True,
+                              assignees=["7"], source_data={"labels": ["symphony:blocked"]})
+    notes = []
+
+    async def read(target, **_):
+        assert target == source_ref
+        return observation
+
+    async def list_notes(_):
+        return notes
+
+    async def post(target, body, discussion):
+        assert target == source_ref and not discussion
+        notes.append({"id": 1, "body": body, "url": url + "#note_1", "author": {"id": 7},
+                      "created_at": "2026-01-01T00:00:00Z"})
+
+    monkeypatch.setattr(platform, "read", read)
+    monkeypatch.setattr(platform, "notes", list_notes)
+    monkeypatch.setattr(platform, "add_note", post)
+
+    def open_runtime(*, shadow=False):
+        runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"), shadow=shadow)
+        runtime.register_platform(platform, 1, SimpleNamespace(actions=lambda _: []))
+        runtime.journal.recover()
+        return runtime
+
+    async def observe(runtime, serial):
+        await runtime.accept(platform, await platform.read_events(source_ref, serial), None)
+        runtime.reduce()
+
+    def record(runtime, kind, data, evidence=""):
+        runtime.internal(TaskEvent(task=ref, kind=kind, id=kind.value, at=now_ms(), data=data, evidence=evidence,
+                                   owner="owner", attempt_id="work", source_version=digest(observation)))
+        runtime.reduce()
+
+    # Create the persisted state through the normal event path with effects disabled.
+    runtime = open_runtime(shadow=True)
+    await observe(runtime, "initial")
+    task = runtime.journal.get(ref)
+    assert task.phase == Phase.READY
+    record(runtime, EventKind.CLAIM, {"version": task.version, "host": "local"})
+    record(runtime, EventKind.HANDOFF, {"id": "old-question", "kind": "decision", "message": "Which option?"})
+    record(runtime, EventKind.STOPPED, {}, "idle")
+    if prebound:
+        record(runtime, EventKind.RECEIPT, {"action": "request_input", "question": "old-question", "posted_at": 1},
+               url + "#note_0")
+    waiting = runtime.journal.get(ref)
+    assert waiting.stopped and waiting.phase == Phase.WAITING_INPUT
+
+    runtime = open_runtime()
+    await observe(runtime, "first")
+    assert runtime.journal.get(ref) == waiting
+    queued = runtime.journal.next_call(10**15)
+    if prebound:
+        assert queued is None
+    else:
+        assert queued is not None and queued[0].name == "request_input"
+        observation = observation.model_copy(update={"title": "While sending"})
+        await observe(runtime, "while-sending")
+        await runtime.dispatch(*queued)
+        assert [note["url"] for note in notes] == [url + "#note_1"]
+        stored = runtime.journal.callback_for_target(ref, "old-question", "request_input")
+        assert stored["status"] == "done" and json.loads(stored["receipt"])["native_ref"] == url + "#note_1"
+
+    for serial in ("repeat", "reopened"):
+        if serial == "reopened":
+            runtime = open_runtime()
+        observation = observation.model_copy(update={"title": serial})
+        await observe(runtime, serial)
+        assert runtime.journal.next_call(10**15) is None
+        task = runtime.journal.get(ref)
+        assert task.question["notice_ref"] == url + ("#note_0" if prebound else "#note_1")
+        assert len(notes) == (0 if prebound else 1)
+    rows = runtime.journal.lookup("SELECT status FROM outbox WHERE json_extract(body,'$.name')='request_input'")
+    assert [row["status"] for row in rows] == ([] if prebound else ["done"])

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
 from symphony.domain import (
-    EventKind, Invocation, Phase, Receipt, SourceRef, Task, TaskEvent, TaskRef, Transition,
+    EventKind, Invocation, NATIVE_EVENTS, Phase, Receipt, SourceRef, Task, TaskEvent, TaskRef, Transition,
     canonical, digest,
 )
 
@@ -147,14 +147,23 @@ class Journal:
                     return True
             transition = decide(before, event)
             if transition is None:
-                return True
-            after = transition.after
-            if after.version != before.version + 1 or after.ref != before.ref:
-                raise ValueError("invalid transition version or source")
-            self.save_snapshot(db, after, event.id, event.at)
+                if event.kind not in NATIVE_EVENTS or before.ref.kind.retired or not before.question:
+                    return True
+                # Unchanged observations can recover a missing notice without a new task version.
+                transition = Transition(before=before, after=before, event=event, changed=[])
+            else:
+                after = transition.after
+                if after.version != before.version + 1 or after.ref != before.ref:
+                    raise ValueError("invalid transition version or source")
+                self.save_snapshot(db, after, event.id, event.at)
             for call in match_callbacks(transition):
+                if call.name == "request_input" and db.execute(
+                    "SELECT 1 FROM outbox WHERE task=? AND json_extract(body,'$.name')='request_input' "
+                    "AND json_extract(body,'$.target')=? LIMIT 1", (row["task"], call.target),
+                ).fetchone():
+                    continue
                 db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                           (call.id, row["task"], after.version, call.model_dump_json()))
+                           (call.id, row["task"], transition.after.version, call.model_dump_json()))
         return True
 
     def next_call(self, now: int, *, draining: bool = False) -> tuple[Invocation, bool] | None:

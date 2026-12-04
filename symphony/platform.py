@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from symphony.domain import (
-    EventKind, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task,
+    EventKind, Invocation, NATIVE_EVENTS, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task,
     TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 
@@ -190,13 +190,14 @@ class Registry:
         platform.check_scope(ref.source)
         return platform
 
-    def actions(self, change: Transition) -> list[Invocation]:
+    def actions(self, change: Transition, *, only: str | None = None) -> list[Invocation]:
         task = change.after
         platform = self.for_task(task.ref)
         return [
             invocation(change, platform.platform_id, name, cb.target(change))
             for (handler, phase, name), cb in self.callbacks.items()
-            if handler == platform.platform_id and phase == task.phase and cb.matches(change)
+            if handler == platform.platform_id and phase == task.phase
+            and (only is None or name == only) and cb.matches(change)
         ]
 
     def callback(self, call: Invocation) -> StateCallback:
@@ -218,7 +219,7 @@ def needs_notice(t: Transition) -> bool:
         return False
     question = t.after.question
     return (not question.get("notice_ref")
-            and (t.before.question != question or not t.before.stopped
+            and (t.event.kind in NATIVE_EVENTS or t.before.question != question or not t.before.stopped
                  or t.before.phase != Phase.WAITING_INPUT))
 
 

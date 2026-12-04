@@ -81,6 +81,8 @@ class Runtime:
     def _callbacks(self, change: Transition) -> list[Invocation]:
         if self.shadow:
             return []
+        if not change.changed:
+            return self.registry.actions(change, only="request_input")
         owner = change.after.ref.source.platform_id
         return self.registry.actions(change) + self.executors[owner].actions(change)
 
