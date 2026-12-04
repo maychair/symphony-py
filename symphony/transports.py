@@ -205,6 +205,9 @@ class CodexNative(JsonProcess):
                 for turn in active:
                     await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": turn["id"]})
                 await asyncio.sleep(0.15)
+        # Until the App Server exits, it can still hold the session's writer even
+        # when thread/read reports idle.
+        await self.end()
         return {"thread": self.thread, "turn": self.turn, "native_state": "idle", "backend": "codex"}
 
     async def consume(self, tool, record):

@@ -114,3 +114,19 @@ async def test_codex_uses_cli_default_when_effort_is_not_configured(tmp_path):
     assert method == "thread/start"
     assert "model_reasoning_effort" not in params["config"]
     assert session.thread == "thread"
+
+
+@pytest.mark.asyncio
+async def test_codex_stop_waits_for_app_server_to_release_the_writer(tmp_path):
+    session = CodexNative({"command": "codex app-server"}, tmp_path, {}, model=None, effort=None)
+    session.thread = "thread"
+    session.rpc = AsyncMock(return_value={
+        "thread": {"id": "thread", "cwd": str(tmp_path), "status": {"type": "idle"}, "turns": []},
+    })
+    session.end = AsyncMock()
+
+    receipt = await session.halt()
+
+    session.end.assert_awaited_once()
+    assert receipt["thread"] == "thread"
+    assert receipt["native_state"] == "idle"
