@@ -259,3 +259,30 @@ async def test_partial_merge_poll_does_not_advance_watermark():
     assert [event.task.source for event in events] == [merged]
     assert events[0].native_observation().source_data["merge_cleanup_scan"] is True
     assert saved["merge_poll_cursor"] == cursor["merge_poll_cursor"]
+
+
+@pytest.mark.asyncio
+async def test_targeted_repository_read_uses_custom_read():
+    from symphony.domain import Policy
+    from symphony.tracker.forges import GitHubPlatform
+
+    class NormalizingPlatform(GitHubPlatform):
+        async def read(self, ref, **options):
+            obs = await super().read(ref, **options)
+            return obs.model_copy(update={"title": "normalized"})
+
+        async def object(self, ref):
+            return {"title": "native", "description": "", "url": self.url(ref), "state": "open",
+                    "assignees": [], "reviewers": [], "author": "12", **FIXED}
+
+        async def notes(self, ref):
+            return []
+
+    platform = NormalizingPlatform("repo", "1", Policy(), host="github.test", slug="team/repo", api=None,
+                                   provider={}, interval_ms=100, web_base="https://github.test/team/repo",
+                                   instructions="checks")
+    ref = platform.source("pr", "1")
+    direct = await platform.read(ref)
+    event, = await platform.read_events(ref, "scan:1")
+    assert direct.title == "normalized"
+    assert event.native_observation() == direct

@@ -148,7 +148,7 @@ make check
 | 检查 | 范围与修复入口 |
 |---|---|
 | Ruff | 检查基础错误及工程子集，包括动态执行、可识别的动态导入、共享默认值、Any 接口和无意义的 lambda 转发。诊断包含源码位置和规则编号。 |
-| Pyright | 检查领域模型、平台回调、执行适配器接口、三种内置会话工厂的静态用例和 Judge 模块。新增适配器时，通过[会话契约用例](tests/typing_sessions.py) 核对宿主读取的属性、调用的方法和回调返回类型。 |
+| Pyright | 检查领域模型、平台回调、执行适配器接口、两种内置会话工厂的静态用例和 Judge 模块。新增适配器时，通过[会话契约用例](tests/typing_sessions.py) 核对宿主读取的属性、调用的方法和回调返回类型。 |
 | Import Linter | 检查状态迁移核心与平台、执行及持久化模块的依赖边界，以及执行宿主到具体 CLI 的依赖链。平台变化通过 `TaskEvent` 进入 [advance](symphony/lifecycle.py)，执行工具通过 [ExecutionBinding](symphony/execution_adapter.py) 装配。 |
 
 自动重试的次数、耗尽后是否给其他工作项机会，仍需按 [ADR-005](ADRs.md#adr-005) 验证行为。Webhook 的现成正例见 [队列回归测试](tests/test_repair_runtime.py)。

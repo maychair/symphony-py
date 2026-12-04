@@ -13,7 +13,7 @@ from symphony.ingress import Ingress
 from symphony.journal import Journal
 from symphony.legacy import import_task
 from symphony.observability import Views, task_app
-from symphony.platform import invocation
+from symphony.platform import StateCallback, invocation
 from symphony.runtime import Runtime
 from symphony.tracker.forges import GitLabPlatform
 from symphony.tracker.services import MemoryPlatform
@@ -309,3 +309,34 @@ def test_current_and_retained_observations_decode_the_same_atomic_read():
         decoded = TaskEvent.model_validate_json(encoded.model_dump_json())
         assert decoded.native_observation() == after
         assert decoded.native_observation(before) == after
+
+
+@pytest.mark.asyncio
+async def test_targeted_observation_enqueues_external_readiness_callback(tmp_path):
+    async def watch_readiness(call):
+        raise AssertionError("The callback should only be enqueued by reduction")
+
+    class Observer(MemoryPlatform):
+        def state_callbacks(self):
+            callback = StateCallback("watch_readiness", lambda t: "readiness" in t.event.changes, watch_readiness)
+            return {phase: [callback] for phase in Phase}
+
+    platform = Observer("repo", "20", Policy(versioned=False), 30000, ["todo"], ["closed"], [])
+    runtime = Runtime(Journal(tmp_path / "tasks.sqlite3"))
+    runtime.register_platform(platform, 1, SimpleNamespace(actions=lambda change: []))
+    before = issue(platform, key="1", state="opened")
+    ref = seed(runtime, before, phase=Phase.PENDING)
+    after = issue(platform, key="1", state="todo")
+
+    await runtime.accept(platform, await platform.read_events(ref.source, "scan:1"), None)
+    runtime.reduce()
+
+    assert runtime.journal.get(ref).observation == after
+    scheduled = runtime.journal.next_call(10**15)
+    assert scheduled is not None
+    call, _ = scheduled
+    assert call.name == "watch_readiness"
+    assert call.transition.event.kind == EventKind.READINESS_CHANGED
+    assert call.transition.event.changes == {"readiness": {"routed": True}, "attributes": {
+        "native_state": "todo", "source_data": after.source_data,
+    }}

@@ -660,12 +660,17 @@ class RepositoryPlatform(TaskPlatform):
     async def read_tasks(self, ref):
         old = TaskRef(source=ref)
         previous = self.previous(old) if ref.kind == "issue" else None
-        obs, native = await self._read(
-            ref, previous.question if previous else None,
-            previous.observation.source_data.get("signed") if previous and previous.observation else None,
-            previous.intermediate["url"] if previous and previous.intermediate else None,
-            previous.agreement.ref if previous and previous.agreement else "",
+        options = dict(
+            question=previous.question if previous else None,
+            signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
+            intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None,
+            retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
         )
+        read = self.read
+        if getattr(read, "__func__", None) is RepositoryPlatform.read:
+            obs, native = await self._read(ref, **options)
+        else:
+            obs, native = await read(ref, **options), None
         if ref.kind != "issue":
             if manager := getattr(self, "plans", None):
                 owners = await manager.candidate_owners(self, ref, obs.review_inputs["head"])

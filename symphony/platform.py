@@ -36,20 +36,29 @@ class StateCallback:
 def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str,
                       *, revision: str = "") -> TaskEvent:
     kind, actor, evidence = EventKind.OBSERVED, "", obs.url
+    facts = obs.model_dump(mode="json")
+    changes = {}
     if previous:
-        replies = [d for d in obs.decisions if d.action == "reply" and d not in previous.decisions]
+        changed = {key: value for key, value in facts.items() if getattr(obs, key) != getattr(previous, key)}
         readiness = ("routed", "routing_removal", "assigned_review", "assignees")
         fields = ("versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
                   "review_revision", "review_inputs", "prior_review", "marked_comments")
+        replies = [d for d in obs.decisions if d.action == "reply" and d not in previous.decisions]
+        for group, keys in (("readiness", readiness), ("replies", ("decisions",) if replies else ()),
+                            ("evidence", fields)):
+            if values := {key: changed.pop(key) for key in keys if key in changed}:
+                changes[group] = values
+        if changed:
+            changes["attributes"] = changed
         if replies:
             kind, actor, evidence = EventKind.REPLY_RECORDED, replies[-1].actor, replies[-1].ref
-        elif any(getattr(obs, field) != getattr(previous, field) for field in readiness):
+        elif "readiness" in changes:
             kind = EventKind.READINESS_CHANGED
-        elif any(getattr(obs, field) != getattr(previous, field) for field in fields):
+        elif "evidence" in changes:
             kind = EventKind.EVIDENCE_CHANGED
     revision = revision or digest(obs)
     return TaskEvent(task=ref, kind=kind, id=digest([ref.key, serial, revision]), at=now_ms(),
-                     source_version=revision, actor=actor, evidence=evidence, data=obs.model_dump(mode="json"))
+                     source_version=revision, actor=actor, evidence=evidence, changes=changes, data=facts)
 
 
 class ObservationCursor:
