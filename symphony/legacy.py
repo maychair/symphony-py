@@ -32,10 +32,7 @@ def import_task(journal, task, source, version, payload):
         if db.execute("SELECT 1 FROM tasks WHERE key=?", (key,)).fetchone():
             return
         task.version = 1
-        body = task.model_dump_json()
-        db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?)",
-                   (key, task.ref.source.platform_id, task.phase, int(not task.stopped), 1, body))
-        db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (key, 1, "legacy:" + version, now_ms(), body))
+        journal.save_snapshot(db, task, "legacy:" + version, now_ms())
 
 
 def _attempt(record, role, ident, owner, generation, stop, version=""):
@@ -219,8 +216,9 @@ def read_issues(runtime, repo, root):
                    "stage_results": r.get("stage_results"), "handoff_record": r.get("handoff"),
                    "authorization": (flow.get("contract") or {}).get("ref"),
                    "sources": flow.get("source_versions") or {}, "host": r.get("worker_host") or r.get("host")}
-        import_task(runtime.journal, task, path, digest(r), payload)
-        runtime.journal.notify(p.platform_id, [ref], "legacy:" + digest(r))
+        version = digest(r)
+        import_task(runtime.journal, task, path, version, payload)
+        runtime.journal.notify(p.platform_id, [ref], "legacy:" + version)
 
 
 def read_reviews(runtime, repo, directory):
@@ -299,9 +297,10 @@ def read_reviews(runtime, repo, directory):
         elif result:
             task.last_error = "Retained Review result requires native reconciliation"
             task.incident = "retained_review@0"
-        import_task(runtime.journal, task, path, digest(r), {"round": r["round"], "phase": r["phase"],
-                    "stop": stopped, "local_error": local_error, "wait_notice": (r.get("wait_notice") or {}).get("state")})
-        runtime.journal.notify(p.platform_id, [ref], "legacy:" + digest(r))
+        version = digest(r)
+        import_task(runtime.journal, task, path, version, {"round": r["round"], "phase": r["phase"], "stop": stopped,
+                    "local_error": local_error, "wait_notice": (r.get("wait_notice") or {}).get("state")})
+        runtime.journal.notify(p.platform_id, [ref], "legacy:" + version)
     # Previous rounds are audit facts only. They must never register execution or callbacks.
     with runtime.journal.transaction() as db:
         db.executemany("INSERT INTO legacy(task,source,version,body) VALUES(?,?,?,?) "

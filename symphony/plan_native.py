@@ -361,13 +361,10 @@ class NativePlans:
         source_data = {**obs.source_data, "plan": facts}
         if kind == TaskKind.MEMBER and saved and saved.publication:
             target = saved.publication["key"]
-            rows = self.runtime.journal.lookup(
-                "SELECT id,status FROM outbox WHERE task=? AND json_extract(body,'$.name')='publish_artifact' "
-                "AND json_extract(body,'$.target')=?", (ref.key, target))
-            if rows:
-                status = rows[0]["status"]
+            if row := self.runtime.journal.callback_for_target(ref, target, "publish_artifact"):
+                status = row["status"]
                 source_data["publication_operation"] = {
-                    "key": target, "id": rows[0]["id"],
+                    "key": target, "id": row["id"],
                     "status": status if status in {"done", "obsolete", "uncertain"} else "pending",
                 }
         watches = list(obs.source_data.get("watches", []))

@@ -119,6 +119,19 @@ class Journal:
             (platform,))
         return [Task.model_validate_json(row[0]) for row in rows]
 
+    @staticmethod
+    def save_snapshot(db: sqlite3.Connection, task: Task, event_id: str, at: int) -> None:
+        body = task.model_dump_json()
+        db.execute("INSERT OR REPLACE INTO tasks(key,platform,phase,active,version,body) VALUES(?,?,?,?,?,?)",
+                   (task.ref.key, task.ref.source.platform_id, task.phase, int(not task.stopped), task.version, body))
+        db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (task.ref.key, task.version, event_id, at, body))
+
+    def callback_for_target(self, ref: TaskRef, target: str, name: str | None = None) -> sqlite3.Row | None:
+        rows = self.lookup("SELECT id,status,receipt FROM outbox WHERE task=? AND json_extract(body,'$.target')=? "
+                           "AND (? IS NULL OR json_extract(body,'$.name')=?) ORDER BY seq LIMIT 1",
+                           (ref.key, target, name, name))
+        return rows[0] if rows else None
+
     def reduce_one(
         self, decide: Callable[[Task, TaskEvent], Transition | None],
         match_callbacks: Callable[[Transition], Sequence[Invocation]], capacity: Callable[[str], int],
@@ -142,13 +155,7 @@ class Journal:
             after = transition.after
             if after.version != before.version + 1 or after.ref != before.ref:
                 raise ValueError("invalid transition version or source")
-            body = after.model_dump_json()
-            db.execute(
-                "INSERT OR REPLACE INTO tasks(key,platform,phase,active,version,body) VALUES(?,?,?,?,?,?)",
-                (row["task"], scope, after.phase.value, int(not after.stopped), after.version, body),
-            )
-            db.execute("INSERT INTO history VALUES(?,?,?,?,?)",
-                       (row["task"], after.version, event.id, event.at, body))
+            self.save_snapshot(db, after, event.id, event.at)
             for call in match_callbacks(transition):
                 db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
                            (call.id, row["task"], after.version, call.model_dump_json()))

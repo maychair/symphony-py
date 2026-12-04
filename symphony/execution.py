@@ -418,11 +418,7 @@ class WorkerExecution:
             while True:
                 if task.ref.kind == TaskKind.WORK:
                     self._check_agreement(task, self.runtime.journal.get(task.ref))
-                rows = self.runtime.journal.lookup(
-                    "SELECT id,status,receipt,error FROM outbox WHERE task=? AND json_extract(body,'$.target')=?",
-                    (task.ref.key, key))
-                if rows:
-                    row = rows[0]
+                if row := self.runtime.journal.callback_for_target(task.ref, key):
                     if row["status"] == "done":
                         receipt = Receipt.model_validate_json(row["receipt"])
                         return {"url": receipt.native_ref, "version": receipt.version}
