@@ -50,16 +50,7 @@ async def verify_webhook(platforms, provider, request):
         delivery = request.headers.get("x-gitlab-event-uuid" if lab else "x-github-delivery", "")
         if lab and not delivery:
             delivery = request.headers.get("idempotency-key", "")
-        attrs = payload.get("object_attributes") or {}
-        if lab:
-            merged = (isinstance(attrs, dict) and event == "Merge Request Hook"
-                      and payload.get("object_kind") == "merge_request"
-                      and attrs.get("action") == "merge" and attrs.get("state") == "merged")
-        else:
-            pull = payload.get("pull_request")
-            merged = (event == "pull_request" and payload.get("action") == "closed"
-                      and isinstance(pull, dict) and pull.get("merged") is True)
-        return platform, refs, delivery, merged
+        return platform, refs, delivery
     raise WebhookError(403, "repository_not_registered")
 
 
@@ -69,13 +60,13 @@ def webhook_app(runtime):
     @app.post("/api/v1/webhooks/{provider}", status_code=202)
     async def webhook(provider: str, request: Request):
         try:
-            platform, refs, delivery, merged = await verify_webhook(runtime.registry.platforms, provider, request)
+            platform, refs, delivery = await verify_webhook(runtime.registry.platforms, provider, request)
         except WebhookError as exc:
             code = str(exc)
             return JSONResponse({"error": {"code": code, "message": code.replace("_", " ")}}, status_code=exc.status)
         if not refs:
             return {"accepted": False, "ignored": True}
-        runtime.notify(platform.platform_id, refs, delivery, merged=merged)
+        runtime.notify(platform.platform_id, refs, delivery)
         return {"accepted": True, "repository": platform.platform_id, "targets": [r.model_dump() for r in refs]}
 
     return app

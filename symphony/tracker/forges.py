@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, datetime
 from fnmatch import fnmatchcase
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 
 from symphony.domain import SourceRef, TaskKind, TaskRef
 from symphony.tracker.decisions import timestamp_us
-from symphony.tracker.repository import NativeRequestError, RepositoryPlatform, native_pages
+from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
 class GitLabPlatform(RepositoryPlatform):
@@ -54,10 +53,7 @@ class GitLabPlatform(RepositoryPlatform):
                        pipeline=item.get("head_pipeline") or {},
                        target=item.get("target_branch") or "", source_branch=item.get("source_branch") or "",
                        author=str(item["author"]["id"]),
-                       approved=approved, **self.reviewer_fields(reviewers),
-                       merged_at=item.get("merged_at"),
-                       merged_version=(item.get("merge_commit_sha") or item.get("squash_commit_sha") or item.get("sha") or "")
-                       if item["state"] == "merged" else "")
+                       approved=approved, **self.reviewer_fields(reviewers))
         return obj
 
     async def change_evidence(self, ref, change):
@@ -136,11 +132,6 @@ class GitLabPlatform(RepositoryPlatform):
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}
 
-    async def merged_refs(self, since):
-        updated = datetime.fromtimestamp(since // 1_000_000, UTC).isoformat()
-        query = urlencode({"state": "merged", "updated_after": updated})
-        return [self.source("mr", item["iid"]) for item in await self.api.pages("/merge_requests?" + query)]
-
     async def notes(self, ref):
         if ref.kind == "mr":
             discussions = await self.api.pages(self.route(ref) + "/discussions")
@@ -218,24 +209,8 @@ class GitHubPlatform(RepositoryPlatform):
             reviewers = item["requested_reviewers"]
             obj.update(head=(item.get("head") or {}).get("sha") or "", base=item["base"]["sha"], target=item["base"]["ref"],
                        author=str(item["user"]["id"]), **self.reviewer_fields(reviewers),
-                       state="merged" if item.get("merged") else item["state"], approved=False,
-                       merged_at=item.get("merged_at"),
-                       merged_version=item.get("merge_commit_sha") if item.get("merged") else "")
+                       state="merged" if item.get("merged") else item["state"], approved=False)
         return obj
-
-    async def merged_refs(self, since):
-        refs = []
-        async for items in native_pages(self.api.request, "/pulls?state=closed&sort=updated&direction=desc",
-                                        error="Native closed pull request list must be an array"):
-            for item in items:
-                updated = timestamp_us(item.get("updated_at"))
-                if not updated:
-                    raise ValueError("Native closed pull request has no valid updated_at")
-                if updated < since:
-                    return refs
-                if timestamp_us(item.get("merged_at")) >= since:
-                    refs.append(self.source("pr", item["number"]))
-        return refs
 
     async def change_evidence(self, ref, change):
         head = change["head"]

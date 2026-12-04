@@ -358,14 +358,9 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     attempt = task.attempt
     if event.kind in NATIVE_EVENTS:
         obs = event.native_observation(old)
-        if obs == old and not (task.ref.kind == TaskKind.REVIEW and task.merge_cleanup == "pending"
-                               and task.stopped and obs.native_state == "merged"):
+        if obs == old:
             return None
         task.observation = obs
-        if (task.ref.kind == TaskKind.REVIEW and not task.merge_cleanup and obs.native_state == "merged"
-                and obs.source_data.get("merge_cleanup_enabled") is True
-                and (old and old.native_state != "merged" or obs.source_data.get("merge_cleanup_scan") is True)):
-            task.merge_cleanup = "pending"
         if task.ref.kind == TaskKind.WORK:
             _issue_observed(task, obs, old, policy, at)
     elif event.kind == EventKind.COMMENT_JUDGED:
@@ -391,14 +386,10 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         if task.clock_at == at:
             return None
     elif event.kind == EventKind.MERGE_REQUESTED:
-        if task.ref.kind != TaskKind.REVIEW or task.merge_cleanup:
-            return None
-        task.merge_cleanup = "pending"
+        return None
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
-        elif data.get("action") == "merge_cleanup" and task.merge_cleanup == "queued":
-            task.merge_cleanup = "done"
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
             if task.question.pop("legacy_notice_retry", False):
@@ -470,9 +461,6 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     task.clock_at = max(at, task.clock_at)
     if task.ref.kind == TaskKind.REVIEW:
         task.phase = _review_phase(task, old, policy, at)
-        if (task.merge_cleanup == "pending" and task.stopped
-                and task.observation and task.observation.native_state == "merged"):
-            task.merge_cleanup = "queued"
     else:
         task.phase = _issue_phase(task, policy, at)
     task.charging = _billable(task)

@@ -186,8 +186,6 @@ class Service:
         if lab and not tracker.get("provider"):
             provider["active_states"] = tracker.get("active_states", ["Todo", "In Progress"])
             provider["terminal_states"] = tracker.get("terminal_states", ["Done", "Closed", "Cancelled"])
-        if "merge_cleanup_command" in ws:
-            provider["merge_cleanup"] = True
         if provider.get("delegated_authority"):
             delegation = provider["delegated_authority"]
             principal = delegation.get("principal")

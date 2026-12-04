@@ -229,10 +229,6 @@ class WorkerExecution:
             actions["release_workspace"] = task.cleanup_due
         if task.ref.kind == TaskKind.REVIEW and not before.stopped and task.stopped and task.attempt.workspace:
             actions["return_execution_workspace"] = task.attempt.owner
-        if (task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command")
-                and task.merge_cleanup == "queued" and before.merge_cleanup != "queued"):
-            obs = task.observation
-            actions["merge_cleanup"] = obs.source_data.get("merged_version") or obs.review_revision
         return [invocation(change, "@execution", name, target) for name, target in actions.items()]
 
     def _receipt_path(self, call):
@@ -267,7 +263,7 @@ class WorkerExecution:
                 stop.set()
             elif not current.stopped and current.attempt.owner == task.attempt.owner:
                 await self.recover(current)
-        elif call.name in {"release_workspace", "merge_cleanup"}:
+        elif call.name == "release_workspace":
             receipt = await self._cleanup(call)
         elif call.name == "return_execution_workspace":
             if not task.stopped or not task.attempt.stop_evidence:
@@ -746,22 +742,13 @@ class WorkerExecution:
         task = call.transition.after
         fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
         current = self.runtime.journal.get(task.ref)
-        release = call.name == "release_workspace"
-        if release and (not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions):
+        if not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions:
             raise ValueError("Current closure, owner or source evidence changed")
-        if not release and fresh.native_state != "merged":
-            raise ValueError("Merge cleanup lacks native merge")
-        if not release and (fresh.source_data.get("merged_version") or fresh.review_revision) != call.target:
-            raise ValueError("Native merge version changed")
-        key = "issue_cleanup_command" if release else "merge_cleanup_command"
         hint = {"provider": getattr(self.platform, "provider", "local"), "project": getattr(self.platform, "slug", self.platform.scope),
-                "iid": task.ref.source.key, "url": fresh.url}
-        hint.update({"closed_at": fresh.closed_at} if release else {"merged_version": call.target})
-        if not release and hint["provider"] == "gitlab":
-            hint.update(project_id=int(task.ref.source.scope), iid=int(task.ref.source.key))
+                "iid": task.ref.source.key, "url": fresh.url, "closed_at": fresh.closed_at}
         workspace = self.raw.get("workspace", {})
         async with self.cleanup_lock:
-            command = workspace.get(key)
+            command = workspace.get("issue_cleanup_command")
             if command:
                 env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": call.id,
                        "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
@@ -770,9 +757,8 @@ class WorkerExecution:
                 async with child_deadline(proc, self.tick_timeout):
                     await proc.communicate()
                 if proc.returncode:
-                    raise RuntimeError(f"{key} exited {proc.returncode}")
-            if release:
-                self.pool.release(current, call.target)
+                    raise RuntimeError(f"issue_cleanup_command exited {proc.returncode}")
+            self.pool.release(current, call.target)
             return Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
 
     async def shutdown(self):

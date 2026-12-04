@@ -195,15 +195,14 @@ class Journal:
             db.execute("UPDATE outbox SET status='uncertain',due=0 WHERE status='sending'")
             db.execute("UPDATE hints SET tries=0,due=0 WHERE tries>=0")
 
-    def notify(self, platform: str, refs: Sequence[SourceRef], delivery: str = "", *, events: Sequence[TaskEvent] = ()) -> None:
-        if any(ref.platform_id != platform for ref in refs) or any(event.task.source not in refs for event in events):
+    def notify(self, platform: str, refs: Sequence[SourceRef], delivery: str = "") -> None:
+        if any(ref.platform_id != platform for ref in refs):
             raise ValueError("hint outside registered source")
         with self.transaction() as db:
             if delivery:
                 row = db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?)", (platform, delivery))
                 if not row.rowcount:
                     return
-            self._enqueue(db, events)
             for ref in refs:
                 db.execute(
                     "INSERT INTO hints(key,platform,ref,generation) VALUES(?,?,?,1) "

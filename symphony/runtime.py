@@ -96,17 +96,13 @@ class Runtime:
         self.journal.ingest(event.task.source.platform_id, [event])
         self.wake.set()
 
-    def notify(self, owner: str, refs: Sequence[SourceRef], delivery: str = "", *, merged=False) -> None:
+    def notify(self, owner: str, refs: Sequence[SourceRef], delivery: str = "") -> None:
         platform = self.registry.platforms[owner]
         related = []
         for ref in refs:
             platform.check_scope(ref)
             related.extend(self.journal.routing_dependencies(ref))
-        merge_events = [TaskEvent(task=TaskRef(source=ref, kind=TaskKind.REVIEW), kind=EventKind.MERGE_REQUESTED,
-                                  id="merge:" + digest([delivery or uuid.uuid4().hex, ref.model_dump(mode="json")]), at=now_ms())
-                        for ref in refs if merged and ref.kind == platform.change_kind
-                        and platform.enable_merge_cleanup and platform.wants(ref)]
-        self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery, events=merge_events)
+        self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery)
         self.wake.set()
 
     async def _listen(self, platform: TaskPlatform) -> None:
@@ -257,6 +253,9 @@ class Runtime:
             return
         if task.ref.kind.retired or call.handler == "@plans":
             self.journal.skip_call(call, "Cross-repository plans were removed")
+            return
+        if call.name == "merge_cleanup":
+            self.journal.skip_call(call, "Post-merge cleanup was removed")
             return
         current = self.journal.get(task.ref)
         if current is None:

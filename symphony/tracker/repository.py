@@ -187,14 +187,6 @@ class RepositoryPlatform(TaskPlatform):
         self.legacy_states = provider.get("active_states", [])
         self.legacy_terminal = set(provider.get("terminal_states", []))
         self.only = provider.get("include", {})
-        self.enable_merge_cleanup = provider.get("merge_cleanup") is True
-        self.merge_cleanup_since = 0
-        if "merge_cleanup_since" in provider:
-            value = provider["merge_cleanup_since"]
-            if (not self.enable_merge_cleanup or self.event_driven or not isinstance(value, str)
-                    or not 0 < timestamp_us(value) <= now_ms() * 1000):
-                raise ValueError("merge_cleanup_since requires polling, merge cleanup, and a past timestamp with timezone")
-            self.merge_cleanup_since = timestamp_us(value)
 
     @property
     def native_scope(self):
@@ -289,16 +281,15 @@ class RepositoryPlatform(TaskPlatform):
                 query = urlencode({"state": self.open_state, "labels": label})
                 refs.extend(self.source("issue", row[self.number_field])
                             for row in await self.api.pages("/issues?" + query) if lab or "pull_request" not in row)
-        watch_merges = self.enable_merge_cleanup and not self.event_driven
         review = self.policy.review_enabled and (self.reviewer or not lab)
-        if not (watch_merges or review):
+        if not review:
             return refs
         filters = {"state": self.open_state}
-        if lab and not watch_merges:
+        if lab:
             filters["reviewer_id"] = self.reviewer
         route = self.change_route.rstrip("/") + "?" + urlencode(filters)
         for row in await self.api.pages(route):
-            if lab or watch_merges or any(
+            if lab or any(
                     str(actor["id"]) == self.reviewer for actor in row["requested_reviewers"]):
                 refs.append(self.source(self.change_kind, row[self.number_field]))
         return refs
@@ -382,7 +373,7 @@ class RepositoryPlatform(TaskPlatform):
 
     def wants(self, ref: SourceRef) -> bool:
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
-                                      else (self.policy.review_enabled or self.enable_merge_cleanup))
+                                      else self.policy.review_enabled)
 
     def stopped_review_result(self, attempt, fixed):
         if not (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
@@ -453,55 +444,26 @@ class RepositoryPlatform(TaskPlatform):
                   "policy_sha": self.instructions, "round": task.generation, "work": snapshot.source_data["work"]}
         return {"url": snapshot.url, "revision": fixed, "record": record, "files": result, "marker": snapshot.review_marker}
 
-    @abstractmethod
-    async def merged_refs(self, since: int) -> list[SourceRef]:
-        """Find native changes updated within the polling watermark."""
-
     async def listen(self, cursor: dict, emit) -> None:
         observed = ObservationCursor(cursor, self.previous, prefix="poll:")
         cursor = observed.data
-        scan_merges = self.enable_merge_cleanup and not self.event_driven
-        if scan_merges and "merge_poll_start" not in cursor:
-            start = self.merge_cleanup_since or now_ms() // 1000 * 1_000_000
-            cursor.update(merge_poll_start=start, merge_poll_cursor=start)
-            await emit([], cursor)
         while True:
             if not self.event_driven or self.refresh.is_set():
                 self.refresh.clear()
-                watermark = now_ms() * 1000
-                since, recent = 0, set()
-                if scan_merges:
-                    since = max(cursor["merge_poll_start"], cursor["merge_poll_cursor"] - 2_000_000)
-                    recent = set(await self.merged_refs(since))
                 refs = ([self.source(kind, key) for kind, keys in self.only.items() for key in keys]
                         if self.only else list(await self.list_refs()))
                 refs.extend(self.tracked_sources())
-                refs.extend(sorted(recent, key=lambda ref: int(ref.key)))
-                merge_reads_complete = True
                 for ref in dict.fromkeys(refs):
                     if not self.wants(ref):
                         continue
                     try:
                         for tr, obs in await self.read_tasks(ref):
-                            prior = None
-                            if scan_merges and obs.native_state == "merged":
-                                prev = self.previous(tr)
-                                prior = prev.observation if prev else None
-                                merged_at = obs.source_data.get("merged_at", 0)
-                                scan_confirmed = ref in recent and since <= merged_at
-                                if scan_confirmed or prior and prior.source_data.get("merge_cleanup_scan") is True:
-                                    obs.source_data["merge_cleanup_scan"] = True
-                            if event := observed.event(tr.key, tr, obs, prior):
+                            if event := observed.event(tr.key, tr, obs):
                                 await emit([event], cursor)
                     except NativeRequestError as exc:
                         if exc.identity_failure or exc.retry_at:
                             raise
-                        if ref in recent:
-                            merge_reads_complete = False
                         self.health[ref.key] = str(exc)
-                if scan_merges and merge_reads_complete:
-                    cursor["merge_poll_cursor"] = max(cursor["merge_poll_cursor"], watermark)
-                    await emit([], cursor)
             try:
                 await asyncio.wait_for(self.refresh.wait(), None if self.event_driven else self.interval)
             except TimeoutError:
@@ -537,10 +499,7 @@ class RepositoryPlatform(TaskPlatform):
             return Observation(**common, assigned_review=self.reviewer in obj["reviewers"], prior_review=prior,
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
-                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
-                                            "merged_version": obj.get("merged_version", ""),
-                                            "merged_at": timestamp_us(obj.get("merged_at")),
-                                            "merge_cleanup_enabled": self.enable_merge_cleanup})
+                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
