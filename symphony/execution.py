@@ -438,34 +438,31 @@ class WorkerExecution:
             raise AgreementChanged("The execution's authorized agreement changed")
 
     async def _issue_manifest(self, task, agreement, items):
+        error = "Manifest does not cover the authorized deliverables and criteria"
+        if not isinstance(items, list):
+            raise ValueError(error)
         reports = {}
-        if isinstance(items, list):
-            normalized = []
-            for item in items:
-                if isinstance(item, dict) and item.get("kind") == "report" and "body" in item:
-                    ident, body = item.get("id"), item["body"]
-                    if (set(item) != {"id", "kind", "body", "criteria"} or not isinstance(ident, str)
-                            or not isinstance(body, str) or not body.strip()
-                            or re.search(r"^\s*/[A-Za-z]|<!--\s*symphony-", body, re.MULTILINE | re.IGNORECASE)):
-                        raise ValueError("Report requires its declared ID, criteria and a plain report body")
-                    reports[ident] = body.rstrip()
-                    item = {k: v for k, v in item.items() if k != "body"}
-                    item.update(url="pending:" + ident, version=digest(reports[ident]))
-                normalized.append(item)
-            items = normalized
-        manifest = {"contract": agreement.ref, "items": items}
+        normalized = []
+        for item in items:
+            if isinstance(item, dict) and item.get("kind") == "report" and "body" in item:
+                ident, body = item.get("id"), item["body"]
+                if (set(item) != {"id", "kind", "body", "criteria"} or not isinstance(ident, str)
+                        or not isinstance(body, str) or not body.strip()
+                        or re.search(r"^\s*/[A-Za-z]|<!--\s*symphony-", body, re.MULTILINE | re.IGNORECASE)):
+                    raise ValueError("Report requires its declared ID, criteria and a plain report body")
+                reports[ident] = body.rstrip()
+                item = {key: value for key, value in item.items() if key != "body"}
+                item.update(url="pending:" + ident, version=digest(reports[ident]))
+            normalized.append(item)
+        manifest = {"contract": agreement.ref, "items": normalized}
         if not agreement.manifest_items(manifest):
-            raise ValueError("Manifest does not cover the authorized deliverables and criteria")
-        if reports:
-            resolved = []
-            for item in items:
-                if item["id"] in reports:
-                    receipt = await self._artifact(task, "report", reports[item["id"]])
-                    if not receipt["url"] or receipt["version"] != item["version"]:
-                        raise ValueError("Published report does not match its submitted body")
-                    item = {**item, "url": receipt["url"]}
-                resolved.append(item)
-            manifest["items"] = resolved
+            raise ValueError(error)
+        for index, item in enumerate(normalized):
+            if item["id"] in reports:
+                receipt = await self._artifact(task, "report", reports[item["id"]])
+                if not receipt["url"] or receipt["version"] != item["version"]:
+                    raise ValueError("Published report does not match its submitted body")
+                normalized[index] = {**item, "url": receipt["url"]}
         return manifest
 
     async def _tool(self, task, name, args):
