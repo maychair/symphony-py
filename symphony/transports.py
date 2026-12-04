@@ -141,7 +141,8 @@ class CodexNative(JsonProcess):
         await self.send({"method": "initialized", "params": {}})
 
     async def bind(self, previous=""):
-        common = {"cwd": self.native_cwd, "model": self.model, "config": {"model_reasoning_effort": self.effort},
+        common = {"cwd": self.native_cwd, "model": self.model,
+                  "config": {"model_reasoning_effort": self.effort} if self.effort else {},
                   "approvalPolicy": self.config.get("approval_policy", "never"),
                   "sandbox": self.config.get("thread_sandbox", "workspace-write")}
         if previous:

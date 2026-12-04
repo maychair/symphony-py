@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import respx
@@ -11,6 +11,7 @@ from symphony.execution import WorkerExecution
 from symphony.execution_adapter import ExecutionBinding
 from symphony.settings import Service
 from symphony.tracker.services import JiraPlatform
+from symphony.transports import CodexNative
 
 
 @pytest.mark.asyncio
@@ -100,3 +101,16 @@ async def test_ingress_only_runs_without_an_executor(tmp_path, monkeypatch):
             service.make_runtime()
     finally:
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_uses_cli_default_when_effort_is_not_configured(tmp_path):
+    session = CodexNative({"command": "codex app-server"}, tmp_path, {}, model=None, effort=None)
+    session.rpc = AsyncMock(return_value={"thread": {"id": "thread", "cwd": str(tmp_path)}})
+
+    await session.bind()
+
+    method, params = session.rpc.call_args.args
+    assert method == "thread/start"
+    assert "model_reasoning_effort" not in params["config"]
+    assert session.thread == "thread"
