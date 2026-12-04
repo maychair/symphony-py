@@ -1,15 +1,11 @@
 import json
-from contextlib import closing
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from symphony.domain import (
     Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition,
 )
-from symphony import ingress as ingress_module
-from symphony.ingress import Ingress
 from symphony.journal import Journal
 from symphony.observability import Views, task_app
 from symphony.platform import StateCallback, TaskPlatform, invocation
@@ -80,95 +76,6 @@ def seed(runtime, obs, *, previous=None, phase=Phase.READY):
     with runtime.journal.transaction() as db:
         runtime.journal.save_snapshot(db, task, "seed", 1)
     return task.ref
-
-
-@pytest.mark.asyncio
-async def test_ingress_retries_ignored_live_destination(tmp_path, monkeypatch):
-    now = 100
-    monkeypatch.setattr(ingress_module, 'time', SimpleNamespace(time=lambda: now))
-    runtime, platform = scheduler(tmp_path)
-    route = tmp_path / "route"
-    route.write_text("8092")
-    directory = tmp_path / "ingress"
-    ingress = Ingress(directory, route, {platform.platform_id: platform}, 8093)
-    body = b'{"project":{"id":20},"object_kind":"issue"}'
-    ingress.accept(platform, "gitlab", "fixture-delivery", "Issue Hook", body)
-    delivery = ingress.pending()
-
-    transport = httpx.ASGITransport(app=task_app(runtime))
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(ValueError, match="did not acknowledge"):
-            await ingress.forward(client, 8092, delivery)
-        assert runtime.journal.lookup("SELECT id FROM deliveries") == []
-        ingress = Ingress(directory, route, {platform.platform_id: platform}, 8093)
-        assert ingress.pending() is None
-        now += 1
-        assert ingress.pending() == delivery
-
-        issue(platform, key="1")
-        await ingress.forward(client, 8092, delivery)
-        assert ingress.pending() is None
-        assert runtime.journal.lookup("SELECT id FROM deliveries")[0][0] == "fixture-delivery"
-
-    with closing(ingress.connect()) as db:
-        assert db.execute("SELECT destination, body FROM delivery").fetchone() == (8092, None)
-
-
-@pytest.mark.asyncio
-async def test_ingress_retains_an_unreadable_acknowledgment(tmp_path):
-    _, platform = scheduler(tmp_path)
-    route = tmp_path / "route"
-    route.write_text("8092")
-    ingress = Ingress(tmp_path / "ingress", route, {platform.platform_id: platform}, 8093)
-    ingress.accept(platform, "gitlab", "fixture-delivery", "Issue Hook", b"{}")
-    delivery = ingress.pending()
-
-    transport = httpx.MockTransport(lambda request: httpx.Response(202, text="not JSON"))
-    async with httpx.AsyncClient(transport=transport) as client:
-        with pytest.raises(ValueError, match="invalid acknowledgment"):
-            await ingress.forward(client, 8092, delivery)
-    with closing(ingress.connect()) as db:
-        assert db.execute("SELECT attempts, body FROM delivery").fetchone() == (1, b"{}")
-
-
-@pytest.mark.parametrize("limit", [0, 2])
-@pytest.mark.asyncio
-async def test_failed_webhook_has_durable_budget_and_does_not_block_other_repo(tmp_path, monkeypatch, limit):
-    now = 100
-    monkeypatch.setattr(ingress_module, "time", SimpleNamespace(time=lambda: now))
-    route = tmp_path / "route"
-    route.write_text("8092")
-    platforms = {name: SimpleNamespace(platform_id=name, provider="gitlab", event_driven=True, secret="fixture")
-                 for name in ("a", "b")}
-    directory = tmp_path / "ingress"
-    queue = Ingress(directory, route, platforms, 8093, limit)
-    for name, platform in platforms.items():
-        queue.accept(platform, "gitlab", name, "Issue Hook", name.encode())
-    calls = []
-
-    def respond(request):
-        name = request.content.decode()
-        calls.append(name)
-        return httpx.Response(202, json={"accepted": name == "b"})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-        for _ in range(limit + 2):
-            row = queue.pending()
-            if row[1] == "a":
-                with pytest.raises(ValueError, match="did not acknowledge"):
-                    await queue.forward(client, 8092, row)
-            else:
-                await queue.forward(client, 8092, row)
-            now += 1
-            queue = Ingress(directory, route, platforms, 8093, limit)
-    assert calls == ["a", "b"] + ["a"] * limit
-    queue.accept(platforms["a"], "gitlab", "a", "Issue Hook", b"a")
-    assert queue.pending() is None
-    with closing(queue.connect()) as db:
-        assert db.execute("SELECT body FROM delivery ORDER BY seq").fetchall() == [(b"a",), (None,)]
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=queue.app()), base_url="http://test") as client:
-        status = (await client.get("/api/v1/ingress")).json()
-        assert (status["pending"], status["exhausted"]) == (1, 1)
 
 
 @pytest.mark.asyncio

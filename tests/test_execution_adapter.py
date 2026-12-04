@@ -69,19 +69,6 @@ async def test_new_adapter_cannot_restart_an_old_attempt(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_ingress_only_runs_without_an_executor(tmp_path, monkeypatch):
-    monkeypatch.delenv("SYMPHONY_EXECUTION_CONFIG", raising=False)
-    workflow = Path(__file__).resolve().parents[1] / "examples/local/WORKFLOW.md"
-    service = await Service(workflow, tmp_path).load(ingress_only=True)
-    try:
-        assert len(service.repositories) == 1
-        with pytest.raises(ValueError, match="Execution configuration required"):
-            service.make_runtime()
-    finally:
-        await service.close()
-
-
-@pytest.mark.asyncio
 async def test_codex_uses_cli_default_when_effort_is_not_configured(tmp_path):
     session = CodexNative({"command": "codex app-server"}, tmp_path, {}, model=None, effort=None)
     session.rpc = AsyncMock(return_value={"thread": {"id": "thread", "cwd": str(tmp_path)}})

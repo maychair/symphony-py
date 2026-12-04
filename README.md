@@ -151,21 +151,19 @@ make check
 | Pyright | 检查领域模型、平台回调、执行适配器接口、两种内置会话工厂的静态用例和 Judge 模块。新增适配器时，通过[会话契约用例](tests/typing_sessions.py) 核对宿主读取的属性、调用的方法和回调返回类型。 |
 | Import Linter | 检查状态迁移核心与平台、执行及持久化模块的依赖边界，以及执行宿主到具体 CLI 的依赖链。平台变化通过 `TaskEvent` 进入 [advance](symphony/lifecycle.py)，执行工具通过 [ExecutionBinding](symphony/execution_adapter.py) 装配。 |
 
-自动重试的次数、耗尽后是否给其他工作项机会，仍需按 [ADR-005](ADRs.md#adr-005) 验证行为。Webhook 的现成正例见 [队列回归测试](tests/test_repair_runtime.py)。
+自动重试的次数、耗尽后是否给其他工作项机会，仍需按 [ADR-005](ADRs.md#adr-005) 验证行为。发布操作的回读见 [队列回归测试](tests/test_repair_runtime.py)。
 
 ## 从 Elixir 服务切换
 
 为候选 wheel 使用独立的安装路径和状态目录，保留旧版可执行文件和原日志。使用生产 `SERVICE.md` 的环境运行 `symphony SERVICE.md --preflight`，核对各仓库身份、监听方式和构建。生产端口可继续由 Apache 提供原入口。
 
-切换与回退时，用 `symphony SERVICE.md --port 8093 --state-dir ./handover --ingress-route ./webhook-target` 启动独立的 webhook 入口。让 Apache 把原 webhook 路径转到这个端口。路由文件应通过原子重命名更新，内容为 `hold` 或当前调度服务的本机端口。入口先把已通过验证的投递落盘，再返回 202。`GET http://127.0.0.1:8093/api/v1/ingress` 可查询待转发数、已到达位置、已转发位置和转发错误。后端不可用时，入口保留待转发事件，并按原投递 ID 重试。用 `--ingress-max-retries N` 设置每条事件首次投递后的最大重试次数（默认 3，设为 0 时仅投递一次）。每次发送前将次数落盘。失败事件延后再试，其他已到期的事件可先投递。次数用尽后保留正文并停止自动投递，状态中的 `exhausted` 表示这类事件数，已包含在 `pending` 中。
-
-切换前先暂停旧版的新派工和 Review 发现，确认在途执行、待处理写入和工作区所有权，然后把入口置为 `hold` 并等待 `in_flight` 为空。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将入口转到 8092，核对启动日志、构建、原生回读、队列位置和待确认写入，再撤下暂停文件。
+切换前先暂停旧版的新派工和 Review 发现，核对在途执行、待处理写入和工作区所有权。停止 Elixir 后，用 `symphony SERVICE.md --port 8092 --state-dir ./python-state --drain-file ./pause-claims --json-log` 启动候选版。将平台的 webhook 或反向代理直接指向新服务，核对启动日志和原生回读，再撤下暂停文件。
 
 切换时将 `tracker.provider.ready_since` 设为本次接管的时间，使用带时区的 ISO 8601 值。旧标签按已有候选评论回读，接管时间之后的新标签才可直接确认普通 Issue 正文。
 
 轮询仓库会记录合并扫描位置，补查两次轮询或重启期间完成的合并。首次接管时，如果事件入口未覆盖切换窗口，可在启用合并清理的轮询仓库设置 `tracker.provider.merge_cleanup_since`，填入切换窗口起点的带时区时间。未设置时，从第一次扫描开始记录。
 
-回退前再次设置暂停文件并确认在途执行和写入有结果。入口处于 `hold` 且没有转发中的投递后，停止 Python，再以原状态目录启动 Elixir。核对旧版构建和监听恢复后，将入口转回旧端口并检查积压。为这两个进程分别保留各自的状态目录。
+回退前设置暂停文件并核对在途执行和写入，再停止 Python，使用原状态目录启动 Elixir。核对旧版构建和监听恢复后，将 webhook 指回旧服务。为两个进程分别保留各自的状态目录。
 
 ## 许可证
 

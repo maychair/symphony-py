@@ -7,7 +7,6 @@ Symphony 把来源平台上的任务交给 AI 执行器，并根据可核实的�
 ```mermaid
 flowchart LR
     P["来源平台"] -->|观察与决定| R["Runtime"]
-    I["可选 webhook 转发入口"] -->|已持久化的通知| R
     R -->|入队、消费事件| J["SQLite Journal"]
     J -->|任务快照和事件| S["advance"]
     S -->|迁移结果| J
@@ -42,8 +41,6 @@ flowchart LR
 ## 失败与恢复
 
 `Journal.reduce_one` 在同一事务中消费输入、写入快照和历史、记录待执行动作。事务完成后进程退出，未完成的动作仍可从队列找回。远端请求可能已经生效而本地尚未收到响应，遇到这种情况，`Runtime.dispatch` 调用对应处理器的 `readback`，结合当前任务判断确认、延后、跳过或执行。SQLite 的原子性覆盖本地写入，远端重复执行风险需要每类动作的回读逻辑处理。[Journal](../symphony/journal.py) · [Runtime](../symphony/runtime.py)
-
-可选的 webhook 转发入口单独保存每条通知。发送前记录尝试次数，接收端确认后清除正文。拒收的事件延后重试，其他到期事件可以先投递。次数耗尽时保留正文，状态接口的 `exhausted` 计数随之增加。配置 `--ingress-max-retries 0` 表示只发一次。[入口实现](../symphony/ingress.py) · [次数约定](../ADRs.md#adr-005)
 
 ## 扩展入口
 

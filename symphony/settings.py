@@ -90,8 +90,8 @@ class Service:
         self.topology = ""
         self.binding = binding
 
-    async def load(self, *, ingress_only=False):
-        if self.binding is None and not ingress_only:
+    async def load(self):
+        if self.binding is None:
             self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         definitions = self.raw.get("repositories")
         if definitions is None:
