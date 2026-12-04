@@ -89,6 +89,8 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 内置执行适配器为 `symphony.transports:CodexAdapter` 和 `symphony.cursor_native:CursorAdapter`。从 OMP 升级时，先在旧部署停止现有执行，再切换适配器。保留原状态目录以读取既有 OMP 执行历史。
 
+Codex 适配器默认以 bypass 模式启动和恢复会话，允许完整文件系统访问，并且不请求交互审批。部署可在 `options` 中显式设置 `thread_sandbox` 和 `approval_policy`，例如 `workspace-write` 和 `never`。
+
 以下是配置结构示例。将模块和类替换为服务 Python 环境中已安装的实现。
 
 ```json

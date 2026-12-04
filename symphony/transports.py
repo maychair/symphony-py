@@ -136,7 +136,7 @@ class CodexNative:
         common = {"cwd": self.native_cwd, "model": self.model,
                   "config": {"model_reasoning_effort": self.effort} if self.effort else {},
                   "approvalPolicy": self.config.get("approval_policy", "never"),
-                  "sandbox": self.config.get("thread_sandbox", "workspace-write")}
+                  "sandbox": self.config.get("thread_sandbox", "danger-full-access")}
         if previous:
             self.thread = previous
             if not await self.idle():

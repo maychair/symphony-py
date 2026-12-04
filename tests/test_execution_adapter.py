@@ -113,6 +113,8 @@ async def test_codex_uses_cli_default_when_effort_is_not_configured(tmp_path):
     method, params = session.rpc.call_args.args
     assert method == "thread/start"
     assert "model_reasoning_effort" not in params["config"]
+    assert params["sandbox"] == "danger-full-access"
+    assert params["approvalPolicy"] == "never"
     assert session.thread == "thread"
 
 
