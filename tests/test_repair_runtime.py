@@ -281,3 +281,31 @@ async def test_native_publication_recovers_without_reposting_after_lost_receipt(
     assert row["status"] == "done"
     assert json.loads(row["receipt"])["native_ref"] == url
     assert [note["body"] for note in notes] == [body]
+
+
+def test_current_and_retained_observations_decode_the_same_atomic_read():
+    from symphony.domain import Decision, digest
+    from symphony.platform import observation_event
+
+    ref = TaskRef(source=source("1"))
+    before = Observation(source=ref.source, title="Before")
+    after = before.model_copy(update={
+        "title": "After",
+        "routed": True,
+        "decisions": [Decision(ref="reply", action="reply", at=1, actor="owner")],
+    })
+    event = observation_event(ref, after, before, "scan:1")
+    assert event.kind == EventKind.REPLY_RECORDED and event.actor == "owner" and event.evidence == "reply"
+
+    retained_data = after.model_dump(mode="json")
+    retained = event.model_copy(update={
+        "baseline_revision": digest(before),
+        "changes": {group: {field: retained_data.pop(field)} for group, field in (
+            ("readiness", "routed"), ("attributes", "title"), ("replies", "decisions"),
+        )},
+        "data": retained_data,
+    })
+    for encoded in (event, retained):
+        decoded = TaskEvent.model_validate_json(encoded.model_dump_json())
+        assert decoded.native_observation() == after
+        assert decoded.native_observation(before) == after

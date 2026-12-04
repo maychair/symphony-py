@@ -35,37 +35,21 @@ class StateCallback:
 
 def observation_event(ref: TaskRef, obs: Observation, previous: Observation | None, serial: str,
                       *, revision: str = "") -> TaskEvent:
-    kind = EventKind.OBSERVED
-    changes = {}
-    actor, evidence = "", obs.url
-    facts = obs.model_dump(mode="json")
-    baseline = ""
+    kind, actor, evidence = EventKind.OBSERVED, "", obs.url
     if previous:
-        changed = {k for k in facts if getattr(obs, k) != getattr(previous, k)}
-        readiness = {"routed", "routing_removal", "assigned_review", "assignees"} & changed
-        evidence_fields = {"versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
-                           "review_revision", "review_inputs", "prior_review", "marked_comments"} & changed
-        if readiness:
-            changes["readiness"] = {k: facts.pop(k) for k in readiness}
-            kind = EventKind.READINESS_CHANGED
         replies = [d for d in obs.decisions if d.action == "reply" and d not in previous.decisions]
+        readiness = ("routed", "routing_removal", "assigned_review", "assignees")
+        fields = ("versions", "artifact_kinds", "change_evidence", "delivered", "dependencies_met",
+                  "review_revision", "review_inputs", "prior_review", "marked_comments")
         if replies:
-            changes["replies"] = {"decisions": facts.pop("decisions")}
-            actor, evidence = replies[-1].actor, replies[-1].ref
-            kind = EventKind.REPLY_RECORDED
-        if evidence_fields:
-            changes["evidence"] = {k: facts.pop(k) for k in evidence_fields}
-            if kind == EventKind.OBSERVED:
-                kind = EventKind.EVIDENCE_CHANGED
-        remaining = changed.intersection(facts)
-        if remaining:
-            changes["attributes"] = {k: facts.pop(k) for k in remaining}
-        if changes:
-            baseline = digest(previous)
+            kind, actor, evidence = EventKind.REPLY_RECORDED, replies[-1].actor, replies[-1].ref
+        elif any(getattr(obs, field) != getattr(previous, field) for field in readiness):
+            kind = EventKind.READINESS_CHANGED
+        elif any(getattr(obs, field) != getattr(previous, field) for field in fields):
+            kind = EventKind.EVIDENCE_CHANGED
     revision = revision or digest(obs)
     return TaskEvent(task=ref, kind=kind, id=digest([ref.key, serial, revision]), at=now_ms(),
-                     source_version=revision, baseline_revision=baseline, actor=actor, evidence=evidence,
-                     changes=changes, data=facts)
+                     source_version=revision, actor=actor, evidence=evidence, data=obs.model_dump(mode="json"))
 
 
 class ObservationCursor:
