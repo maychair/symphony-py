@@ -6,18 +6,19 @@ import fcntl
 import json
 import os
 import re
-import shlex
 import signal
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 import jinja2
 
+from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
-from symphony.domain import FINAL_REVIEW_STATUSES, Attempt, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.domain import FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
-from symphony.platform import invocation, now_ms, observation_event
+from symphony.platform import invocation, now_ms, observation_event, owns_review
 from symphony.tracker.decisions import trailer
 from symphony.tracker.files import write_atomic
 
@@ -45,18 +46,10 @@ async def validator_output(command, cwd, env, timeout):
     finally:
         proc = await starting
         try:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            signal_group(proc, signal.SIGKILL)
             async with asyncio.timeout(5):
                 await proc.wait()
-                while True:
-                    try:
-                        os.killpg(proc.pid, 0)
-                    except ProcessLookupError:
-                        break
-                    await asyncio.sleep(0.05)
+                await wait_group(proc, interval=0.05)
         except (OSError, TimeoutError) as exc:
             raise ValidatorStopUnconfirmed("Review validator process group did not confirm shutdown") from exc
     if proc.returncode:
@@ -135,9 +128,7 @@ class WorkspacePool:
                 if occupied >= self.limit:
                     raise ValueError("No free clean workspace slot")
             name = task.ref.kind.value + "-" + task.ref.key
-            if task.ref.kind == TaskKind.MEMBER:
-                name += f"-{task.attempt.role}-{task.generation}"
-            elif task.ref.kind == TaskKind.REVIEW:
+            if task.ref.kind == TaskKind.REVIEW:
                 name += f"-{task.generation}"
             directory = self.root / name
             if directory.is_symlink() or directory.exists() and (not directory.is_dir() or not row and any(directory.iterdir())):
@@ -161,7 +152,7 @@ class WorkspacePool:
         with file_lock(self.ledger / "lock"):
             path = self.lease_path(task)
             row = read_record(path)
-            if not row and (not task.attempt or not task.attempt.workspace or task.attempt.legacy):
+            if not row and (not task.attempt or not task.attempt.workspace):
                 return
             if not row or not task.attempt or row["owner"] != task.attempt.owner or row["task"] != task.ref.key:
                 raise ValueError("Cannot return another task's workspace")
@@ -176,42 +167,35 @@ class WorkerExecution:
         self.instructions = instructions
         workspace = raw.get("workspace") or {}
         self.pool = WorkspacePool(workspace.get("root", self.directory / "workspaces"), workspace.get("max_workspaces"))
-        self.jobs = {}
-        self.sessions = {}
-        self.signals = {}
+        self._running: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
         self.cleanup_lock = asyncio.Lock()
         self.environment = dict(environment)
         self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
-        from symphony.config import HooksConfig, WorkspaceConfig
-        from symphony.workspace import WorkspaceManager
-        self.hooks = WorkspaceManager(WorkspaceConfig(root=self.pool.root), HooksConfig(**(raw.get("hooks") or {})),
-                                      environment=self._env())
+
+    async def _prepare_checkout(self, cwd):
+        script = (self.raw.get("hooks") or {}).get("after_create")
+        if not script:
+            return
+        log.info("hook.started", hook="after_create", cwd=str(cwd))
+        proc = await asyncio.create_subprocess_exec(
+            "bash", "-lc", script, cwd=cwd, env=self._env(),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        async with child_deadline(proc, self.tick_timeout):
+            stdout, stderr = await proc.communicate()
+        if stdout or stderr:
+            log.debug("hook.output", hook="after_create", stdout=stdout[:4096].decode(errors="replace"),
+                      stderr=stderr[:4096].decode(errors="replace"))
+        if proc.returncode:
+            raise ProtocolError(f"after_create workspace hook exited {proc.returncode}")
 
     def _record(self, task):
         return self.directory / task.ref.key / (task.attempt.id + ".json")
 
     def _previous(self, task):
         records = (read_record(path) for path in self._record(task).parent.glob("*.json"))
-        checkpoint = max((r for r in records if r.get("generation", 0) < task.generation),
-                         key=lambda r: r.get("generation", 0), default={})
-        if checkpoint or task.ref.kind != TaskKind.WORK or not self.binding.adapter.recover_by_thread:
-            return checkpoint
-        rows = self.runtime.journal.lookup(
-            "SELECT json_extract(body,'$.attempt') FROM history WHERE task=? "
-            "AND json_extract(body,'$.attempt.generation')<? "
-            "AND (json_extract(body,'$.attempt.legacy')=1 "
-            "OR json_extract(body,'$.attempt.thread')<>'' "
-            "OR json_extract(body,'$.attempt.submitted') IS NOT NULL) "
-            "ORDER BY version DESC LIMIT 1",
-            (task.ref.key, task.generation))
-        if not rows or not rows[0][0]:
-            return {}
-        previous = Attempt.model_validate_json(rows[0][0])
-        if not (previous.legacy and previous.stopped and previous.stop_evidence and previous.thread
-                and previous.backend == task.attempt.backend and previous.host == task.attempt.host):
-            return {}
-        return {"owner": previous.owner, "generation": previous.generation, "backend": previous.backend,
-                "host": previous.host, "thread": previous.thread, "stop": {"evidence": previous.stop_evidence}}
+        return max((r for r in records if r.get("generation", 0) < task.generation),
+                   key=lambda r: r.get("generation", 0), default={})
 
     def _save(self, task, **fields):
         path = self._record(task)
@@ -223,7 +207,6 @@ class WorkerExecution:
                       host=task.attempt.host, backend=task.attempt.backend,
                       agreement_version=task.attempt.agreement_version)
         write_atomic(path, record)
-        return record
 
     def event(self, task, kind, data=None, evidence="", ident=""):
         self.runtime.internal(TaskEvent(task=task.ref, kind=kind, at=now_ms(), id=ident or uuid4().hex,
@@ -232,23 +215,17 @@ class WorkerExecution:
 
     def actions(self, change):
         task, before = change.after, change.before
-        calls = []
-        def put(name, target):
-            calls.append(invocation(change, "@execution", name, target))
+        actions = {}
         if change.event.kind == EventKind.CLAIM and task.attempt and task.phase == Phase.RUNNING:
-            put("start", task.attempt.id)
+            actions["start"] = task.attempt.id
         if not task.stopped and (before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
                                  or task.restrictions != before.restrictions and task.started):
-            put("stop", task.attempt.id)
+            actions["stop"] = task.attempt.id
         if task.cleanup_due and task.cleanup_due != before.cleanup_due:
-            put("release_workspace", task.cleanup_due)
-        if task.ref.kind in {TaskKind.REVIEW, TaskKind.MEMBER} and not before.stopped and task.stopped and task.attempt.workspace:
-            put("return_execution_workspace", task.attempt.owner)
-        if task.ref.kind == TaskKind.REVIEW and self.raw.get("workspace", {}).get("merge_cleanup_command"):
-            obs = task.observation
-            if task.merge_cleanup == "queued" and before.merge_cleanup != "queued":
-                put("merge_cleanup", obs.source_data.get("merged_version") or obs.review_revision)
-        return calls
+            actions["release_workspace"] = task.cleanup_due
+        if task.ref.kind == TaskKind.REVIEW and not before.stopped and task.stopped and task.attempt.workspace:
+            actions["return_execution_workspace"] = task.attempt.owner
+        return [invocation(change, "@execution", name, target) for name, target in actions.items()]
 
     def _receipt_path(self, call):
         return self.directory / "receipts" / (call.id + ".json")
@@ -258,16 +235,14 @@ class WorkerExecution:
         if saved:
             return Readback(status="matched", receipt=Receipt.model_validate(saved))
         task = call.transition.after
-        if call.name == "start":
-            record = read_record(self._record(task))
-            if record:
-                return Readback(status="matched", receipt=Receipt(native_ref=self._record(task).as_uri(),
-                                version=task.attempt.id))
+        if call.name == "start" and read_record(path := self._record(task)):
+            return Readback(status="matched", receipt=Receipt(native_ref=path.as_uri(), version=task.attempt.id))
         return Readback(status="absent")
 
     async def run(self, call):
         task = call.transition.after
         current = self.runtime.journal.get(task.ref)
+        receipt = None
         if call.name == "start":
             if self.runtime.draining or current.stopped or current.attempt.owner != task.attempt.owner or current.phase != Phase.RUNNING:
                 if not current.stopped and current.attempt.owner == task.attempt.owner:
@@ -279,13 +254,13 @@ class WorkerExecution:
             self._save(task, stage="scheduled", op=call.id)
             self._spawn(task)
         elif call.name == "stop":
-            signal = self.signals.get(task.attempt.id)
-            if signal:
-                signal.set()
+            if (running := self._running.get(task.attempt.id)) and not running[1].done():
+                stop, _ = running
+                stop.set()
             elif not current.stopped and current.attempt.owner == task.attempt.owner:
                 await self.recover(current)
-        elif call.name in {"release_workspace", "merge_cleanup"}:
-            return await self._cleanup(call)
+        elif call.name == "release_workspace":
+            receipt = await self._cleanup(call)
         elif call.name == "return_execution_workspace":
             if not task.stopped or not task.attempt.stop_evidence:
                 raise ValueError("Workspace return lacks a native stop")
@@ -296,16 +271,17 @@ class WorkerExecution:
                 raise ValueError("Workspace ownership changed before return")
         else:
             raise ValueError("Unknown execution operation")
-        receipt = Receipt(native_ref=self._record(task).as_uri(), version=task.attempt.id)
+        receipt = receipt or Receipt(native_ref=self._record(task).as_uri(), version=task.attempt.id)
         write_atomic(self._receipt_path(call), receipt.model_dump())
         return receipt
 
     def _spawn(self, task):
         ident = task.attempt.id
-        if ident not in self.jobs:
-            self.signals[ident] = asyncio.Event()
-            self.jobs[ident] = asyncio.create_task(self._work(task))
-            self.jobs[ident].add_done_callback(lambda _: self.jobs.pop(ident, None))
+        if ident not in self._running:
+            stop = asyncio.Event()
+            job = asyncio.create_task(self._work(task, stop))
+            self._running[ident] = (stop, job)
+            job.add_done_callback(lambda _: self._running.pop(ident, None))
 
     def _env(self):
         allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SHELL",
@@ -320,62 +296,17 @@ class WorkerExecution:
                                                    self.raw.get("worker") or {}, instructions=self.instructions,
                                                    host_tool=lambda name, args: self._tool(task, name, args)))
 
-    async def _remote(self, task, native, operation, *args, previous="", source=None):
-        config = self.raw.get("worker") or {}
-        options = ["-F", str(config["ssh_config"])] if config.get("ssh_config") else []
-        script = Path(__file__).with_name("remote_workspace.py").read_text()
-        command = shlex.join(["python3", "-c", script, operation, native.native_cwd, task.ref.key,
-                              task.attempt.owner, previous, *args])
-        proc = await asyncio.create_subprocess_exec("ssh", "-o", "BatchMode=yes", *options, "--", task.attempt.host, command,
-                stdin=source if source is not None else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-        try:
-            async with asyncio.timeout(max(125, self.tick_timeout + 5)):
-                _, stderr = await proc.communicate()
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        if proc.returncode:
-            detail = stderr.decode(errors="replace").strip().splitlines()
-            raise ValueError(f"Remote workspace {operation} failed: {detail[-1] if detail else proc.returncode}")
-
-    async def _workspace_hook(self, task, native, cwd, name, created=False):
-        script = (self.raw.get("hooks") or {}).get(name)
-        if not script:
-            return
-        if task.attempt.host != "local":
-            await self._remote(task, native, "hook", name, script, str(self.tick_timeout))
-        elif name != "after_create" or created:
-            hook = getattr(self.hooks, "run_" + name)
-            if await hook(cwd) is False:
-                raise ValueError(f"{name} workspace hook failed")
-
     async def _valid_checkout(self, cwd):
         proc = await asyncio.create_subprocess_exec(
             "git", "rev-parse", "--show-toplevel", cwd=cwd, env=self._env(),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        try:
-            async with asyncio.timeout(self.tick_timeout):
-                stdout, _ = await proc.communicate()
-            return proc.returncode == 0 and Path(os.fsdecode(stdout).rstrip("\n")).resolve() == cwd
-        finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+        async with child_deadline(proc, self.tick_timeout):
+            stdout, _ = await proc.communicate()
+        return proc.returncode == 0 and Path(os.fsdecode(stdout).rstrip("\n")).resolve() == cwd
 
     def _prompt(self, task):
         obs = task.observation
         issue = prompt_issue(task)
-        if task.ref.kind == TaskKind.MEMBER:
-            facts = obs.source_data["plan"]
-            role = task.attempt.role
-            instructions = (facts["policy"].get("role_instructions") or {})
-            if isinstance(instructions, dict):
-                instructions = instructions.get(role, "")
-            return (f"Act only as this plan member's {role}. Read task_context for the fixed inputs, "
-                    "scope, prior findings and allowed checks. Use the bound role tools to submit your result.\n"
-                    + str(instructions) + "\n" + canonical(facts["scope"]))
         if task.ref.kind == TaskKind.REVIEW:
             return (self.instructions + "\n\nReview only this native change request. Fixed input:\n" +
                     canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
@@ -429,19 +360,13 @@ class WorkerExecution:
         if not isinstance(body, str) or not body.strip():
             raise ValueError("Publication requires a body")
         key = digest([task.attempt.id, kind, body])
-        if task.ref.kind == TaskKind.MEMBER and task.publication and task.publication["key"] != key:
-            raise ValueError("This member generation already has a committed publication awaiting reconciliation")
         event_id = "publish:" + key
         self.event(task, EventKind.PUBLICATION, {"key": key, "kind": kind, "body": body, **extra}, ident=event_id)
         async with asyncio.timeout(60):
             while True:
                 if task.ref.kind == TaskKind.WORK:
                     self._check_agreement(task, self.runtime.journal.get(task.ref))
-                rows = self.runtime.journal.lookup(
-                    "SELECT id,status,receipt,error FROM outbox WHERE task=? AND json_extract(body,'$.target')=?",
-                    (task.ref.key, key))
-                if rows:
-                    row = rows[0]
+                if row := self.runtime.journal.callback_for_target(task.ref, key):
                     if row["status"] == "done":
                         receipt = Receipt.model_validate_json(row["receipt"])
                         return {"url": receipt.native_ref, "version": receipt.version}
@@ -451,57 +376,60 @@ class WorkerExecution:
 
     def _check_agreement(self, task, current):
         if (current.attempt is None or current.attempt.id != task.attempt.id
-                or not task.attempt.bound_to(current.agreement)
-                or current.observation.agreement != current.agreement):
+                or not task.attempt.owns_agreement(current.agreement, current.observation.agreement)):
             raise AgreementChanged("The execution's authorized agreement changed")
 
     async def _issue_manifest(self, task, agreement, items):
+        error = "Manifest does not cover the authorized deliverables and criteria"
+        if not isinstance(items, list):
+            raise ValueError(error)
         reports = {}
-        if isinstance(items, list):
-            normalized = []
-            for item in items:
-                if isinstance(item, dict) and item.get("kind") == "report" and "body" in item:
-                    ident, body = item.get("id"), item["body"]
-                    if (set(item) != {"id", "kind", "body", "criteria"} or not isinstance(ident, str)
-                            or not isinstance(body, str) or not body.strip()
-                            or re.search(r"^\s*/[A-Za-z]|<!--\s*symphony-", body, re.MULTILINE | re.IGNORECASE)):
-                        raise ValueError("Report requires its declared ID, criteria and a plain report body")
-                    reports[ident] = body.rstrip()
-                    item = {k: v for k, v in item.items() if k != "body"}
-                    item.update(url="pending:" + ident, version=digest(reports[ident]))
-                normalized.append(item)
-            items = normalized
-        manifest = {"contract": agreement.ref, "items": items}
+        normalized = []
+        for item in items:
+            if isinstance(item, dict) and item.get("kind") == "report" and "body" in item:
+                ident, body = item.get("id"), item["body"]
+                if (set(item) != {"id", "kind", "body", "criteria"} or not isinstance(ident, str)
+                        or not isinstance(body, str) or not body.strip()
+                        or re.search(r"^\s*/[A-Za-z]|<!--\s*symphony-", body, re.MULTILINE | re.IGNORECASE)):
+                    raise ValueError("Report requires its declared ID, criteria and a plain report body")
+                reports[ident] = body.rstrip()
+                item = {key: value for key, value in item.items() if key != "body"}
+                item.update(url="pending:" + ident, version=digest(reports[ident]))
+            normalized.append(item)
+        manifest = {"contract": agreement.ref, "items": normalized}
         if not agreement.manifest_items(manifest):
-            raise ValueError("Manifest does not cover the authorized deliverables and criteria")
-        if reports:
-            resolved = []
-            for item in items:
-                if item["id"] in reports:
-                    receipt = await self._artifact(task, "report", reports[item["id"]])
-                    if not receipt["url"] or receipt["version"] != item["version"]:
-                        raise ValueError("Published report does not match its submitted body")
-                    item = {**item, "url": receipt["url"]}
-                resolved.append(item)
-            manifest["items"] = resolved
+            raise ValueError(error)
+        for index, item in enumerate(normalized):
+            if item["id"] in reports:
+                receipt = await self._artifact(task, "report", reports[item["id"]])
+                if not receipt["url"] or receipt["version"] != item["version"]:
+                    raise ValueError("Published report does not match its submitted body")
+                normalized[index] = {**item, "url": receipt["url"]}
         return manifest
+
+    async def _observe(self, task, baseline, serial, *, submitting=False):
+        fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
+        if not submitting:
+            self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
+        current = self.runtime.journal.get(task.ref)
+        if current.observation != fresh:
+            if current.observation == baseline:
+                self.runtime.internal(observation_event(task.ref, fresh, baseline, serial))
+                self.runtime.reduce()
+                current = self.runtime.journal.get(task.ref)
+            elif submitting:
+                if task.ref.kind != TaskKind.WORK:
+                    raise ValueError("Task observation changed during submission")
+                if fresh.agreement != current.agreement:
+                    raise AgreementChanged("The execution's authorized agreement changed")
+        return current, fresh
 
     async def _tool(self, task, name, args):
         current = self.runtime.journal.get(task.ref)
+        observed = None
         if name in {"task_handoff", "publish_evidence", "workflow_submit", "review_finish",
                     "task_candidate", "task_verification"}:
-            baseline = current.observation
-            observed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-            current = self.runtime.journal.get(task.ref)
-            if current.observation != observed:
-                if current.observation == baseline:
-                    self.runtime.internal(observation_event(task.ref, observed, baseline, "submit:" + uuid4().hex))
-                    self.runtime.reduce()
-                    current = self.runtime.journal.get(task.ref)
-                elif task.ref.kind != TaskKind.WORK:
-                    raise ValueError("Task observation changed during submission")
-                elif observed.agreement != current.agreement:
-                    raise AgreementChanged("The execution's authorized agreement changed")
+            current, observed = await self._observe(task, current.observation, "submit:" + uuid4().hex, submitting=True)
             if observed.closed_at or observed.native_state in {"closed", "merged"}:
                 raise ValueError("The execution no longer owns a running task")
             if task.ref.kind == TaskKind.WORK and self.platform.policy.versioned:
@@ -519,13 +447,6 @@ class WorkerExecution:
             if current.attempt.submitted:
                 raise ValueError("This execution already submitted its result")
             return await self._finish_review(current, args)
-        if task.ref.kind == TaskKind.MEMBER:
-            from symphony.plan_worker import execute
-            return await execute(self, current, name, args)
-        if name == getattr(self.platform, "tool_name", None) and name and hasattr(self.platform, "native_tool"):
-            if review and str(args.get("method", "")).strip().upper() != "GET":
-                raise ValueError("Review writes must use the fixed-revision publication callback")
-            return await self.platform.native_tool(args)
         if name == "task_handoff" and not review:
             kind, message = args.get("kind"), args.get("message") or args.get("reason")
             if kind not in {"decision", "review", "blocked"} or not isinstance(message, str) or not message.strip():
@@ -546,14 +467,12 @@ class WorkerExecution:
             if review and not self.platform.policy.publish_results:
                 raise ValueError("This Review permits local results only")
             if review:
-                obs = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
                 body = args.get("body")
-                if (not isinstance(body, str) or not obs.assigned_review or obs.source_data.get("plan_owners")
-                        or obs.review_revision != task.attempt.input_version
-                        or not body.rstrip().endswith("\n\n" + obs.review_marker)):
+                if (not isinstance(body, str) or not owns_review(observed, task.attempt.input_version)
+                        or not body.rstrip().endswith("\n\n" + observed.review_marker)):
                     raise ValueError("A final Review must bind the current revision and end with the exact native marker")
-                if obs.marked_comments:
-                    url, saved = next(iter(obs.marked_comments.items()))
+                if observed.marked_comments:
+                    url, saved = next(iter(observed.marked_comments.items()))
                     return {"url": url, "body": saved, "already_published": True}
             if not review and not current.agreement:
                 raise ValueError("Publishing an Issue delivery requires its current agreement")
@@ -572,13 +491,11 @@ class WorkerExecution:
                 raise ValueError("Contradictory Review verdict")
             reason = workspace_failure(args)
             status = args.get("status")
-            if not reason and status != "failed":
-                fixed = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-                if (fixed.source_data.get("plan_owners") or not fixed.assigned_review
-                        or fixed.review_revision != task.attempt.input_version):
-                    raise ValueError("Review ownership or fixed revision changed")
+            if not reason and status != "failed" and not owns_review(observed, task.attempt.input_version):
+                raise ValueError("Review ownership or fixed revision changed")
             if reason or status == "failed":
                 self._error(task, reason or str(args.get("reason") or "Review failed"))
+                args = None
             elif status == "needs_input":
                 axes = args.get("axes") or {}
                 missing = [g for axis in axes.values() if isinstance(axis, dict) for g in axis.get("gaps", [])
@@ -586,19 +503,17 @@ class WorkerExecution:
                 if not missing:
                     raise ValueError("needs_input requires specific project evidence gaps")
                 confirmed = [f if isinstance(f, str) else str(f.get("criterion", "")) for f in args.get("findings", [])]
-                self.event(task, EventKind.SUBMITTED, {**args, "missing": sorted(set(missing)), "confirmed": confirmed})
+                args = {**args, "missing": sorted(set(missing)), "confirmed": confirmed}
             elif status in FINAL_REVIEW_STATUSES:
                 if self.platform.policy.publish_results:
-                    fresh = await self.platform.read(task.ref.source)
                     if not isinstance(args.get("body"), str) or not isinstance(args.get("artifacts", []), list):
                         raise ValueError("Published Review requires a comment body and valid native references")
                     body = args["body"].rstrip()
                     urls = [args.get("url"), *(a.get("url") for a in args.get("artifacts", []) if isinstance(a, dict))]
-                    url = next((u for u in urls if isinstance(u, str) and fresh.marked_comments.get(u) == body), None)
+                    url = next((u for u in urls if isinstance(u, str) and observed.marked_comments.get(u) == body), None)
                     if not url:
                         raise ValueError("Submitted Review does not match the final native comment and marker")
                     args = {**args, "url": url, "body": body}
-                self.event(task, EventKind.SUBMITTED, args)
             else:
                 raise ValueError("Unsupported Review status")
         elif current.agreement:
@@ -608,10 +523,14 @@ class WorkerExecution:
             action = "合并已审查的交付。" if current.agreement.acceptance_mode == "merge" else "核对交付后添加 symphony:accept，或说明需要返工的验收项。"
             body = "交付清单\n\n" + items + "\n\n需要你做什么\n\n" + action + "\n\n" + trailer("workflow", note)
             result = await self._artifact(task, "manifest", body, manifest=manifest)
-            self.event(task, EventKind.SUBMITTED, {"manifest": result})
-        else:
-            self.event(task, EventKind.SUBMITTED, args)
-        self.signals[task.attempt.id].set()
+            args = {"manifest": result}
+        return self.finish_submission(task, args)
+
+    def finish_submission(self, task, data):
+        if data is not None:
+            self.event(task, EventKind.SUBMITTED, data)
+        stop, _ = self._running[task.attempt.id]
+        stop.set()
         return {"recorded": True}
 
     def _error(self, task, reason):
@@ -620,28 +539,33 @@ class WorkerExecution:
                   key=task.ref.source.key, round=task.generation, owner=task.attempt.owner, reason=reason)
         self.event(task, EventKind.ERROR, {"reason": reason})
 
-    async def _work(self, task):
-        native = None
-        cwd = None
+    def _stopped(self, task, outcome=None, *, receipt=None):
+        if receipt is not None:
+            fields = {"stop_outcome": outcome} if outcome is not None else {}
+            self._save(task, stage="stopped", stop=receipt, **fields)
+        self.event(task, EventKind.STOPPED, outcome, evidence=self._record(task).as_uri())
+
+    def _uncertain(self, task, reason, *, persist=False):
+        if persist:
+            self._save(task, stage="uncertain", reason=reason)
+        self.event(task, EventKind.UNCERTAIN, {"reason": reason})
+
+    async def _work(self, task, stop_signal):
+        native = cwd = None
         transient = False
-        workspace_owned = runs_hooks = False
-        watch = command = None
+        jobs = []
         ident = task.attempt.id
+        if task.attempt.host != "local":
+            self._uncertain(task, "Cannot start a recorded nonlocal execution")
+            return
         try:
             previous = self._previous(task)
-            versions = dict(await self.platform.read_tasks(task.ref.source))
-            fresh = versions[task.ref]
-            self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
-            current = self.runtime.journal.get(task.ref)
-            if fresh != current.observation and current.observation == task.observation:
-                self.runtime.internal(observation_event(task.ref, fresh, current.observation, "admission:" + ident))
-                self.runtime.reduce()
-                current = self.runtime.journal.get(task.ref)
+            current, fresh = await self._observe(task, task.observation, "admission:" + ident)
             if (task.ref.kind == TaskKind.WORK and self.platform.policy.versioned
-                    and (not task.attempt.bound_to(fresh.agreement) or not task.attempt.bound_to(current.agreement))):
+                    and not task.attempt.owns_agreement(current.agreement, fresh.agreement)):
                 raise AgreementChanged("The execution's authorized agreement changed")
-            if self.runtime.draining or current.phase != Phase.RUNNING or self.signals[ident].is_set():
-                self.signals[ident].set()
+            if self.runtime.draining or current.phase != Phase.RUNNING or stop_signal.is_set():
+                stop_signal.set()
                 return
             cwd = self.pool.acquire(task, previous)
             stop = previous.get("stop") or {}
@@ -650,67 +574,43 @@ class WorkerExecution:
                             and previous.get("agreement_version", "") == task.attempt.agreement_version
                             and self.binding.adapter.can_resume(previous, cwd))
             native = self._transport(task, cwd, previous if reusable else {})
-            developer = task.ref.kind == TaskKind.MEMBER and task.attempt.role == "developer"
-            needs_checkout = (task.ref.kind == TaskKind.WORK
-                              and (not task.agreement or task.agreement.type != "research")) or (
-                                  developer and any(artifact["kind"] in {"mr", "pr"} for artifact
-                                                    in current.observation.source_data["plan"]["scope"]["deliverables"]))
-            runs_hooks = task.ref.kind == TaskKind.WORK or needs_checkout
-            goal = bool(self.raw.get("agent", {}).get("goal_mode") and (task.ref.kind == TaskKind.WORK or developer))
+            runs_hooks = task.ref.kind == TaskKind.WORK
+            needs_checkout = runs_hooks and (not task.agreement or task.agreement.type != "research")
+            goal = bool(runs_hooks and self.raw.get("agent", {}).get("goal_mode"))
             self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
-            if task.attempt.host != "local":
-                await self._remote(task, native, "acquire", previous=previous.get("owner", "") if previous.get("stop") else "")
-            workspace_owned = True
             self.event(task, EventKind.ALLOCATING, {"workspace": native.native_cwd, "goal": goal})
             if runs_hooks:
                 prepared = read_record(self.pool.lease_path(task)).get("prepared")
-                local_checkout = needs_checkout and task.attempt.host == "local"
-                if prepared and local_checkout and not await self._valid_checkout(cwd):
+                if prepared and needs_checkout and not await self._valid_checkout(cwd):
                     prepared = False
                     self.pool.set_prepared(task, False)
-                try:
-                    await self._workspace_hook(task, native, cwd, "after_create", not prepared)
-                except ValueError as exc:
-                    raise ProtocolError(str(exc)) from exc
-                if local_checkout and not prepared and not await self._valid_checkout(cwd):
-                    raise ProtocolError("Development requires a valid Git checkout prepared by the project hook")
                 if not prepared:
+                    try:
+                        await self._prepare_checkout(cwd)
+                    except OSError as exc:
+                        raise ProtocolError(str(exc)) from exc
+                    if needs_checkout and not await self._valid_checkout(cwd):
+                        raise ProtocolError("Development requires a valid Git checkout prepared by the project hook")
                     self.pool.set_prepared(task, True)
-                await self._workspace_hook(task, native, cwd, "before_run")
-                if local_checkout and (self.raw.get("hooks") or {}).get("before_run") and not await self._valid_checkout(cwd):
-                    self.pool.set_prepared(task, False)
-                    raise ProtocolError("before_run left no valid Git checkout")
-            if task.ref.kind == TaskKind.MEMBER:
-                from symphony.plan_worker import materialize_inputs
-                await materialize_inputs(self, task, cwd, native)
-            if self.signals[ident].is_set():
+            if stop_signal.is_set():
                 return
-            native.tools.extend(getattr(self.platform, "agent_tools", []))
             if task.ref.kind == TaskKind.REVIEW:
                 native.tools.append({"name": "review_context", "description": "Read the native fixed revision and changed files.",
                                      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}})
-            if task.ref.kind == TaskKind.MEMBER:
-                from symphony.plan_worker import tools_for
-                native.tools = tools_for(task.attempt.role)
-            self.sessions[ident] = native
             await native.connect()
             self._save(task, stage="allocation_intent", pid=native.pid)
             await native.bind(previous.get("thread", "") if reusable else "")
             if native.thread and native.can_halt:
                 self._save(task, stage="thread", thread=native.thread, model=native.model, effort=native.effort)
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
-            if self.signals[ident].is_set():
+            if stop_signal.is_set():
                 return
-            prompt = self._prompt(current)
-            if self.signals[ident].is_set():
-                return
-            await native.launch(prompt, goal)
+            await native.launch(self._prompt(current), goal)
             if native.pid is not None:
                 self._save(task, pid=native.pid)
 
             def record(data):
                 if "rate_limits" in data:
-                    self.runtime.health[task.ref.source.platform_id]["rate_limits"] = data["rate_limits"]
                     return
                 if "command" in data:
                     path = self._record(task).with_suffix(".events.jsonl")
@@ -724,27 +624,24 @@ class WorkerExecution:
                 self._save(task, thread=native.thread, turn=native.turn, **{k: v for k, v in data.items() if k != "turn"})
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "turn": native.turn, **data})
             record({})
-            async def submit(name, args):
-                return await self._tool(task, name, args)
-
-            watch = asyncio.create_task(self.signals[ident].wait())
-            command = asyncio.create_task(native.consume(submit, record))
+            jobs.append(asyncio.create_task(stop_signal.wait()))
+            command = asyncio.create_task(native.consume(partial(self._tool, task), record))
+            jobs.append(command)
             seconds = min(task.budget_ms - task.used_ms, self.binding.turn_timeout_ms) / 1000
-            done, _ = await asyncio.wait([watch, command], timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(jobs, timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
             if not done:
                 raise TimeoutError("Execution exceeded its remaining budget")
             if command in done:
                 await command
         except AgreementChanged:
-            self.signals[ident].set()
+            stop_signal.set()
         except Exception as exc:
             transient = isinstance(exc, (ProtocolError, TimeoutError, ConnectionError))
             self._error(task, str(exc) or type(exc).__name__)
         finally:
-            for job in (watch, command):
-                if job:
-                    job.cancel()
-            outcomes = await asyncio.gather(*(x for x in (watch, command) if x), return_exceptions=True)
+            for job in jobs:
+                job.cancel()
+            outcomes = await asyncio.gather(*jobs, return_exceptions=True)
             try:
                 if native and native.can_halt:
                     stopped = await native.halt()
@@ -757,22 +654,13 @@ class WorkerExecution:
                         raise outcome
                 if not isinstance(stopped, dict) or not stopped:
                     raise ProtocolError("Execution adapter returned no stop evidence")
-                if workspace_owned and runs_hooks:
-                    try:
-                        await self._workspace_hook(task, native, cwd, "after_run")
-                    except (OSError, ValueError, TimeoutError) as error:
-                        log.error("hook.after_run_failed", repository=task.ref.source.platform_id, reason=str(error))
-                outcome = {"transient": transient, "scheduled_stop": self.signals[ident].is_set()}
-                self._save(task, stage="stopped", stop=stopped, stop_outcome=outcome)
-                self.event(task, EventKind.STOPPED, outcome, evidence=self._record(task).as_uri())
+                outcome = {"transient": transient, "scheduled_stop": stop_signal.is_set()}
+                self._stopped(task, outcome, receipt=stopped)
             except (TimeoutError, OSError, RuntimeError, ValueError) as exc:
-                self._save(task, stage="uncertain", reason=str(exc))
-                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+                self._uncertain(task, str(exc), persist=True)
             finally:
                 if native:
                     await native.end()
-                self.sessions.pop(ident, None)
-                self.signals.pop(ident, None)
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
 
     async def recover(self, task):
@@ -781,84 +669,73 @@ class WorkerExecution:
             return
         if record["owner"] != task.attempt.owner:
             raise ValueError("Persisted execution owner mismatch")
-        stop = record.get("stop")
+        stage, stop = record.get("stage"), record.get("stop")
+        unknown = "Unconfirmed native ownership requires reconciliation"
+        missing_stop = "Execution adapter returned no stop evidence"
         if isinstance(stop, dict) and stop:
             if record.get("error") and not task.attempt.error:
                 self.event(task, EventKind.ERROR, {"reason": record["error"]})
-            self.event(task, EventKind.STOPPED, record.get("stop_outcome"), evidence=self._record(task).as_uri())
+            self._stopped(task, record.get("stop_outcome"))
             if task.ref.kind == TaskKind.REVIEW:
                 self.runtime.notify(task.ref.source.platform_id, [task.ref.source])
-        elif record.get("stage") == "stopped" or "stop" in record:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Execution adapter returned no stop evidence"})
-        elif record.get("stage") == "uncertain":
-            self.event(task, EventKind.UNCERTAIN, {"reason": record.get("reason") or "Unconfirmed native ownership requires reconciliation"})
+            return
+        if task.attempt.host != "local":
+            reason = "Cannot verify a remote execution stop locally"
+        elif stage == "stopped" or "stop" in record:
+            reason = missing_stop
+        elif stage == "uncertain":
+            reason = record.get("reason") or unknown
         elif task.attempt.backend != self.binding.identity or record.get("backend") != self.binding.identity:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Recorded execution adapter differs from deployment"})
-        elif record.get("stage") in {"scheduled", "workspace"}:
+            reason = "Recorded execution adapter differs from deployment"
+        elif stage in {"scheduled", "workspace"}:
             self._spawn(task)
+            return
         elif record.get("thread") and record.get("workspace") and task.ref.kind != TaskKind.REVIEW and self.binding.adapter.recover_by_thread:
             native = self._transport(task, Path(record["workspace"]), {})
             try:
                 await native.connect()
                 native.thread = record["thread"]
-                native.goal = record.get("goal", task.attempt.goal if task.attempt.goal is not None else
-                                         bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK))
+                fallback_goal = bool(self.raw.get("agent", {}).get("goal_mode") and task.ref.kind == TaskKind.WORK)
+                goal = task.attempt.goal
+                native.goal = record.get("goal", fallback_goal if goal is None else goal)
                 stopped = await native.halt()
-                if not isinstance(stopped, dict) or not stopped:
-                    self._save(task, stage="uncertain", reason="Execution adapter returned no stop evidence")
-                    self.event(task, EventKind.UNCERTAIN, {"reason": "Execution adapter returned no stop evidence"})
-                    return
-                self._save(task, stage="stopped", stop=stopped)
-                self.event(task, EventKind.STOPPED, evidence=self._record(task).as_uri())
+                if isinstance(stopped, dict) and stopped:
+                    self._stopped(task, receipt=stopped)
+                else:
+                    self._uncertain(task, missing_stop, persist=True)
             except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
-                self.event(task, EventKind.UNCERTAIN, {"reason": str(exc)})
+                self._uncertain(task, str(exc))
             finally:
                 await native.end()
+            return
         else:
-            self.event(task, EventKind.UNCERTAIN, {"reason": "Unconfirmed native ownership requires reconciliation"})
+            reason = unknown
+        self._uncertain(task, reason)
 
     async def _cleanup(self, call):
         task = call.transition.after
         fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
         current = self.runtime.journal.get(task.ref)
-        release = call.name == "release_workspace"
-        if release and (not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions):
+        if not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions:
             raise ValueError("Current closure, owner or source evidence changed")
-        if not release and fresh.native_state != "merged":
-            raise ValueError("Merge cleanup lacks native merge")
-        if not release and (fresh.source_data.get("merged_version") or fresh.review_revision) != call.target:
-            raise ValueError("Native merge version changed")
-        key = "issue_cleanup_command" if release else "merge_cleanup_command"
         hint = {"provider": getattr(self.platform, "provider", "local"), "project": getattr(self.platform, "slug", self.platform.scope),
-                "iid": task.ref.source.key, "url": fresh.url}
-        hint.update({"closed_at": fresh.closed_at} if release else {"merged_version": call.target})
-        if not release and hint["provider"] == "gitlab":
-            hint.update(project_id=int(task.ref.source.scope), iid=int(task.ref.source.key))
+                "iid": task.ref.source.key, "url": fresh.url, "closed_at": fresh.closed_at}
         workspace = self.raw.get("workspace", {})
         async with self.cleanup_lock:
-            command = workspace.get(key)
+            command = workspace.get("issue_cleanup_command")
             if command:
                 env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": call.id,
                        "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
                 proc = await asyncio.create_subprocess_exec("bash", "-c", command, call.name, canonical(hint),
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-                try:
-                    async with asyncio.timeout(self.tick_timeout):
-                        await proc.communicate()
-                finally:
-                    if proc.returncode is None:
-                        proc.kill()
-                        await proc.wait()
+                async with child_deadline(proc, self.tick_timeout):
+                    await proc.communicate()
                 if proc.returncode:
-                    raise RuntimeError(f"{key} exited {proc.returncode}")
-            if release:
-                self.pool.release(current, call.target)
-            receipt = Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
-            write_atomic(self._receipt_path(call), receipt.model_dump())
-            return receipt
+                    raise RuntimeError(f"issue_cleanup_command exited {proc.returncode}")
+            self.pool.release(current, call.target)
+            return Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
 
     async def shutdown(self):
-        for signal in list(self.signals.values()):
-            signal.set()
-        if self.jobs:
-            await asyncio.gather(*list(self.jobs.values()), return_exceptions=True)
+        for stop, _ in self._running.values():
+            stop.set()
+        await asyncio.gather(*(job for _, job in self._running.values()), return_exceptions=True)

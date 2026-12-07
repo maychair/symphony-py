@@ -1,4 +1,3 @@
-# The source tree contains tracked .pyc files. Keep checks read-only there.
 export PYTHONDONTWRITEBYTECODE := 1
 
 .PHONY: check check-static

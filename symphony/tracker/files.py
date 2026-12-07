@@ -14,7 +14,7 @@ from symphony.domain import (
     Agreement, Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef,
     TaskKind, TaskRef, canonical, digest,
 )
-from symphony.platform import EventSink, StateCallback, TaskPlatform, allows_close, confirm_closure, needs_notice, now_ms, observation_event
+from symphony.platform import EventSink, ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms
 from symphony.tracker.decisions import timestamp_us
 
 
@@ -71,7 +71,6 @@ class LocalFilePlatform(TaskPlatform):
         self.uid = os.getuid() if uid is None else uid
         self.interval = max(50, interval_ms)
         self.output = self.directory / ".symphony-output"
-        self.health: dict[str, str] = {}
 
     @property
     def native_scope(self) -> tuple[str, ...]:
@@ -83,7 +82,6 @@ class LocalFilePlatform(TaskPlatform):
 
     def _documents(self) -> dict[str, tuple[Path, dict]]:
         result = {}
-        errors = {}
         duplicates = set()
         for path in self._files():
             try:
@@ -94,12 +92,10 @@ class LocalFilePlatform(TaskPlatform):
                 if key in result:
                     duplicates.add(key)
                 result[key] = (path, data)
-            except (OSError, ValueError, yaml.YAMLError) as error:
-                errors[path.name] = str(error)
+            except (OSError, ValueError, yaml.YAMLError):
+                continue
         for key in duplicates:
-            errors[key] = f"duplicate local task id: {key}"
             del result[key]
-        self.health = errors
         return result
 
     def _output(self, ref: SourceRef) -> tuple[Path, dict]:
@@ -185,30 +181,22 @@ class LocalFilePlatform(TaskPlatform):
         return self._observe(*entry)
 
     async def listen(self, cursor: dict, emit: EventSink) -> None:
-        seen = dict(cursor.get("versions", {}))
-        serial = int(cursor.get("sequence", 0))
+        cursor = ObservationCursor({"versions": cursor.get("versions", {}), "sequence": cursor.get("sequence", 0)}, self.previous)
         previous = {}
 
         async def scan() -> None:
-            nonlocal serial
             events = []
             for key, (path, doc) in self._documents().items():
                 try:
                     obs = self._observe(path, doc)
-                except (OSError, ValueError, KeyError, TypeError) as error:
-                    self.health[key] = str(error)
+                except (OSError, ValueError, KeyError, TypeError):
                     continue
-                revision = digest(obs)
-                if seen.get(key) != revision:
-                    serial += 1
-                    ref = TaskRef(source=obs.source)
-                    retained = self.previous(ref)
-                    prior = previous.get(key) or (retained.observation if retained else None)
-                    events.append(observation_event(ref, obs, prior, str(serial)))
-                    seen[key] = revision
+                ref = TaskRef(source=obs.source)
+                if event := cursor.event(key, ref, obs, previous.get(key)):
+                    events.append(event)
                 previous[key] = obs
             if events:
-                await emit(events, {"versions": seen, "sequence": serial})
+                await emit(events, cursor.data)
 
         await scan()
         async for _ in awatch(self.directory, recursive=False, yield_on_timeout=True, rust_timeout=self.interval):
@@ -235,11 +223,7 @@ class LocalFilePlatform(TaskPlatform):
         elif call.name == "request_input":
             out["question"] = task.question
         elif call.name == "publish_artifact" and self.policy.versioned and task.ref.kind == TaskKind.WORK:
-            fresh = await self.read(task.ref.source)
-            if (fresh.closed_at or fresh.native_state == "closed"
-                    or not fresh.agreement or not task.attempt.bound_to(fresh.agreement)
-                    or fresh.agreement != task.agreement):
-                raise ValueError("Issue publication lost its authorized agreement")
+            confirm_issue_publication(task, await self.read(task.ref.source), self.policy)
         out["phase"] = task.phase.value
         out["version"] = task.version
         data = {"operation_id": call.id}

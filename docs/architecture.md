@@ -7,7 +7,6 @@ Symphony 把来源平台上的任务交给 AI 执行器，并根据可核实的�
 ```mermaid
 flowchart LR
     P["来源平台"] -->|观察与决定| R["Runtime"]
-    I["可选 webhook 转发入口"] -->|已持久化的通知| R
     R -->|入队、消费事件| J["SQLite Journal"]
     J -->|任务快照和事件| S["advance"]
     S -->|迁移结果| J
@@ -34,7 +33,6 @@ flowchart LR
 |---|---|
 | 哪个平台、哪类对象、哪次执行？ | [domain.py](../symphony/domain.py) 的 `SourceRef`、`TaskRef` 和 `Attempt`。工作任务、审查、父计划、计划成员共享事件模型。 |
 | 为什么在等待？ | [lifecycle.py](../symphony/lifecycle.py) 根据约定、限制、待答问题、执行和交付证据计算阶段。查看阶段时一并查看这些字段。 |
-| 跨仓任务受什么依赖约束？ | [plan.py](../symphony/plan.py) 描述依赖、输入和返工范围，[plan_native.py](../symphony/plan_native.py) 对接平台事实。 |
 | 平台上实际发生了什么？ | [tracker/](../symphony/tracker/) 读取原生对象和操作凭证。任务快照、消费顺序及待执行动作由 [journal.py](../symphony/journal.py) 保存。 |
 
 任务的 `Phase` 由事件更新后的事实计算。待启动、可领取和执行中分别对应 `PENDING`、`READY`、`RUNNING`。等待负责人、外部条件或验收分别对应 `WAITING_INPUT`、`WAITING_CONDITION`、`AWAITING_ACCEPTANCE`。收尾使用 `FINALIZING`，完成、失败和取消分别使用 `COMPLETED`、`FAILED`、`CANCELLED`。这些阶段没有固定的遍历顺序。排查任务为何没有再次派工时，还要查看当前执行的停止凭证。[阶段定义](../symphony/domain.py) · [事件处理](../symphony/lifecycle.py)
@@ -43,8 +41,6 @@ flowchart LR
 
 `Journal.reduce_one` 在同一事务中消费输入、写入快照和历史、记录待执行动作。事务完成后进程退出，未完成的动作仍可从队列找回。远端请求可能已经生效而本地尚未收到响应，遇到这种情况，`Runtime.dispatch` 调用对应处理器的 `readback`，结合当前任务判断确认、延后、跳过或执行。SQLite 的原子性覆盖本地写入，远端重复执行风险需要每类动作的回读逻辑处理。[Journal](../symphony/journal.py) · [Runtime](../symphony/runtime.py)
 
-可选的 webhook 转发入口单独保存每条通知。发送前记录尝试次数，接收端确认后清除正文。拒收的事件延后重试，其他到期事件可以先投递。次数耗尽时保留正文，状态接口的 `exhausted` 计数随之增加。配置 `--ingress-max-retries 0` 表示只发一次。[入口实现](../symphony/ingress.py) · [次数约定](../ADRs.md#adr-005)
-
 ## 扩展入口
 
-新增平台从 `TaskPlatform` 入手；新增业务迁移从 `TaskEvent` 和 `advance` 入手；新增外部动作需定义触发条件、执行和结果回读。启用 Judge 后，运行时将符合条件的负责人评论交给模型判定意图。影子模式记录结果，主动模式复核上下文后通过现有任务事件处理。见 [ADR-004](../ADRs.md#adr-004)。
+新增平台从 `TaskPlatform` 入手；新增业务迁移从 `TaskEvent` 和 `advance` 入手；新增外部动作需定义触发条件、执行和结果回读。负责人可用明确命令暂停和恢复。

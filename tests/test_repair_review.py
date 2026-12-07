@@ -53,18 +53,15 @@ async def test_review_policy_is_independent_of_execution_and_reads_verifiable_ol
     assert first.instructions == platform.instructions
     assert first.instructions != changed.instructions
     policies = [
-        (first.instructions, first.instructions, False),
-        (digest([["Fixed review instructions"], None, "old-deployment"]),
-         digest([["Fixed review instructions"], None, "old-deployment"]), False),
-        (digest([["Fixed review instructions"], None, {"effort": "low"}]),
-         digest([["Fixed review instructions"], None, {"effort": "low"}]), False),
-        (digest(["Fixed review instructions"]), first.instructions, True),
+        first.instructions,
+        digest([["Fixed review instructions"], None, "old-deployment"]),
+        digest([["Fixed review instructions"], None, {"effort": "low"}]),
     ]
-    for policy_sha, pinned, legacy in policies:
+    for policy_sha in policies:
         verdict = {"protocol": 3, "status": "passed", "head": HEAD, "base": BASE, "policy_sha": policy_sha}
         attempt = Attempt(id="a", owner="o", generation=1, role="review", host="local", backend="old-deployment",
-                          input_version=digest([FIXED, pinned]), review_inputs=FIXED, stopped=True,
-                          stop_evidence="confirmed stop", submitted={"status": "completed", "result": verdict}, legacy=legacy)
+                          input_version=digest([FIXED, policy_sha]), review_inputs=FIXED, stopped=True,
+                          stop_evidence="confirmed stop", submitted={"status": "completed", "result": verdict})
         assert platform.stopped_review_result(attempt, FIXED) == verdict
         assert changed.stopped_review_result(attempt, FIXED) is None
         assert platform.stopped_review_result(attempt, {**FIXED, "target": "next"}) is None
@@ -132,7 +129,7 @@ async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_
     runtime.reduce()
     task = runtime.journal.get(review_ref)
     assert task.phase == Phase.RUNNING
-    worker.signals[task.attempt.id] = asyncio.Event()
+    worker._running[task.attempt.id] = (asyncio.Event(), asyncio.current_task())
 
     async def publish(task, kind, body):
         assert kind == "review"
@@ -174,3 +171,89 @@ async def test_validated_review_submission_unblocks_native_issue_acceptance(tmp_
 
     review_notes[0]["body"] = "Edited result"
     assert not (await platform.read(issue)).change_evidence[change_url]["review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ("gitlab", "github"))
+async def test_forge_discovery_keeps_native_issue_and_review_scope(provider):
+    from symphony.domain import Policy
+    from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
+
+    lab = provider == "gitlab"
+    key = "iid" if lab else "number"
+    calls = []
+
+    async def pages(route):
+        calls.append(route)
+        if route.startswith("/issues?"):
+            return [{key: 10}] if lab else [
+                {"number": 10}, {"number": 11, "pull_request": {}},
+            ]
+        if lab:
+            return [{key: 12}]
+        return [
+            {"number": 12, "requested_reviewers": [{"id": 21}]},
+            {"number": 13, "requested_reviewers": [{"id": 22}]},
+        ]
+
+    cls = GitLabPlatform if lab else GitHubPlatform
+    platform = cls("repo", "1", Policy(review_enabled=True), host=f"{provider}.test", slug="team/repo",
+                   api=SimpleNamespace(pages=pages), provider={"review_lane": {"reviewer_id": 21}}, interval_ms=100, web_base=f"https://{provider}.test/team/repo",
+                   instructions="checks")
+    found = {(ref.kind, ref.key) for ref in await platform.list_refs()}
+    expected = {("issue", "10"), (platform.change_kind, "12")}
+    if lab:
+        assert calls[-1] == "/merge_requests?state=opened&reviewer_id=21"
+    else:
+        assert calls[-1] == "/pulls?state=open"
+    assert found == expected
+
+
+@pytest.mark.asyncio
+async def test_targeted_repository_read_uses_custom_read():
+    from symphony.domain import Policy
+    from symphony.tracker.forges import GitHubPlatform
+
+    class NormalizingPlatform(GitHubPlatform):
+        async def read(self, ref, **options):
+            obs = await super().read(ref, **options)
+            return obs.model_copy(update={"title": "normalized"})
+
+        async def object(self, ref):
+            return {"title": "native", "description": "", "url": self.url(ref), "state": "open",
+                    "assignees": [], "reviewers": [], "author": "12", **FIXED}
+
+        async def notes(self, ref):
+            return []
+
+    platform = NormalizingPlatform("repo", "1", Policy(), host="github.test", slug="team/repo", api=None,
+                                   provider={}, interval_ms=100, web_base="https://github.test/team/repo",
+                                   instructions="checks")
+    ref = platform.source("pr", "1")
+    direct = await platform.read(ref)
+    event, = await platform.read_events(ref, "scan:1")
+    assert direct.title == "normalized"
+    assert event.native_observation() == direct
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("description", [
+    '<!--symphony-plan\n{}\n-->',
+    '<!--  symphony-contract\n{"parent": {}}\n-->',
+    '<!-- symphony-contract malformed -->',
+])
+async def test_retired_or_malformed_plan_cannot_become_an_issue_task(description, monkeypatch):
+    from symphony.domain import Observation, Policy
+    from symphony.tracker.forges import GitHubPlatform
+
+    platform = GitHubPlatform("repo", "1", Policy(), host="example.test", slug="team/repo", api=None,
+                              provider={}, interval_ms=100, web_base="https://example.test/team/repo",
+                              instructions="")
+    ref = platform.source("issue", 1)
+
+    async def read(source, **_):
+        return Observation(source=source, description=description, routed=True, board_member=True)
+
+    monkeypatch.setattr(platform, "read", read)
+    (_, observation), = await platform.read_tasks(ref)
+    assert not observation.routed and not observation.board_member and observation.agreement is None

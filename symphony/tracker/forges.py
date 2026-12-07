@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import re
-from datetime import UTC, datetime
 from fnmatch import fnmatchcase
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, urlsplit
 
-from symphony.domain import SourceRef, TaskKind, TaskRef, digest
+from symphony.domain import SourceRef, TaskKind, TaskRef
 from symphony.tracker.decisions import timestamp_us
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
 class GitLabPlatform(RepositoryPlatform):
     provider, change_kind = "gitlab", "mr"
+    number_field, open_state = "iid", "opened"
+    change_route, web_issue_route, web_change_route = "/merge_requests/", "/-/issues/", "/-/merge_requests/"
+    issue_update_method, identity_login = "PUT", "username"
+    issue_close = {"state_event": "close"}
 
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
@@ -32,14 +35,6 @@ class GitLabPlatform(RepositoryPlatform):
                     raise ValueError("GitLab ref_template must be a ref pattern containing {sha} or {short_sha}")
         self.delivery_checks = checks
 
-    def route(self, ref: SourceRef) -> str:
-        self.check_scope(ref)
-        self.source(ref.kind, ref.key)
-        return ("/issues/" if ref.kind == "issue" else "/merge_requests/") + ref.key
-
-    def url(self, ref: SourceRef) -> str:
-        return self.web_base + "/-" + self.route(ref)
-
     async def object(self, ref: SourceRef) -> dict:
         item = await self.api.request(self.route(ref))
         if str(item["project_id"]) != self.scope or str(item["iid"]) != ref.key:
@@ -47,13 +42,10 @@ class GitLabPlatform(RepositoryPlatform):
         url = self.url(ref)
         if item["web_url"] not in (url, url.replace("/-/issues/", "/-/work_items/")):
             raise ValueError("Unexpected GitLab object URL")
-        obj = dict(title=item["title"], description=item.get("description") or "", state=item["state"], url=url,
-                   labels=item.get("labels", []), closed_at=item.get("closed_at"),
-                   assignees=[str(a["id"]) for a in item.get("assignees") or []], created_at=item.get("created_at"))
+        obj = self.object_fields(item, url, item.get("description"), item.get("labels", []))
+        obj["created_at"] = item.get("created_at")
         if ref.kind == "issue" and type(item.get("weight")) is int:
             obj["priority"] = item["weight"]
-        if len(item.get("assignees") or []) == 1:
-            obj["owner_login"] = item["assignees"][0]["username"]
         if ref.kind == "mr":
             reviewers = item.get("reviewers") or []
             approved = item.get("approved") is True or item.get("detailed_merge_status") == "approved" or bool(item.get("approved_by"))
@@ -61,11 +53,7 @@ class GitLabPlatform(RepositoryPlatform):
                        pipeline=item.get("head_pipeline") or {},
                        target=item.get("target_branch") or "", source_branch=item.get("source_branch") or "",
                        author=str(item["author"]["id"]),
-                       reviewers=[str(r["id"]) for r in reviewers], approved=approved,
-                       reviewer_login=next((r["username"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
-                       merged_at=item.get("merged_at"),
-                       merged_version=(item.get("merge_commit_sha") or item.get("squash_commit_sha") or item.get("sha") or "")
-                       if item["state"] == "merged" else "")
+                       approved=approved, **self.reviewer_fields(reviewers))
         return obj
 
     async def change_evidence(self, ref, change):
@@ -121,47 +109,18 @@ class GitLabPlatform(RepositoryPlatform):
         if not reviews:
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
             attempt = reviewed.attempt if reviewed else None
-            fixed = {key: change[key] for key in ("head", "base", "target")}
+            fixed = self.review_inputs(change)
             if result := self.stopped_review_result(attempt, fixed):
                 if self.policy.publish_results:
-                    candidates = [result.get("url")]
-                    if attempt.legacy:
-                        candidates.append(result.get("comment_url"))
-                        if isinstance(result.get("artifacts"), list):
-                            candidates.extend(artifact.get("url") for artifact in result["artifacts"] if isinstance(artifact, dict))
-                    pattern = re.compile(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*")
-                    anchors = {url for url in candidates if isinstance(url, str) and pattern.fullmatch(url)}
-                    body = result.get("body")
-                    marker = digest(self.review_work(ref))
-                    if isinstance(body, str) and body.strip():
-                        expected = body.rstrip()
-                        # Older published records were verified before stable markers were introduced.
-                        # Technical proof is bound by the stopped attempt and exact original comment.
-                        if attempt.legacy or expected.endswith(f"\n\n<!-- symphony-review: {marker} -->"):
-                            reviews = [note["url"] for note in notes if note.get("url") in anchors and not note.get("system")
-                                       and (note.get("body") or "").rstrip() == expected]
+                    url, body = result.get("url"), result.get("body")
+                    marker = self.review_marker(self.review_work(ref))
+                    if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*", url)
+                            and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
+                        reviews = [note["url"] for note in notes if note.get("url") == url and not note.get("system")
+                                   and (note.get("body") or "").rstrip() == body.rstrip()]
                 else:
                     reviews = [attempt.stop_evidence]
         return {"head": head, "checks": checks, "review": reviews}
-
-    async def list_refs(self):
-        refs = []
-        if self.policy.issue_enabled:
-            for label in set(self.issue_labels + self.legacy_states + ["symphony:todo"]):
-                qs = urlencode({"state": "opened", "labels": label})
-                refs.extend(self.source("issue", x["iid"]) for x in await self.api.pages("/issues?" + qs))
-        watch_merges = self.enable_merge_cleanup and not self.event_driven
-        if watch_merges or self.policy.review_enabled and self.reviewer:
-            filters = {"state": "opened"}
-            if not watch_merges:
-                filters["reviewer_id"] = self.reviewer
-            refs.extend(self.source("mr", x["iid"]) for x in await self.api.pages("/merge_requests?" + urlencode(filters)))
-        return refs
-
-    async def merged_refs(self, since):
-        updated = datetime.fromtimestamp(since // 1_000_000, UTC).isoformat()
-        query = urlencode({"state": "merged", "updated_after": updated})
-        return [self.source("mr", item["iid"]) for item in await self.api.pages("/merge_requests?" + query)]
 
     async def notes(self, ref):
         if ref.kind == "mr":
@@ -196,20 +155,6 @@ class GitLabPlatform(RepositoryPlatform):
         if changes:
             await self.api.request(self.route(ref), "PUT", changes)
 
-    async def close_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Issue closure requires an Issue")
-        await self.api.request(self.route(ref), "PUT", {"state_event": "close"})
-
-    async def reopen_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Reopen requires an Issue")
-        await self.api.request(self.route(ref), "PUT", {"state_event": "reopen"})
-
-    def change_number(self, url):
-        match = re.fullmatch(re.escape(self.web_base) + r"/-/merge_requests/([1-9][0-9]*)", url)
-        return match[1] if match else ""
-
     def hint(self, payload, event):
         kind = payload.get("object_kind")
         obj = payload.get("object_attributes") or {}
@@ -235,14 +180,10 @@ class GitLabPlatform(RepositoryPlatform):
 
 class GitHubPlatform(RepositoryPlatform):
     provider, change_kind = "github", "pr"
-
-    def route(self, ref, *, issue=False):
-        self.check_scope(ref)
-        self.source(ref.kind, ref.key)
-        return ("/issues/" if issue or ref.kind == "issue" else "/pulls/") + ref.key
-
-    def url(self, ref):
-        return self.web_base + ("/issues/" if ref.kind == "issue" else "/pull/") + ref.key
+    number_field, open_state = "number", "open"
+    change_route, web_issue_route, web_change_route = "/pulls/", "/issues/", "/pull/"
+    issue_update_method, identity_login = "PATCH", "login"
+    issue_close = {"state": "closed"}
 
     async def object(self, ref):
         item = await self.api.request(self.route(ref))
@@ -251,56 +192,15 @@ class GitHubPlatform(RepositoryPlatform):
             raise ValueError("GitHub returned a different repository, kind or number")
         if ref.kind == "issue" and "pull_request" in item:
             raise ValueError("GitHub PR returned for Issue")
-        obj = dict(title=item["title"], description=item.get("body") or "", state=item["state"], url=url,
-                   labels=[x["name"] for x in item.get("labels", [])], closed_at=item.get("closed_at"),
-                   assignees=[str(a["id"]) for a in item.get("assignees") or []])
-        if len(item.get("assignees") or []) == 1:
-            obj["owner_login"] = item["assignees"][0]["login"]
+        obj = self.object_fields(item, url, item.get("body"), [label["name"] for label in item.get("labels", [])])
         if ref.kind == "pr":
             if str(item["base"]["repo"]["id"]) != self.scope:
                 raise ValueError("PR base repository changed")
             reviewers = item["requested_reviewers"]
             obj.update(head=(item.get("head") or {}).get("sha") or "", base=item["base"]["sha"], target=item["base"]["ref"],
-                       author=str(item["user"]["id"]), reviewers=[str(r["id"]) for r in reviewers],
-                       reviewer_login=next((r["login"] for r in reviewers if str(r["id"]) == self.reviewer), ""),
-                       state="merged" if item.get("merged") else item["state"], approved=False,
-                       merged_at=item.get("merged_at"),
-                       merged_version=item.get("merge_commit_sha") if item.get("merged") else "")
+                       author=str(item["user"]["id"]), **self.reviewer_fields(reviewers),
+                       state="merged" if item.get("merged") else item["state"], approved=False)
         return obj
-
-    async def list_refs(self):
-        refs = []
-        if self.policy.issue_enabled:
-            filters = self.issue_labels + ["symphony:todo"]
-            for label in set(filters):
-                items = await self.api.pages("/issues?" + urlencode({"state": "open", "labels": label}))
-                refs.extend(self.source("issue", x["number"]) for x in items if "pull_request" not in x)
-        watch_merges = self.enable_merge_cleanup and not self.event_driven
-        if watch_merges or self.policy.review_enabled:
-            items = await self.api.pages("/pulls?state=open")
-            refs.extend(self.source("pr", x["number"]) for x in items
-                        if watch_merges or any(str(r["id"]) == self.reviewer for r in x["requested_reviewers"]))
-        return refs
-
-    async def merged_refs(self, since):
-        refs = []
-        page = 1
-        while True:
-            items = await self.api.request(f"/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
-            if not isinstance(items, list):
-                raise ValueError("Native closed pull request list must be an array")
-            for item in items:
-                updated = timestamp_us(item.get("updated_at"))
-                if not updated:
-                    raise ValueError("Native closed pull request has no valid updated_at")
-                if updated < since:
-                    return refs
-                merged = timestamp_us(item.get("merged_at"))
-                if merged >= since:
-                    refs.append(self.source("pr", item["number"]))
-            if len(items) < 100:
-                return refs
-            page += 1
 
     async def change_evidence(self, ref, change):
         head = change["head"]
@@ -379,20 +279,6 @@ class GitHubPlatform(RepositoryPlatform):
                     raise
         if add:
             await self.api.request(base, "POST", {"labels": sorted(add)})
-
-    async def close_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Issue closure requires an Issue")
-        await self.api.request(self.route(ref), "PATCH", {"state": "closed"})
-
-    async def reopen_issue(self, ref):
-        if ref.kind != "issue":
-            raise ValueError("Reopen requires an Issue")
-        await self.api.request(self.route(ref), "PATCH", {"state": "open"})
-
-    def change_number(self, url):
-        match = re.fullmatch(re.escape(self.web_base) + r"/pull/([1-9][0-9]*)", url)
-        return match[1] if match else ""
 
     def hint(self, payload, event):
         repo = payload.get("repository") or {}

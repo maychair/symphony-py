@@ -6,7 +6,6 @@ description = "Event-driven task orchestration for repository and local workflow
 dependencies = [
     "fastapi>=0.115",
     "uvicorn>=0.34",
-    "httpx>=0.28",
     "pydantic>=2.10",
     "jinja2>=3.1",
     "structlog>=24.0",
@@ -20,12 +19,11 @@ symphony = "symphony.cli:main"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.28",
     "import-linter>=2.17",
     "pyright>=1.1.414",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
-    "pytest-httpx>=0.35",
-    "respx>=0.22",
     "ruff>=0.17.6",
 ]
 
@@ -66,22 +64,22 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Task transitions consume domain facts"
 type = "forbidden"
-source_modules = ["symphony.domain", "symphony.plan", "symphony.lifecycle"]
+source_modules = ["symphony.domain", "symphony.lifecycle"]
 forbidden_modules = [
     "symphony.platform", "symphony.tracker", "symphony.runtime", "symphony.journal",
-    "symphony.execution", "symphony.execution_adapter", "symphony.judge",
-    "symphony.transports", "symphony.cursor_native", "symphony.agent", "httpx",
+    "symphony.execution", "symphony.execution_adapter",
+    "symphony.transports", "symphony.cursor_native", "httpx",
 ]
 broken_contract_guidance = """
 Convert platform observations to TaskEvent before calling lifecycle.advance.
-Dispatch external actions in runtime.py (ADR-001, ADR-002, ADR-004).
+Dispatch external actions in runtime.py (ADR-001, ADR-002).
 """
 
 [[tool.importlinter.contracts]]
 name = "Execution host uses the deployment-selected session"
 type = "forbidden"
 source_modules = ["symphony.execution", "symphony.execution_adapter"]
-forbidden_modules = ["symphony.transports", "symphony.cursor_native", "symphony.agent"]
+forbidden_modules = ["symphony.transports", "symphony.cursor_native"]
 broken_contract_guidance = """
 Use ExecutionBinding from execution_adapter.py to create the worker session.
 Select the concrete adapter through SYMPHONY_EXECUTION_CONFIG (ADR-006).
@@ -92,5 +90,5 @@ pythonVersion = "3.12"
 typeCheckingMode = "standard"
 include = [
     "symphony/domain.py", "symphony/platform.py", "symphony/execution_adapter.py",
-    "symphony/judge.py", "tests/typing_sessions.py",
+    "tests/typing_sessions.py",
 ]
