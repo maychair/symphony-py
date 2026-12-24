@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 symphony = "symphony.cli:main"
+symphony-notify-codex = "symphony.codex_notification:main"
 
 [dependency-groups]
 dev = [
@@ -90,5 +91,6 @@ pythonVersion = "3.12"
 typeCheckingMode = "standard"
 include = [
     "symphony/domain.py", "symphony/platform.py", "symphony/execution_adapter.py",
+    "symphony/notifications.py", "symphony/codex_notification.py",
     "tests/typing_sessions.py",
 ]

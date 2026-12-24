@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import uuid
 import signal
 import sys
 from contextlib import nullcontext
@@ -12,6 +14,7 @@ from pathlib import Path
 import uvicorn
 
 from symphony.errors import SymphonyError
+from symphony.domain import digest
 from symphony.coordination import decide, status
 from symphony.journal import Journal
 from symphony.logging_ import configure_logging, get_logger
@@ -30,6 +33,10 @@ def parse_args(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Inspect configuration and native capabilities")
     parser.add_argument("--issue", help="Issue number during preflight, full Issue URL for decisions or PR/MR URL for rereview")
+    mode.add_argument("--notifications", action="store_true", help="Show notification deliveries and receipts")
+    mode.add_argument("--test-notification", metavar="CHANNEL", help="Send a labeled test to a configured channel")
+    mode.add_argument("--notify-service-failure", action="store_true",
+                      help="Report a failed systemd invocation from ExecStopPost")
     mode.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
     mode.add_argument("--status", nargs="?", const="", metavar="URL",
                       help="Read active task snapshots, or one Issue, PR or MR including completed tasks")
@@ -78,6 +85,8 @@ async def reconfigure(service, runtime):
         replacement = None
         try:
             replacement = await Service(service.path, service.state, binding=service.binding).load()
+            if replacement.channels != service.channels:
+                raise ValueError("Changing notification channels requires a restart")
             if replacement.topology != service.topology:
                 raise ValueError("Changing the registered repositories requires a restart")
             updates = []
@@ -108,6 +117,28 @@ async def reconfigure(service, runtime):
 
 async def run(args):
     service = Service(Path(args.workflow_path), args.state_dir)
+    if args.notifications:
+        print(json.dumps(Journal.notification_status(service.state / "tasks.sqlite3"), ensure_ascii=False))
+        return
+    if args.notify_service_failure or args.test_notification is not None:
+        test = args.test_notification
+        if test is not None and test not in service.channels:
+            raise ValueError("Unknown notification channel")
+        result = os.getenv("SERVICE_RESULT")
+        if test is None and result in (None, "success"):
+            return
+        key = digest(["service", str(service.path), uuid.uuid4().hex if test else os.environ["INVOCATION_ID"]])
+        event = dict(id=key, kind="service", event="test" if test else "failure",
+                     title="Symphony notification test" if test else "Symphony service failed",
+                     phase="test" if test else "failed", reason=None if test else result)
+        targets = {name: channel for name, channel in service.channels.items()
+                   if name == test or test is None and channel.accepts(event)}
+        receipts = await asyncio.gather(*(c.send([event]) for c in targets.values()), return_exceptions=True)
+        for name, receipt in zip(targets, receipts, strict=True):
+            if isinstance(receipt, BaseException):
+                raise RuntimeError(f"{name} notification failed: {receipt}")
+            print(json.dumps({"channel": name, "receipt": receipt[key]}))
+        return
     if args.status is not None:
         tasks, actions = Journal.status_snapshot(service.state / "tasks.sqlite3")
         print(json.dumps(status(tasks, args.status, service, actions=actions), ensure_ascii=False))

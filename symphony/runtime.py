@@ -18,6 +18,7 @@ from symphony.domain import (
 from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.logging_ import get_logger
+from symphony.notifications import Channel, Notifications
 from symphony.platform import Registry, TaskPlatform, now_ms
 
 log = get_logger(__name__)
@@ -46,8 +47,9 @@ def own_journal(path: Path):
 
 
 class Runtime:
-    def __init__(self, journal: Journal, *, shadow: bool = False):
+    def __init__(self, journal: Journal, *, shadow: bool = False, channels: dict[str, Channel] | None = None):
         self.journal = journal
+        self.notifications = Notifications(journal, channels or {})
         self.registry = Registry()
         self.capacity: dict[str, int] = {}
         self.state_slots: dict[str, dict[str, int]] = {}
@@ -85,7 +87,7 @@ class Runtime:
         if not change.changed:
             return self.registry.actions(change, only="request_input")
         owner = change.after.ref.source.platform_id
-        return self.registry.actions(change) + self.executors[owner].actions(change)
+        return self.registry.actions(change) + self.executors[owner].actions(change) + self.notifications.actions(change)
 
     async def accept(self, platform: TaskPlatform, events: Sequence[TaskEvent], cursor: dict | None):
         for event in events:
@@ -122,7 +124,8 @@ class Runtime:
                 await asyncio.sleep(max(2, (getattr(error, "retry_at", 0) - now_ms()) / 1000))
 
     def reduce(self) -> None:
-        while self.journal.reduce_one(self._reduce, self._callbacks, self.capacity.__getitem__):
+        while self.journal.reduce_one(self._reduce, self._callbacks, self.capacity.__getitem__,
+                                      self.notifications.committed):
             pass
 
     def schedule(self, at: int) -> None:
@@ -312,6 +315,8 @@ class Runtime:
                     for task in self.journal.list_tasks():
                         if not task.ref.kind.retired and not task.stopped:
                             await self.executors[task.ref.source.platform_id].recover(task)
+                    jobs.extend(group.create_task(self.notifications.serve(name, self.stop))
+                                for name in self.notifications.routes)
                     jobs.extend(group.create_task(self._effects()) for _ in range(max(1, len(self.registry.platforms))))
                 last_tick = 0
                 try:
