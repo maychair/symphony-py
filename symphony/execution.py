@@ -249,6 +249,9 @@ class WorkerExecution:
 
     def _previous(self, task):
         records = (read_record(path) for path in self._record(task).parent.glob("*.json"))
+        lease = read_record(self.pool.lease_path(task))
+        if lease and not lease.get("returned") and lease["owner"] != task.attempt.owner:
+            records = (r for r in records if r.get("owner") == lease["owner"])
         return max((r for r in records if r.get("generation", 0) < task.generation),
                    key=lambda r: r.get("generation", 0), default={})
 
