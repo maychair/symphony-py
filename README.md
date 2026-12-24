@@ -129,6 +129,31 @@ Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 记录进展�
 
 升级前先停止仍在运行的跨仓计划成员。新版保留计划和成员历史供读取，停止派工和发布，并拦截含旧计划约定的 Issue。
 
+## 事件通知
+
+在服务清单顶层为每个接收方配置一个渠道。没有配置时不产生通知。以下示例使用安装包自带的 Codex 渠道，在部署时替换命令路径、现有会话 ID、项目目录和通知指令文件。
+
+```yaml
+notifications:
+  team:
+    command: [/opt/symphony/venv/bin/symphony-notify-codex, --thread, THREAD_ID, --cwd, /work/project, --instructions, /etc/symphony/notice.md]
+    work: [decision, blocked, failure, acceptance, completed]
+    review: [evidence, failure, completed]
+    service: [failure]
+    retries: 3
+    timeout_seconds: 230
+```
+
+- `work` 订阅待决定、外部阻塞、故障、待验收和收尾完成。待验收使用当前清单的检查和审查证据。创建 MR、等待 CI、用户暂停和正常返工不触发通知。
+- `review` 订阅独立审查的补证、故障和已发布结论。清单中的 MR 缺证据时走开发阻塞，审查完成只由所属任务报告交付结果。
+- 应用配置时重启服务。渠道名标识一个收件方。删除渠道会暂停它的待发动作，恢复同名渠道时仍会核对问题和版本。更换接收方请使用新名称。
+
+`symphony SERVICE.md --notifications` 只读查询任务通知和渠道回执。启动时恢复未决动作，不回放历史完成任务。`blocked` 表示超过自动重试上限，`obsolete` 表示发送前已失效。修复渠道后先按事件 ID 核实收件方是否已经收到。回执只证明投递，不代表读过、验收或合入。
+
+`symphony SERVICE.md --test-notification team` 会向选定渠道发送一条测试消息。若由 systemd 管理，可把 `symphony SERVICE.md --notify-service-failure` 配置成使用绝对路径的 `ExecStopPost`。它只在 `SERVICE_RESULT` 指示失败时向订阅服务异常的渠道尝试发送一次，不依赖任务库。主机断电或配置无法加载时无法保证送达。
+
+其他渠道可使用任意可执行命令，参数数组直接启动进程。标准输入是一组 JSON 事件，每批最多八条。事件包含 `id`、`kind`、`event`、`title`、`phase` 及适用的链接、问题或交付证据。命令应按事件 ID 去重，重试时回读原结果，成功后向标准输出写入事件 ID 到非空回执字符串的 JSON 对象。退出失败、超时和缺少回执都会触发有限重试。只向获准接收任务数据的程序派发。Codex 渠道通过原生消息队列向固定会话提交状态，使用最近 32 个回合核实最终正文。
+
 ## 配置执行适配器
 
 工作区和执行器均在调度服务本机运行。普通开发任务通过 `hooks.after_create` 准备 Git 检出。需要复用外部工作区管理器时，改用成对的 `workspace.issue_checkout_command` 与 `workspace.issue_cleanup_command`。宿主以单个 `$1` JSON 参数传入工单、授权项目、领取标识和上次回执。前者返回含绝对 `path` 的 JSON 回执，后者按同一归属幂等释放。纯调研跳过开发检出。`agent.finalization_retries` 约束关闭和归还的重试次数，默认 1，设为 0 时只执行首次尝试。耗尽后核实失败原因，通过 `resume` 释放 `finalization`。启动前和结束后的附加钩子已退役。曾在 SSH worker 上运行的任务，确认停止后进入本机派工。升级前仍须停止远端在途执行并核对凭证。

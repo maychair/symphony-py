@@ -162,7 +162,9 @@ class Journal:
     def reduce_one(
         self, decide: Callable[[Task, TaskEvent], Transition | None],
         match_callbacks: Callable[[Transition], Sequence[Invocation]], capacity: Callable[[str], int],
+        on_commit: Callable[[Invocation], None] | None = None,
     ) -> bool:
+        inserted = []
         with self.transaction() as db:
             row = db.execute("SELECT * FROM inbox WHERE consumed=0 ORDER BY seq LIMIT 1").fetchone()
             if row is None:
@@ -195,17 +197,49 @@ class Journal:
                     "AND json_extract(body,'$.target')=? LIMIT 1", (row["task"], call.target),
                 ).fetchone():
                     continue
-                db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-                           (call.id, row["task"], transition.after.version, call.model_dump_json()))
+                cur = db.execute("INSERT INTO outbox(id,task,version,body) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                                 (call.id, row["task"], transition.after.version, call.model_dump_json()))
+                if cur.rowcount:
+                    inserted.append(call)
+        if on_commit:
+            for call in inserted:
+                on_commit(call)
         return True
+
+    @classmethod
+    def notification_status(cls, path: Path) -> list[dict]:
+        with cls._snapshot(path) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                "SELECT id,json_extract(body,'$.transition.after.observation.url') AS url,status,tries,due,error,"
+                "json_extract(receipt,'$.native_ref') AS receipt FROM outbox "
+                "WHERE id GLOB 'notify:*' ORDER BY seq DESC")]
+
+    def in_manifest(self, url: str) -> bool:
+        return bool(self.lookup(
+            "SELECT 1 FROM tasks t, json_each(t.body,'$.manifest') m "
+            "WHERE json_extract(t.body,'$.ref.kind')='work' AND json_extract(m.value,'$.kind')='mr' "
+            "AND json_extract(m.value,'$.url')=? LIMIT 1", (url,)))
+
+    def notification_batch(self, name: str, now: int) -> tuple[list[Invocation], int | None]:
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT seq,body,due FROM outbox WHERE status IN ('pending','uncertain') "
+                "AND id GLOB ? ORDER BY due,seq LIMIT 8", (f"notify:{name}:*",)).fetchall()
+            if not rows or rows[0]["due"] > now:
+                return [], rows[0]["due"] if rows else None
+            due = [r for r in rows if r["due"] <= now]
+            db.executemany("UPDATE outbox SET status='sending',tries=tries+1 WHERE seq=?",
+                           [(r["seq"],) for r in due])
+            return [Invocation.model_validate_json(r["body"]) for r in due], None
 
     def next_call(self, now: int, *, draining: bool = False) -> tuple[Invocation, bool] | None:
         with self.transaction() as db:
             row = db.execute(
-                "SELECT * FROM outbox o WHERE status IN ('pending','uncertain') AND due<=? "
+                "SELECT * FROM outbox o WHERE status IN ('pending','uncertain') AND due<=? AND id NOT GLOB 'notify:*' "
                 "AND (NOT ? OR status='uncertain' OR json_extract(body,'$.handler') = '@execution' "
                 "OR json_extract(body,'$.name') IN ('publish_artifact','close')) "
-                "AND NOT EXISTS (SELECT 1 FROM outbox busy WHERE busy.task=o.task AND busy.status='sending') "
+                "AND NOT EXISTS (SELECT 1 FROM outbox busy WHERE busy.task=o.task AND busy.status='sending' AND busy.id NOT GLOB 'notify:*') "
                 "ORDER BY due,seq LIMIT 1",
                 (now, draining),
             ).fetchone()
@@ -222,12 +256,13 @@ class Journal:
                 self._enqueue(db, [event])
 
     def defer_call(self, call: Invocation, reason: str, due: int, *, uncertain: bool,
-                   exhausted: TaskEvent | None = None, retries: int = 0) -> None:
+                   exhausted: TaskEvent | None = None, retries: int | None = None) -> None:
         with self.transaction() as db:
-            if exhausted and db.execute(
+            if retries is not None and db.execute(
                     "UPDATE outbox SET status='blocked',error=? WHERE id=? AND status='sending' AND tries>?",
                     (reason, call.id, retries)).rowcount:
-                self._enqueue(db, [exhausted])
+                if exhausted:
+                    self._enqueue(db, [exhausted])
                 return
             db.execute("UPDATE outbox SET status=?,error=?,due=? WHERE id=? AND status='sending'",
                        ("uncertain" if uncertain else "pending", reason, due, call.id))

@@ -17,6 +17,7 @@ from symphony.domain import Attempt, Observation, Phase, Policy, SourceRef, Task
 from symphony.execution_adapter import ExecutionBinding
 from symphony.execution import WorkerExecution, render_work_prompt, work_template
 from symphony.journal import Journal
+from symphony.notifications import channels
 from symphony.runtime import Runtime
 from symphony.tracker.files import LocalFilePlatform
 from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
@@ -83,6 +84,7 @@ class Service:
         self.path = manifest.resolve(strict=True)
         self.raw = WorkflowLoader(self.path).load().config
         self.state = (state or Path(self.raw.get("state_dir") or self.path.parent / ".symphony")).expanduser().resolve()
+        self.channels = channels(self.raw.get("notifications", {}))
         self.repositories: list[Repository] = []
         self.binding = binding
 
@@ -233,7 +235,7 @@ class Service:
     def make_runtime(self, *, shadow=False):
         if not self.binding:
             raise ValueError("Execution configuration required for a scheduler")
-        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow)
+        runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, channels=self.channels)
         for repo in self.repositories:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)
@@ -267,4 +269,4 @@ class Service:
                 render_work_prompt(repo.prompt, task)
                 row["prompt_rendered"] = True
             rows.append(row)
-        return {"build": build_info(), "repositories": rows}
+        return {"build": build_info(), "repositories": rows, "notifications": list(self.channels)}
