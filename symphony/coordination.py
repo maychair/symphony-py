@@ -58,7 +58,7 @@ def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, 
     return {"configured": routes, "tasks": rows}
 
 
-def _decision(action, data, platform, obs, task):
+def _decision(action, data, platform, obs, task, *, retry_release=False):
     if not isinstance(data, dict):
         raise ValueError("Decision input must be a JSON object")
     if action == "start" and not data:
@@ -72,7 +72,7 @@ def _decision(action, data, platform, obs, task):
             raise ValueError("Unregistered projects or missing managed Review: " + ", ".join(missing))
         return {"action": "authorize", "data": draft}
     contract = obs.agreement
-    if not contract or not task or task.agreement != contract or not obs.routed:
+    if not contract or not task or task.agreement != contract or not (obs.routed or retry_release):
         raise ValueError("No current routed agreement in Symphony")
     if action == "reply" and set(data) == {"body"} and isinstance(data["body"], str) and data["body"].strip():
         question = task.question
@@ -139,13 +139,18 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
         previous = next(iter(obs.marked_comments))
         decision = {"action": action, "data": {"previous": previous, "revision": obs.review_inputs}}
     else:
+        failure = task.restrictions.get("finalization") if task else None
+        direct_release_failed = (obs.closed_at and platform.policy.issue_cleanup
+                                 and task and task.observation and obs.closed_at == task.observation.closed_at
+                                 and task.stopped and task.attempt and not task.cleanup_done and failure
+                                 and failure.message.startswith("release_workspace: "))
         retry_release = (action == "resume" and data == {"restrictions": ["finalization"]}
-                         and obs.source_data.get("finalized") is True)
+                         and obs.native_state == "closed" and (obs.source_data.get("finalized") is True or direct_release_failed))
         if ((obs.native_state != platform.open_state and not retry_release) or len(obs.assignees) != 1
                 or not platform.policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))):
             raise ValueError("An open Issue assigned to the configured owner is required")
         owner = obs.assignees[0]
-        decision = _decision(action, data, platform, obs, task)
+        decision = _decision(action, data, platform, obs, task, retry_release=retry_release)
     if await platform.api.current_user() != owner:
         raise ValueError("This command must run as the assigned owner")
     preview = {"issue": url, "owner": owner, "action": action, "data": decision["data"],

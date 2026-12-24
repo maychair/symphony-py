@@ -1,11 +1,12 @@
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
 
-from symphony.coordination import status
-from symphony.domain import EventKind, Phase, Policy, Task, TaskEvent, TaskRef, digest
+from symphony.coordination import decide, status
+from symphony.domain import EventKind, Phase, Policy, Readback, Task, TaskEvent, TaskRef, digest
 from symphony.execution import WorkerExecution
 from symphony.journal import Journal
 from symphony.lifecycle import advance
@@ -99,6 +100,15 @@ async def test_lost_close_response_recovers_only_exact_verified_conclusion(issue
     reread = await repo.read(ref)
     assert reread.source_data["finalized"] and reread.agreement == task.agreement
     assert closed.acceptance_source == task.acceptance_source
+    repo.policy.managed_delivery = False
+    event, = await repo.read_events(ref, "unmanaged-recovery")
+    recovered = advance(closed, event, repo.policy)
+    current = recovered.after if recovered else closed
+    assert current.phase == Phase.COMPLETED and current.observation.source_data["finalized"]
+    assert current.acceptance_source == task.acceptance_source and current.manifest == task.manifest
+    repo.previous = lambda _: current
+    repo.policy.managed_delivery = True
+    assert (await repo.read(ref)).source_data["finalized"]
     native["closed_by"] = {"id": 9}
     assert (await repo.readback(call)).status != "matched"
     assert not (await repo.read(ref)).source_data["finalized"]
@@ -324,6 +334,8 @@ async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_act
     pending, uncertain = runtime.journal.next_call(10**15)
     assert pending.id == release.id and uncertain
     if cleanup_failure:
+        cleanup = worker._cleanup
+
         async def fail(_call):
             raise ValueError("Workspace is still in use")
 
@@ -341,8 +353,83 @@ async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_act
         native["labels"].append("symphony:blocked")
         await runtime.dispatch(call, uncertain)
         assert runtime.journal.next_call(10**15) is None
-        return
+        monkeypatch.setattr(worker, "_cleanup", cleanup)
+        native["labels"].remove("symphony:ready")
+        settled = await observe("routing-withdrawn")
+
+        async def owner():
+            return "10"
+
+        async def add_note(_ref, body, _discussion):
+            stamp = (datetime.now(UTC) + timedelta(seconds=1)).isoformat()
+            notes.append({"id": 9, "body": body, "author": {"id": 10}, "created_at": stamp, "updated_at": stamp})
+
+        monkeypatch.setattr(repo.api, "current_user", owner, raising=False)
+        monkeypatch.setattr(repo, "add_note", add_note)
+        service.repositories = [SimpleNamespace(platform=repo)]
+        data = {"restrictions": ["finalization"]}
+        preview = await decide(service, [settled], repo.url(source), "resume", data, None)
+        applied = await decide(service, [settled], repo.url(source), "resume", data, preview["fingerprint"])
+        assert applied["recorded"].startswith("note:")
+        settled = await observe("resumed")
+        call, uncertain = runtime.journal.next_call(10**15)
+        assert call.name == "sync_status"
+        native["labels"].remove("symphony:blocked")
+        await runtime.dispatch(call, uncertain)
+        call, uncertain = runtime.journal.next_call(10**15)
+        assert call.name == "release_workspace"
+        await runtime.dispatch(call, uncertain)
+        runtime.reduce()
+        settled = await observe("released")
     assert settled.phase == Phase.CANCELLED and settled.cleanup_done == at(7)
     assert json.loads(lease.read_text())["returned"]
     assert await observe("repeat") == settled
     assert runtime.journal.next_call(10**15) is None and not writes
+    native.update(state="opened", closed_at=None)
+    runtime.shadow = True
+    await observe("reopen")
+    runtime.shadow = False
+    native.update(state="closed", closed_at=at(8))
+    reclosed = await observe("reclosed")
+    assert reclosed.cleanup_done == at(7) and not reclosed.cleanup_due
+    assert runtime.journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observed", [False, True])
+async def test_candidate_readback_cannot_publish_after_close(issue, tmp_path, monkeypatch, observed):
+    repo, source, native, notes, writes = issue
+    (await repo.labels(source)).pop()
+    notes.pop(0)
+    runtime = Runtime(Journal(tmp_path / "tasks.db"), shadow=True)
+    runtime.register_platform(repo, 1, SimpleNamespace(actions=lambda change: []))
+    event, = await repo.read_events(source, "open")
+    change = advance(Task(ref=event.task), event, repo.policy)
+    call, = runtime.registry.actions(change, only="publish_candidate")
+    await runtime.accept(repo, [event], None)
+    runtime.reduce()
+
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def readback(_call):
+        started.set()
+        await finish.wait()
+        return Readback(status="absent")
+
+    async def add_note(_ref, body, _discussion):
+        writes.append(body)
+
+    monkeypatch.setattr(repo, "readback", readback)
+    monkeypatch.setattr(repo, "add_note", add_note)
+    dispatch = asyncio.create_task(runtime.dispatch(call, False))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        native.update(state="closed", closed_by={"id": 10}, closed_at=at(7))
+        if observed:
+            await runtime.accept(repo, await repo.read_events(source, "closed"), None)
+            runtime.reduce()
+            assert runtime.journal.get(event.task).phase == Phase.CANCELLED
+    finally:
+        finish.set()
+        await dispatch
+    assert not writes

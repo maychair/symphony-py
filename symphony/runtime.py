@@ -249,14 +249,14 @@ class Runtime:
         if task.ref.kind.retired or call.handler in {"@judge", "@plans"} or call.name == "merge_cleanup":
             self.journal.skip_call(call, "Callback belongs to a retired capability")
             return
-        current = self.journal.get(task.ref)
-        if current is None:
-            raise RuntimeError("Committed callback has no task")
         executor = call.handler == "@execution"
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
         sending = uncertain
         try:
             read = await handler.readback(call)
+            current = self.journal.get(task.ref)
+            if current is None:
+                raise RuntimeError("Committed callback has no task")
             if read.status == "matched" and read.receipt:
                 receipt = read.receipt
             elif self._obsolete(call, current):

@@ -162,7 +162,7 @@ def _verified_item(task: Task, item: Delivery, policy: Policy, *, before_merge=F
     proof = obs.change_evidence.get(url, {})
     if proof.get("head") != item.version or not proof.get("checks"):
         return False
-    if not policy.managed_delivery:
+    if not policy.managed_delivery and not obs.source_data.get("finalized"):
         return bool(proof.get("review"))
     if not task.agreement:
         return False
@@ -431,6 +431,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.last_error = ""
         task.retry_at = 0
         task.publication = None
+        task.cleanup_done = ""
         task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
                                input_version=event.source_version, role=task.ref.kind.value,
                                backend=policy.backend, host="local")
@@ -524,7 +525,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.phase = _issue_phase(task, policy, at)
         obs = task.observation
         task.cleanup_due = (obs.closed_at if obs and obs.closed_at and task.stopped and task.attempt
-                            and policy.issue_cleanup and task.cleanup_done != obs.closed_at
+                            and policy.issue_cleanup and not task.cleanup_done
                             and task.phase in {Phase.COMPLETED, Phase.CANCELLED} else "")
     task.charging = _billable(task)
     changed = [name for name in type(task).model_fields if name not in {"version", "clock_at"}

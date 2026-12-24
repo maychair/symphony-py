@@ -850,10 +850,7 @@ class WorkerExecution:
                 raise ValueError("Cannot return another task's workspace")
             if lease.get("acquisition") and not self.checkout_command:
                 raise ValueError("Restoring the project checkout hook is required to return this lease")
-            if lease.get("returned"):
-                if lease.get("closure") != call.target:
-                    raise ValueError("Workspace was already returned for another closure")
-            else:
+            if not lease.get("returned"):
                 if self.cleanup_command and (not self.checkout_command or lease.get("acquisition")):
                     await self._workspace_hook(current, lease, self.cleanup_command, call.name, call.id)
                 self.pool.release(current, call.target)

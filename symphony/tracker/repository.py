@@ -316,10 +316,10 @@ class RepositoryPlatform(TaskPlatform):
     def _matches_closure(self, task, obj):
         if obj["state"] != "closed" or not obj["closed_at"]:
             return False
-        if not self.policy.managed_delivery:
-            return True
-        if (not task or not task.observation or not self.delivery_publisher
-                or obj["closed_by"] != self.delivery_publisher or obj["assignees"] != task.observation.assignees):
+        if not task or not task.observation or obj["assignees"] != task.observation.assignees:
+            return False
+        publisher = task.observation.source_data.get("publisher")
+        if not publisher or obj["closed_by"] != publisher:
             return False
         if allows_close(task) or ("finalization" in task.restrictions and not task.observation.closed_at):
             return obj["description"] == _conclusion(task, self.comment_anchor)
@@ -392,8 +392,8 @@ class RepositoryPlatform(TaskPlatform):
             return result
         return None
 
-    async def change_evidence(self, ref, change):
-        checks, reviews = await self.native_checks(ref, change, include_approvals=not self.policy.managed_delivery)
+    async def change_evidence(self, ref, change, *, archived=False):
+        checks, reviews = await self.native_checks(ref, change, include_approvals=not (archived or self.policy.managed_delivery))
         proof = {"head": change["head"], "checks": checks, "review": reviews}
         if reviews:
             return proof
@@ -404,7 +404,7 @@ class RepositoryPlatform(TaskPlatform):
             return proof
         prior = attempt.review_inputs
         passed = self.stopped_review_result(attempt, prior)
-        if not self.policy.publish_results:
+        if not archived and not self.policy.publish_results:
             if passed and prior == fixed:
                 proof["review"] = [attempt.stop_evidence]
             return proof
@@ -569,10 +569,12 @@ class RepositoryPlatform(TaskPlatform):
         archived = None
         previous = self.previous(TaskRef(source=ref)) if obj["state"] == "closed" else None
         historical_agreement = previous.agreement if previous else None
-        if self.policy.managed_delivery and obj["state"] == "closed":
+        expects_archive = self.policy.managed_delivery or bool(historical_agreement and historical_agreement.close_on_conclusion)
+        if expects_archive and obj["state"] == "closed":
             if self._matches_closure(previous, obj):
                 archived = previous.observation
                 common["description"] = archived.description
+        publisher = archived.source_data["publisher"] if archived else self.delivery_publisher
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
@@ -590,10 +592,10 @@ class RepositoryPlatform(TaskPlatform):
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"),
             historical_agreement.ref if historical_agreement else retained_agreement,
-            self.delivery_publisher, ready_body_since=ready_body_since,
+            publisher, ready_body_since=ready_body_since,
             implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, finalize=self.policy.managed_delivery,
             closed_at=timestamp_us(obj.get("closed_at")), historical_agreement=historical_agreement)
-        facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
+        facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": publisher,
                  "owner_login": obj.get("owner_login")}
         if agreement:
             progress = [d for d in decisions if d.action == "progress" and d.contract == agreement.ref
@@ -602,7 +604,7 @@ class RepositoryPlatform(TaskPlatform):
                 update = max(progress, key=lambda d: (d.at, d.ref))
                 facts["progress"] = {"message": update.data["message"], "at": update.at}
         facts["ready_body_since"] = ready_body_since
-        if self.policy.managed_delivery and obj["state"] == "closed":
+        if expects_archive and obj["state"] == "closed":
             facts["finalized"] = archived is not None
             if archived:
                 facts["archive_sha"] = digest(obj["description"])
@@ -659,8 +661,8 @@ class RepositoryPlatform(TaskPlatform):
                 if change["state"] == "merged":
                     delivered.append(url)
                 if url in changes:
-                    evidence[url] = await repo.change_evidence(target, change)
-                    if self.policy.managed_delivery:
+                    evidence[url] = await repo.change_evidence(target, change, archived=archived is not None)
+                    if self.policy.managed_delivery or archived:
                         evidence[url].update(source=target.model_dump(), merged_by=change["merge_user"],
                                              merged_at=change["merged_at"])
             except NativeRequestError as error:
@@ -787,7 +789,8 @@ class RepositoryPlatform(TaskPlatform):
                     native_ref=note["url"], version=digest(note["body"]), data=data))
             return Readback(status="absent")
         obj = await self.object(ref)
-        if name == "close" and self._matches_closure(task, obj):
+        if name == "close" and (self._matches_closure(task, obj) or
+                                not self.policy.managed_delivery and obj["state"] == "closed" and obj["closed_at"]):
             return Readback(status="matched", receipt=Receipt(native_ref=obj["url"], version=obj["closed_at"]))
         if name == "sync_status":
             wanted = _STATES.get(task.phase)
@@ -805,6 +808,11 @@ class RepositoryPlatform(TaskPlatform):
                 observed = call.transition.event.at // 1000 * 1000 + 1000
                 scoped = (payload.get("scope_since", 0) + 999_999) // 1_000_000 * 1000
                 await asyncio.sleep(max(0, max(observed, scoped) - now_ms()) / 1000)
+        if call.name in {"publish_candidate", "request_input"} and ref.kind == "issue":
+            obj = await self.object(ref)
+            current = self.previous(task.ref)
+            if obj["state"] == "closed" or current and current.observation and current.observation.native_state == "closed":
+                raise ValueError("Issue is closed")
         if call.name == "publish_artifact":
             fresh = dict(await self.read_tasks(ref))[task.ref]
             confirm_issue_publication(task, fresh, self.policy)
