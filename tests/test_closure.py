@@ -346,7 +346,10 @@ async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_act
     if cleanup_failure:
         row, = status([settled], "", service)["tasks"]
         assert settled.phase == Phase.WAITING_INPUT and row["needs_decision"]
-        assert "Workspace is still in use" in row["restrictions"]["finalization"]["message"]
+        failure = row["restrictions"]["finalization"]
+        assert failure["failure"] == {
+            "action": "release_workspace", "target": at(7), "reason": "Workspace is still in use",
+        }
         assert not json.loads(lease.read_text())["returned"]
         call, uncertain = runtime.journal.next_call(10**15)
         assert call.name == "sync_status"
@@ -368,8 +371,21 @@ async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_act
         monkeypatch.setattr(repo, "add_note", add_note)
         service.repositories = [SimpleNamespace(platform=repo)]
         data = {"restrictions": ["finalization"]}
-        preview = await decide(service, [settled], repo.url(source), "resume", data, None)
-        applied = await decide(service, [settled], repo.url(source), "resume", data, preview["fingerprint"])
+        snapshot, = Journal.snapshots(path)
+        restriction = snapshot.restrictions["finalization"]
+        assert restriction.failure.model_dump() == failure["failure"]
+        wrong_action = snapshot.model_copy(deep=True)
+        wrong_action.restrictions["finalization"].failure.action = "close"
+        assert wrong_action.restrictions["finalization"].message == restriction.message
+        with pytest.raises(ValueError, match="An open Issue"):
+            await decide(service, [wrong_action], repo.url(source), "resume", data, None)
+        previews = []
+        for message in ("工作区仍被占用", ""):
+            restriction.message = message
+            reread = Task.model_validate_json(snapshot.model_dump_json())
+            previews.append(await decide(service, [reread], repo.url(source), "resume", data, None))
+        assert previews[0] == previews[1]
+        applied = await decide(service, [snapshot], repo.url(source), "resume", data, previews[1]["fingerprint"])
         assert applied["recorded"].startswith("note:")
         settled = await observe("resumed")
         call, uncertain = runtime.journal.next_call(10**15)

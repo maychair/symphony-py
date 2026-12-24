@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from symphony.domain import (
-    Attempt, Decision, Delivery, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
+    Attempt, Decision, Delivery, EventKind, FinalizationFailure, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
 
@@ -443,11 +443,16 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         if task.clock_at == at:
             return None
     elif event.kind == EventKind.FINALIZATION_FAILED:
-        if (task.ref.kind != TaskKind.WORK or task.manifest_ref != data["manifest"]
-                or (data["action"] == "release_workspace" and task.cleanup_due != data["target"])
-                or (data["action"] == "close" and task.phase != Phase.FINALIZING)):
+        if task.ref.kind != TaskKind.WORK or task.manifest_ref != data["manifest"]:
             return None
-        _hold(task, "finalization", "decision", event.id, at * 1000, f'{data["action"]}: {data["reason"]}')
+        failure = FinalizationFailure(action=data["action"], target=data["target"], reason=data["reason"])
+        if (failure.action == "release_workspace" and task.cleanup_due != failure.target
+                or failure.action == "close" and task.phase != Phase.FINALIZING):
+            return None
+        task.restrictions["finalization"] = Restriction(
+            kind="decision", source=event.id, at=at * 1000,
+            message=f"{failure.action}: {failure.reason}", failure=failure,
+        )
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due

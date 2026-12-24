@@ -139,11 +139,14 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
         previous = next(iter(obs.marked_comments))
         decision = {"action": action, "data": {"previous": previous, "revision": obs.review_inputs}}
     else:
-        failure = task.restrictions.get("finalization") if task else None
-        direct_release_failed = (obs.closed_at and platform.policy.issue_cleanup
-                                 and task and task.observation and obs.closed_at == task.observation.closed_at
-                                 and task.stopped and task.attempt and not task.cleanup_done and failure
-                                 and failure.message.startswith("release_workspace: "))
+        restriction = task.restrictions.get("finalization") if task else None
+        failure = restriction.failure if restriction else None
+        direct_release_failed = (
+            failure and failure.action == "release_workspace" and failure.target == obs.closed_at
+            and obs.closed_at and platform.policy.issue_cleanup
+            and task and task.observation and obs.closed_at == task.observation.closed_at
+            and task.stopped and task.attempt and task.attempt.stop_evidence and not task.cleanup_done
+        )
         retry_release = (action == "resume" and data == {"restrictions": ["finalization"]}
                          and obs.native_state == "closed" and (obs.source_data.get("finalized") is True or direct_release_failed))
         if ((obs.native_state != platform.open_state and not retry_release) or len(obs.assignees) != 1

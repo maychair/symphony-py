@@ -258,7 +258,11 @@ async def test_one_evidenced_return_requires_response_and_current_checks(project
     assert submitted.delivery_ready and submitted.phase == Phase.FINALIZING
     event = TaskEvent(task=task.ref, kind=EventKind.FINALIZATION_FAILED, id="timeout", at=task.clock_at,
                       data={"target": task.ref.key, "manifest": task.manifest_ref, "action": "close", "reason": "stale"})
-    assert advance(task, event, p.policy).after.phase == Phase.WAITING_INPUT
+    failed = advance(task, event, p.policy).after
+    assert failed.phase == Phase.WAITING_INPUT
+    assert failed.restrictions["finalization"].failure.model_dump() == {
+        "action": "close", "target": task.ref.key, "reason": "stale",
+    }
 
     replies[0]["author"] = {"id": 9}
     assert not (await p.read(issue)).change_evidence[url].get("feedback")
