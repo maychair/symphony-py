@@ -226,9 +226,9 @@ class Service:
     async def verify_publishers(self):
         for repo in self.repositories:
             p = repo.platform
-            if isinstance(p, RepositoryPlatform) and p.policy.issue_enabled and p.policy.managed_delivery:
-                if await p.api.current_user() != p.delivery_publisher:
-                    raise ValueError(f"{repo.name}: run the scheduler as the configured delivery publisher")
+            if isinstance(p, RepositoryPlatform) and p.policy.managed_delivery and p.policy.review_enabled:
+                if await p.api.current_user() != p.review_publisher:
+                    raise ValueError(f"{repo.name}: run the scheduler as the configured publisher")
 
     def make_runtime(self, *, shadow=False):
         if not self.binding:

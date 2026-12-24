@@ -296,8 +296,11 @@ class RepositoryPlatform(TaskPlatform):
     def unavailable_projects(self, outputs, dependencies):
         missing = {d["project"] for d in outputs + dependencies if d.get("project")} - self.projects.keys()
         if self.policy.managed_delivery:
-            missing.update(d["project"] for d in outputs if d.get("project") in self.projects
-                           and not self.projects[d["project"]].policy.managed_delivery)
+            for output in outputs:
+                repo = self.projects.get(output.get("project"))
+                if repo and not (repo.policy.managed_delivery and repo.policy.review_enabled
+                                 and repo.policy.publish_results and repo.review_publisher):
+                    missing.add(repo.slug)
         return sorted(missing)
 
     def resolve_change(self, url: str, project: str | None = None) -> tuple[RepositoryPlatform, SourceRef] | None:

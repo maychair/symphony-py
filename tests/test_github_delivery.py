@@ -83,6 +83,10 @@ async def test_github_session_decision_and_versioned_closure(github):
     service, main, lib, issue, pr, obj, change, comments = github
     runtime = service.make_runtime()
     url = main.url(issue)
+    lib.policy.issue_enabled = lib.policy.review_enabled = False
+    with pytest.raises(ValueError, match="org/lib"):
+        await decide(service, [], url, "start", {}, None)
+    lib.policy.review_enabled = True
     preview = await decide(service, [], url, "start", {}, None)
     assert not comments["/issues/8/comments"] and not obj["labels"]
     assert preview["data"]["acceptance_mode"] == "merge"
