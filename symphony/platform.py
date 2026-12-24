@@ -90,6 +90,7 @@ class TaskPlatform(ABC):
         self.policy = policy
         self.previous: Callable[[TaskRef], Task | None] = lambda ref: None
         self.tracked_sources: Callable[[], Sequence[SourceRef]] = lambda: ()
+        self.review_requested: Callable[[SourceRef, str], bool] = lambda ref, head: False
 
     @property
     @abstractmethod

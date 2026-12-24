@@ -128,10 +128,11 @@ async def test_interruption_stops_process_and_does_not_resume_unfinished_goal(na
 
 @pytest.mark.asyncio
 async def test_cursor_review_publishes_only_through_host(tmp_path):
-    platform = SimpleNamespace(policy=SimpleNamespace(publish_results=True))
+    platform = SimpleNamespace(policy=Policy(publish_results=True))
     raw = {'tracker': {'provider': {'review_lane': {}}}}
     worker = WorkerExecution(None, platform, raw, '', tmp_path, {}, execution_config(tmp_path))
-    context = {'files': [{'patch_available': True}], 'marker': '<!-- fixed review -->'}
+    record = {'base': 'a' * 40, 'head': 'b' * 40, 'policy_sha': 'c' * 64}
+    context = {'files': [{'patch_available': True}], 'marker': '<!-- fixed review -->', 'record': record}
     platform.review_context = AsyncMock(return_value=context)
     worker._tool = AsyncMock(side_effect=[{'url': 'https://gitlab.test/mr/1#note_2'}, {'recorded': True}])
     task = object()
@@ -140,7 +141,8 @@ async def test_cursor_review_publishes_only_through_host(tmp_path):
     body = 'Checked fixed diff\n\n<!-- fixed review -->'
     assert worker._tool.await_args_list == [
         call(task, 'publish_evidence', {'body': body}),
-        call(task, 'workflow_submit', {'status': 'passed', 'body': body, 'url': 'https://gitlab.test/mr/1#note_2'}),
+        call(task, 'workflow_submit', {**record, 'protocol': 3, 'status': 'passed', 'body': body,
+                                       'url': 'https://gitlab.test/mr/1#note_2'}),
     ]
     context['files'][0]['patch_available'] = False
     worker._tool.reset_mock()

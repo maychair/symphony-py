@@ -69,6 +69,7 @@ class Runtime:
                     if isinstance(state, str) and type(limit) is int and limit > 0}
         self.registry.register_platform(platform)
         platform.previous = self.journal.get
+        platform.review_requested = self.journal.review_requested
         platform.tracked_sources = lambda: [t.ref.source for t in self.journal.list_tasks(platform.platform_id)]
         self.capacity[platform.platform_id] = slots
         self.state_slots[platform.platform_id] = by_state

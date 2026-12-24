@@ -243,7 +243,15 @@ class CodexAdapter(CommandAdapter):
 
     def session(self, request):
         model, effort = _model_options(self.options, request.task)
-        return CodexNative(self.options, request.cwd, request.env, model=model, effort=effort)
+        session = CodexNative(self.options, request.cwd, request.env, model=model, effort=effort)
+        if request.task.ref.kind == TaskKind.REVIEW:
+            session.tools = [{"name": "review_finish", "description": "Submit the assessment for the pinned review.",
+                              "inputSchema": {"type": "object", "properties": {
+                                  "axes": {"type": "object"}, "body": {"type": "string"},
+                                  "status": {"enum": ["passed", "changes_requested", "needs_input", "failed"]},
+                                  "findings": {"type": "array", "items": {"type": "object"}},
+                                  "reason": {"type": "string"}, "failure_kind": {"type": "string"}}}}]
+        return session
 
 
 def _model_options(options, task):

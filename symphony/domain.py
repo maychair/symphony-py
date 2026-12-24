@@ -12,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 FINAL_REVIEW_STATUSES = frozenset({"completed", "passed", "changes_requested"})
 
 
+def required_changes(verdict: dict) -> bool:
+    return any(isinstance(f, dict) and f.get("required") is True and f.get("evidence")
+               and f.get("location") and f.get("impact") for f in verdict.get("findings", []))
+
+
 def canonical(value: object) -> str:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
@@ -383,6 +388,18 @@ class Task(Record):
                     restrictions[name] = {**row, "at": at * 1000}
         return {**data, "restrictions": restrictions}
 
+    def review_targets(self) -> dict[SourceRef, str]:
+        obs = self.observation
+        if not obs or not self.stopped or self.phase != Phase.WAITING_CONDITION or not self.manifest:
+            return {}
+        targets = {}
+        for item in self.manifest:
+            proof = obs.change_evidence.get(item.url, {})
+            if (item.kind == "mr" and item.url not in obs.delivered and proof.get("head") == item.version
+                    and proof.get("source")):
+                targets[SourceRef.model_validate(proof["source"])] = item.version
+        return targets
+
     @property
     def stopped(self) -> bool:
         return self.attempt is None or self.attempt.stopped
@@ -393,6 +410,12 @@ class Transition(Record):
     after: Task
     event: TaskEvent
     changed: list[str]
+
+    def review_updates(self) -> list[SourceRef]:
+        if self.after.ref.kind == TaskKind.REVIEW:
+            return [self.after.ref.source] if self.after.stopped and not self.before.stopped else []
+        old, new = self.before.review_targets(), self.after.review_targets()
+        return [ref for ref in old | new if old.get(ref) != new.get(ref)]
 
     def entered(self, phase: Phase) -> bool:
         return self.after.phase == phase and self.before.phase != phase

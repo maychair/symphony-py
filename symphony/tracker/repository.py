@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urlsplit
 from symphony.process import child_deadline
 from symphony.domain import (
     Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
-    canonical, digest,
+    canonical, digest, required_changes,
 )
 from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
 from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
@@ -410,8 +410,7 @@ class RepositoryPlatform(TaskPlatform):
                     reviews = [note["url"]]
                 elif note and verdict["status"] == "passed":
                     return {"head": head, "checks": checks, "review": [], "prior_review": note["url"]}
-                elif note and any(isinstance(f, dict) and f.get("required") is True and f.get("evidence")
-                                  and f.get("location") and f.get("impact") for f in verdict.get("findings", [])):
+                elif note and required_changes(verdict):
                     feedback = {"head": prior["head"], "url": note["url"]}
                     replies = [n["url"] for n in notes if not n.get("system") and n.get("url")
                                and str((n.get("author") or {}).get("id")) == change["author"]
@@ -512,12 +511,13 @@ class RepositoryPlatform(TaskPlatform):
             fixed, work = self.review_inputs(obj), self.review_work(ref)
             marker = self.review_marker(work)
             marked = {}
-            assigned = self.reviewer in obj["reviewers"]
+            requested = self.review_requested(ref, fixed["head"])
+            assigned = self.reviewer in obj["reviewers"] or requested
             prior = obj.get("approved", False)
             if self.policy.managed_delivery:
                 task = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
                 old = task.observation if task else None
-                prior = bool(old and old.prior_review and not old.marked_comments and old.assigned_review
+                prior = bool(not requested and old and old.prior_review and not old.marked_comments and old.assigned_review
                              and assigned and old.review_inputs == fixed and old.native_state == obj["state"])
             for note in notes:
                 body = (note.get("body") or "").rstrip()
@@ -626,7 +626,8 @@ class RepositoryPlatform(TaskPlatform):
                 if url in changes:
                     evidence[url] = await repo.change_evidence(target, change)
                     if self.policy.managed_delivery:
-                        evidence[url].update(merged_by=change["merge_user"], merged_at=change["merged_at"])
+                        evidence[url].update(source=target.model_dump(), merged_by=change["merge_user"],
+                                             merged_at=change["merged_at"])
             except NativeRequestError as error:
                 if error.identity_failure or error.status != 404:
                     raise
@@ -692,8 +693,7 @@ class RepositoryPlatform(TaskPlatform):
                         or before.source_data.get("candidate") != obs.source_data["candidate"]))
 
         def notice(t):
-            return needs_notice(t) and (t.after.ref.kind != TaskKind.REVIEW
-                                        or self.policy.publish_results)
+            return needs_notice(t) and (t.after.ref.kind != TaskKind.REVIEW or self.policy.publish_results)
 
         entries = [StateCallback("sync_status", need_sync, self._write),
                    StateCallback("publish_candidate", need_candidate, self._write),
@@ -719,15 +719,14 @@ class RepositoryPlatform(TaskPlatform):
         q = task.question
         if task.ref.kind == TaskKind.REVIEW:
             login = task.observation.source_data.get("reviewer_login", "")
-            if not re.fullmatch(r"[A-Za-z0-9_][\w.-]*", login):
-                raise ValueError("Missing verified reviewer name")
+            mention = f"@{login} " if re.fullmatch(r"[A-Za-z0-9_][\w.-]*", login) else ""
             gaps = q.get("missing") or []
             findings = q.get("confirmed") or []
             if not gaps or any(not isinstance(g, str) or re.search(r"https?://|file://|[/~]home/|/tmp/|[<>@]", g)
                                for g in (*gaps, *findings)):
                 raise ValueError("Missing public evidence details")
             marker = digest([task.observation.source_data["work"], task.generation, sorted(g.lower() for g in gaps)])
-            return (f"@{login} Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
+            return (f"{mention}Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
                     "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
         message = q["message"]

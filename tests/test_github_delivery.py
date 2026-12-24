@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -60,6 +61,8 @@ async def github(tmp_path):
             return comments[route]
         if route.endswith("check-runs?filter=latest"):
             return [dict(id=5, head_sha=change["head"]["sha"], status="completed", conclusion="success")]
+        if route == "/pulls/9/files":
+            return [{"filename": "app.py", "patch": "+result = 42"}]
         if route == "/pulls/9/reviews":
             return [dict(id=3, user={"id": 10}, body="", state="APPROVED", commit_id=change["head"]["sha"],
                          html_url=lib.url(pr) + "#pullrequestreview-3", submitted_at="2026-12-01T00:02:00Z")]
@@ -113,23 +116,37 @@ async def test_github_session_decision_and_versioned_closure(github):
     assert task.phase == Phase.WAITING_CONDITION
     assert not task.observation.change_evidence[lib.url(pr)]["review"]
 
-    change["requested_reviewers"] = [{"login": "owner", "id": 42}]
-    await runtime.accept(lib, await lib.read_events(pr, "review"), None)
+    hint, = runtime.journal.pending_hints("lib", 10**15)
+    assert json.loads(hint["ref"]) == pr.model_dump()
+    runtime.journal.consume_hint(hint["key"], hint["generation"], await lib.read_events(pr, "delivery"))
     runtime.reduce()
     review = runtime.journal.get(TaskRef(source=pr, kind=TaskKind.REVIEW))
     assert review.phase == Phase.READY
+    runtime = service.make_runtime()
+    runtime.journal.recover()
+    assert (await lib.read(pr)).assigned_review
+    change["requested_reviewers"] = [{"login": "owner", "id": 42}]
+    await runtime.accept(lib, await lib.read_events(pr, "manual"), None)
+    runtime.reduce()
+    review, = runtime.journal.list_tasks("lib")
+    assert review.phase == Phase.READY and review.generation == 0
     runtime.internal(TaskEvent(task=review.ref, kind=EventKind.CLAIM, id="claim", owner="reviewer", attempt_id="one",
                                source_version=review.observation.review_revision, data={"version": review.version}, at=1))
     runtime.reduce()
-    body = "Verified\n\n" + review.observation.review_marker
-    await lib.add_note(pr, body, False)
+    review = runtime.journal.get(review.ref)
+    reviewer = runtime.executors["lib"]
+    reviewer._running["one"] = (asyncio.Event(), asyncio.current_task())
+
+    async def publish(task, kind, body):
+        reviewer.event(task, EventKind.PUBLICATION, {"key": "verdict", "kind": kind, "body": body})
+        await lib.add_note(pr, body, False)
+        return {"url": comments["/issues/9/comments"][-1]["html_url"]}
+
+    reviewer._artifact = publish
+    await reviewer._tool(review, "review_finish", {"status": "passed", "body": "Verified"})
+    reviewer.event(review, EventKind.STOPPED, evidence="exit")
     note = comments["/issues/9/comments"][-1]["html_url"]
-    verdict = dict(protocol=3, status="passed", policy_sha=lib.instructions, base=change["base"]["sha"],
-                   head=item["version"], url=note, body=body)
-    for at, kind, data in [(2, EventKind.SUBMITTED, verdict), (3, EventKind.STOPPED, {})]:
-        runtime.internal(TaskEvent(task=review.ref, kind=kind, id=str(at), owner="reviewer", attempt_id="one",
-                                   data=data, at=at, evidence="exit"))
-    runtime.reduce()
+    assert runtime.journal.get(review.ref).phase == Phase.COMPLETED
     await runtime.accept(main, await main.read_events(issue, "reviewed"), None)
     runtime.reduce()
     task = runtime.journal.get(task.ref)

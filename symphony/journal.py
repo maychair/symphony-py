@@ -113,6 +113,11 @@ class Journal:
                 raise ValueError("Unsupported task journal")
             return [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
 
+    def review_requested(self, ref: SourceRef, head: str) -> bool:
+        rows = self.lookup("SELECT body FROM tasks WHERE phase=? AND json_array_length(body,'$.manifest') > 0",
+                           (Phase.WAITING_CONDITION,))
+        return any(Task.model_validate_json(row[0]).review_targets().get(ref) == head for row in rows)
+
     def ready_tasks(self, platform: str) -> list[Task]:
         rows = self.lookup(
             "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
@@ -163,6 +168,8 @@ class Journal:
                 if after.version != before.version + 1 or after.ref != before.ref:
                     raise ValueError("invalid transition version or source")
                 self.save_snapshot(db, after, event.id, event.at)
+                if refs := transition.review_updates():
+                    self._notify(db, refs)
             for call in match_callbacks(transition):
                 if call.name == "request_input" and db.execute(
                     "SELECT 1 FROM outbox WHERE task=? AND json_extract(body,'$.name')='request_input' "
@@ -224,21 +231,25 @@ class Journal:
                 row = db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?)", (platform, delivery))
                 if not row.rowcount:
                     return
-            targets = dict.fromkeys(refs)
-            for source, watches in db.execute(
-                    "SELECT json_extract(body,'$.ref.source'),json_extract(body,'$.observation.source_data.watches') "
-                    "FROM tasks WHERE json_array_length(body,'$.observation.source_data.watches') > 0"):
-                owner = SourceRef.model_validate_json(source)
-                watched = json.loads(watches)
-                if any(ref.model_dump() in watched or (owner.platform_id == platform and owner.scope == ref.scope
-                                                       and [ref.kind, ref.key] in watched) for ref in refs):
-                    targets[owner] = None
-            for ref in targets:
-                db.execute(
-                    "INSERT INTO hints(key,platform,ref,generation) VALUES(?,?,?,1) "
-                    "ON CONFLICT(key) DO UPDATE SET generation=generation+1,tries=0,due=0,last_error=''",
-                    (digest(ref), ref.platform_id, ref.model_dump_json()),
-                )
+            self._notify(db, refs)
+
+    @staticmethod
+    def _notify(db: sqlite3.Connection, refs: Sequence[SourceRef]) -> None:
+        targets = dict.fromkeys(refs)
+        for source, watches in db.execute(
+                "SELECT json_extract(body,'$.ref.source'),json_extract(body,'$.observation.source_data.watches') "
+                "FROM tasks WHERE json_array_length(body,'$.observation.source_data.watches') > 0"):
+            owner = SourceRef.model_validate_json(source)
+            watched = json.loads(watches)
+            if any(ref.model_dump() in watched or (owner.platform_id == ref.platform_id and owner.scope == ref.scope
+                                                   and [ref.kind, ref.key] in watched) for ref in refs):
+                targets[owner] = None
+        for ref in targets:
+            db.execute(
+                "INSERT INTO hints(key,platform,ref,generation) VALUES(?,?,?,1) "
+                "ON CONFLICT(key) DO UPDATE SET generation=generation+1,tries=0,due=0,last_error=''",
+                (digest(ref), ref.platform_id, ref.model_dump_json()),
+            )
 
     def pending_hints(self, platform: str, now: int) -> list[sqlite3.Row]:
         return self.lookup("SELECT * FROM hints WHERE platform=? AND due<=? AND tries BETWEEN 0 AND 3 ORDER BY due,rowid",

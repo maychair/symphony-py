@@ -16,7 +16,7 @@ import jinja2
 
 from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
-from symphony.domain import FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.domain import required_changes, FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms, observation_event, owns_review
 from symphony.tracker.decisions import trailer
@@ -370,11 +370,11 @@ class WorkerExecution:
                     canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
                                    publish_results=self.platform.policy.publish_results,
                                    result_command=self.raw["tracker"]["provider"]["review_lane"].get("result_command"))) +
-                    "\nUse review_context for the pinned files and diff from the registered repository. If the native identity "
-                    "cannot be verified stop the Review. When result_command is configured run it with --input "
-                    "on the supplied record and your assessed axes. Submit its verdict, final marked body and verified native URL. Use publish_evidence "
-                    "to publish the final marked comment when enabled. Report source acquisition failure as "
-                    "status failed, failure_kind worktree_acquire and its reason. Do not request project evidence for it.")
+                    "\nRead review_context for the pinned files and diff. Use review_finish once. "
+                    "With a validator supply only axes. Otherwise supply status (passed, changes_requested, "
+                    "needs_input or failed), plain body, findings and any evidence gaps in axes. "
+                    "Required findings need location, evidence and impact. The host binds the revision, "
+                    "publishes the result and submits it. Do not modify the change or post directly.")
         rendered = render_work_prompt(self.prompt, task)
         return (rendered + "\n\nTask and current agreement:\n" + canonical(issue) + "\n" + canonical(task.agreement) +
                 "\nExecution generation and latest authorized answer:\n" +
@@ -385,7 +385,7 @@ class WorkerExecution:
                 "Use decision for a blocking owner choice or blocked for a missing external prerequisite "
                 "after finishing independent work. Use publish_evidence for a report "
                 "and workflow_submit with items and a self-contained summary for the complete delivery. "
-                "For each review request fix it or explain contrary evidence on the MR. Include the exact MR reply "
+                "For each review request fix it or explain contrary evidence on the PR or MR. Include the exact reply "
                 "URL on its own line in the new summary. Human control decisions belong to the assignee.")
 
     async def _finish_review(self, task, args):
@@ -407,7 +407,15 @@ class WorkerExecution:
             if not isinstance(args, dict) or any(args.get(key) != context["record"][key]
                                                   for key in ("base", "head", "policy_sha")):
                 raise ValueError("Validated Review result does not match the pinned record")
+        else:
+            fixed = context["record"]
+            args = {**args, "protocol": 3, "base": fixed["base"], "head": fixed["head"], "policy_sha": fixed["policy_sha"]}
         status = args.get("status")
+        if self.platform.policy.managed_delivery and status in FINAL_REVIEW_STATUSES:
+            if status == "completed" or args.get("protocol") != 3:
+                raise ValueError("Managed Review requires a versioned verdict")
+            if status == "changes_requested" and not required_changes(args):
+                raise ValueError("Required changes need a location, evidence and impact")
         if status in {"passed", "completed"} and (not context["files"] or any(
                 not file["patch_available"] for file in context["files"])):
             raise ValueError("Cannot pass a Review with unavailable patches")
