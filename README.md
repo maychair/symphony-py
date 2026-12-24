@@ -32,17 +32,19 @@ uv run --locked symphony "$demo/WORKFLOW.md" --port 8080
 id: compiler
 tracker:
   kind: gitlab
-  assignee: alice
+  assignee: 42
   provider:
     api_url: https://gitlab.example.com
     project_path: team/compiler
     task_workflow: true
     event_driven: true
     webhook_secret: $SYMPHONY_WEBHOOK_SECRET
-    delivery_publisher: 85
+    finalize_issue: true
+    delivery_publisher: 42
     review_lane:
       enabled: true
       reviewer_id: 42
+      publisher_id: 42
 workspace:
   release_on_close: true
 ---
@@ -51,11 +53,11 @@ workspace:
 {{ issue.description }}
 ```
 
-把示例中的项目地址、用户名和两个数字 ID 换成实际值。`delivery_publisher` 是可发布交付清单的账号 ID，`reviewer_id` 是接收自动 Review 指派的用户 ID。将 `SYMPHONY_WEBHOOK_SECRET` 设为服务环境变量，并在平台的 webhook 设置中填入同一个密钥。
+示例启用了托管交付。把项目地址和账号 ID 换成实际值。`tracker.assignee` 指定负责人，`review_lane.reviewer_id` 指定手动指派审查时选择的账号。`delivery_publisher` 和 `review_lane.publisher_id` 填同一个实际发布账号的数字 ID。负责人可以使用同一账号。将 `SYMPHONY_WEBHOOK_SECRET` 设为服务环境变量，并在平台的 webhook 设置中填入同一个密钥。
 
-使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定中的账号来发布交付清单。`symphony:accept` 仍由约定的验收人添加。
+GitHub 核对 PR 当前提交的 check runs 和每个 context 的最新 commit status。至少有一项成功，其他检查须成功、中立或跳过，所有 commit status 都须成功。GitLab 默认核对 MR 固定提交上的原生流水线。使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定的发布账号。
 
-GitLab 的 MR 交付核对项目原生流水线在固定提交上的成功结果和技术 Review。有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中用「状态名称 → GitLab 发布者数字 ID」声明必需项。服务在 MR 的固定提交上，按配置的发布者读回每项最新状态。普通工作流接受正式批准或 Symphony 已停机的固定版本 Review。启用下方托管交付后，每条 MR 必须有独立自动审查凭证。普通讨论和平台批准不能代替这次审查。
+GitLab 有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中按状态名称配置发布者数字 ID。服务按配置的发布者读回固定提交上每项检查的最新状态。
 
 检查发布在专用验收分支时，可为该检查设置 `publisher_id` 和 `ref_template`。例如 `candidate: {publisher_id: 42, ref_template: "verify/issue*-{short_sha}-web-*"}`。`{sha}` 代表完整提交，`{short_sha}` 代表前八位。服务同时核对 ref 模板、发布者和完整提交。
 
@@ -76,13 +78,17 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 2. 负责人加一次 `symphony:ready` 即可启动普通任务。Symphony 会从正文的 Markdown 复选项提取验收条件，正文没有复选项时使用整段正文，并自动发布任务约定摘要。贴标后修改正文时，负责人需重新贴标确认新版本。正文内含结构化约定的任务继续用候选评论确认。
 3. 需要决定时，负责人在原 Issue 回答对应问题，或通过调度命令转达决定。执行中的关键进展放在评论里，只有改变约定时才更新正文。收到交付清单后，验收人核对当前版本并按约定合入或添加 `symphony:accept`。验收和代为合入分别授权。
 
-**自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。标记避免重复调度。技术审查凭证另行绑定实际提交和审查版本。普通工作流删除标记后会重新核对审查条件。启用下述 GitLab 自动收尾后，已发布最终结果的 MR 丢失凭证时等待核实。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
+### GitHub 和 GitLab 的托管交付
 
+`tracker.provider.finalize_issue: true` 启用托管交付。服务启动时核对实际发布身份。交付涉及的仓库都要注册到同一服务并启用托管交付。普通工作流可以使用平台批准。托管交付要求独立的 Symphony 审查。
 
+Work 提交清单并停止后，Symphony 按清单中的仓库、PR/MR 和提交启动 Review。也可以在平台上手动指派 reviewer。两个入口共用同一个 Review，谁先触发都只自动审查一次。推送新提交、重新指派和重新提交清单都保留已发布的结论。最终评论被改动或删除时，任务等待核实。
 
-### GitLab 调度与收尾
+只有负责人明确要求时才追加审查。以 PR/MR 完整 URL 作为 `--issue` 的参数，预览 `--decide rereview`。决定绑定上一条审查评论和本次审查版本。执行前版本变化，需要重新预览。原评论保留在 PR/MR 中。
 
-用与服务相同的配置和状态目录查询。汇总显示启用中的任务和待归还工作区。点查完整 URL 也能查看历史记录。`--status` 只读 SQLite 快照，`configured` 表示配置。结合 GitLab 最新内容核对 `progress`、`restrictions`、`question`、`delivery` 和 `needs_decision`。快照无法证明服务仍在运行。
+### 查询状态和发布决定
+
+用与服务相同的配置和状态目录查询。汇总显示启用中的任务和待归还工作区。点查完整 URL 也能查看历史记录。`--status` 只读 SQLite 快照，`configured` 表示配置。结合平台最新内容核对 `progress`、`restrictions`、`question`、`delivery` 和 `needs_decision`。快照无法证明服务仍在运行。
 
 ```sh
 symphony SERVICE.md --state-dir ./state --status
@@ -90,7 +96,7 @@ symphony SERVICE.md --state-dir ./state --status "$ISSUE_URL"
 printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL" --decide start
 ```
 
-第三条命令只预览。配置 `SYMPHONY_EXECUTION_CONFIG` 并以工单唯一负责人的身份运行。核对用户授权、项目、约定和清单版本后，使用同一输入追加 `--apply <fingerprint>` 才发布决定。开工通过 `symphony:todo` 发现工单，授权来自指向该版本的负责人评论。结果未知时先回读。用户也能直接贴 `symphony:ready`。两种入口共用同一份约定。
+第三条命令只预览开工决定。配置 `SYMPHONY_EXECUTION_CONFIG` 并以工单唯一负责人的身份运行。核对用户授权、项目、约定和清单版本后，使用同一输入追加 `--apply <fingerprint>` 才发布决定。开工通过 `symphony:todo` 发现工单，授权来自指向该版本的负责人评论。结果未知时先回读。用户也能直接贴 `symphony:ready`。两种入口共用同一份约定。
 
 | 动作 | 标准输入 |
 | --- | --- |
@@ -99,8 +105,9 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 | `resume` | `{"restrictions":["限制标识"]}`，外部条件恢复时可释放 `question`。待决策问题用 `reply` |
 | `rework` | `{"criteria":["原验收项"],"reason":"证据与预期"}` |
 | `cancel` | `{"reason":"取消原因"}` |
+| `rereview` | `{}`，对已发布结论的开放 PR/MR 追加一次审查 |
 
-一张 Issue 可关联同一 GitLab 站点已登记项目的多个 MR。单个本仓 MR 可省略仓库列表。跨仓或多个 MR 时，在正文增加以下段落，按 MR 各列一行。清单依次使用 `code-1`、`code-2` 等 ID。每项列出实际覆盖的验收条件，合计须覆盖全部条件。
+一张 Issue 可关联同一平台、同一站点下已登记仓库的多个 PR/MR。单个本仓交付可省略仓库列表。跨仓或多个交付时，在正文增加以下段落，每个 PR/MR 各列一行。清单依次使用 `code-1`、`code-2` 等 ID。每项列出实际覆盖的验收条件，合计须覆盖全部条件。
 
 ```markdown
 ## 交付仓库
@@ -108,11 +115,13 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 - `group/client`
 ```
 
-启用 `tracker.provider.finalize_issue: true` 时，`tracker.assignee` 和 `tracker.provider.delivery_publisher` 填 GitLab 数字 ID，可以使用同一账号。启用自动 Review 发布，`review_lane.publisher_id` 使用交付账号 ID。预检核对配置，服务启动时核对实际登录账号。Work 只报告进展、请求决定和提交交付清单。开工和验收由负责人决定，调度会话按明确授权转达。使用同一账号时，GitLab 记录无法区分本人和代操作的会话。
+Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 记录进展、请求决定和报告外部条件。完成后用 `workflow_submit` 提交 `items` 与自包含的 `summary`。报告项可直接提供 `body`。GitHub PR 和 GitLab MR 都沿用清单的 `kind: mr`，提供完整 URL 和提交 ID。
 
-新生成的开发约定在验收人合入全部交付或明确确认当前清单并完成合入后收尾。调研和混合任务需要明确验收。已有结构化约定按其自身条款执行。Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 分别记录进展、请求决定和报告外部条件。全部完成后用 `workflow_submit` 提交 `items` 与自包含的 `summary`。报告项可直接提供 `body`，MR 项提供完整 URL 和提交 ID。正文在收尾时归档结论与验证依据。由服务关闭的工单须同时核对发布身份与归档内容，误关单会保留工作区。
+审查给出有位置、证据和影响的必改项时，Symphony 将尚未回应的意见交回 Work 一次。开发者修正或有据拒绝后，在 PR/MR 回复，在新的交付摘要中单独一行附上回复的完整 URL。版本变化后重新核对清单和检查。旧审查只作历史依据，分歧由验收人裁决。
 
-自动审查有必改项和可核实证据时，原 MR 返回 Work 一次。修正或有据拒绝后，开发者在 MR 回复，在新的交付摘要中单独一行附上该回复的完整 URL。发生版本变化时重新核对清单和检查。旧审查只作历史依据，分歧由当前版本的验收人裁决。所有调度命令均不执行合入。
+新建的托管开发约定在验收人合入全部交付，或明确确认当前清单且全部合入后收尾。调研和混合任务需要明确验收。已有结构化约定沿用其条款。服务把结论与验证依据归档到 Issue 正文，回读关闭状态、发布身份和归档内容后再归还工作区。
+
+开工和验收由负责人决定，调度会话按明确授权转达。使用同一账号时，平台记录无法区分本人和代操作的会话。所有调度命令均不执行合入。
 
 执行预算包含运行和自动重试退避的时间。执行器确认停止后，等待人工合并和验收期间停表。负责人可以在当前约定下用 `budget` 决定追加 `add_ms`，用 `deadline` 决定单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
 
