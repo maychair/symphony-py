@@ -5,7 +5,7 @@ import re
 from symphony.domain import Phase, Task, TaskRef, digest
 from symphony.settings import Service
 from symphony.tracker.decisions import draft_contract, trailer
-from symphony.tracker.forges import GitLabPlatform
+from symphony.tracker.repository import RepositoryPlatform
 
 
 def status(tasks: list[Task], url: str, service: Service) -> dict:
@@ -60,11 +60,11 @@ def _decision(action, data, platform, obs, task):
         if obs.agreement or obs.routing_removal and not obs.routed:
             raise ValueError("Already authorized or routing withdrawn; check the current Issue")
         draft = draft_contract(obs.description, obs.source_data["labels"], obs.assignees[0],
-                               finalize=platform.finalize_issue)
+                               finalize=platform.policy.managed_delivery)
         if not draft or platform.issue_labels != ["symphony:ready"]:
             raise ValueError("A valid Issue contract and the standard ready route are required")
         if missing := platform.unavailable_projects(draft["deliverables"], draft.get("dependencies", [])):
-            raise ValueError("Unregistered GitLab projects or missing managed Review: " + ", ".join(missing))
+            raise ValueError("Unregistered projects or missing managed Review: " + ", ".join(missing))
         return {"action": "authorize", "data": draft}
     contract = obs.agreement
     if not contract or not task or task.agreement != contract or not obs.routed:
@@ -108,27 +108,25 @@ def _decision(action, data, platform, obs, task):
 
 async def decide(service: Service, tasks: list[Task], url: str, action: str, data: dict, apply: str | None) -> dict:
     url = url.replace("/-/work_items/", "/-/issues/")
-    platforms = [repo.platform for repo in service.repositories if isinstance(repo.platform, GitLabPlatform)]
-    snapshots = {task.ref: task for task in tasks}
-    for p in platforms:
-        p.previous = snapshots.get
+    platforms = [repo.platform for repo in service.repositories if isinstance(repo.platform, RepositoryPlatform)]
     for platform in platforms:
         match = re.fullmatch(re.escape(platform.web_base + platform.web_issue_route) + r"([1-9][0-9]*)", url)
         if match and platform.policy.issue_enabled:
             ref = platform.source("issue", match[1])
             break
     else:
-        raise ValueError("Expected a registered GitLab Issue with claims enabled")
-    task = snapshots.get(TaskRef(source=ref))
+        raise ValueError("Expected a registered repository Issue with claims enabled")
+    target = TaskRef(source=ref)
+    task = next((t for t in tasks if t.ref == target), None)
     obs = (await platform.read_tasks(ref))[0][1]
     retry_release = (action == "resume" and data == {"restrictions": ["finalization"]}
                      and obs.source_data.get("finalized") is True)
-    if ((obs.native_state != "opened" and not retry_release) or len(obs.assignees) != 1
+    if ((obs.native_state != platform.open_state and not retry_release) or len(obs.assignees) != 1
             or not platform.policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))):
         raise ValueError("An open Issue assigned to the configured owner is required")
     owner = obs.assignees[0]
     if await platform.api.current_user() != owner:
-        raise ValueError("This command must run as the assigned GitLab owner")
+        raise ValueError("This command must run as the assigned owner")
     decision = _decision(action, data, platform, obs, task)
     preview = {"issue": url, "owner": owner, "action": action, "data": decision["data"],
                "contract": decision.get("contract"), "manifest": task.manifest_ref if task else ""}
@@ -156,4 +154,4 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
             if (row.actor == owner and row.contract == preview["contract"] and row.action == action
                     and row.data == decision["data"] and row not in obs.decisions):
                 return {**preview, "recorded": row.ref}
-    raise ValueError("Decision not confirmed; inspect GitLab before retrying")
+    raise ValueError("Decision not confirmed; inspect the Issue before retrying")

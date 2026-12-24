@@ -6,7 +6,7 @@ import re
 from fnmatch import fnmatchcase
 from urllib.parse import quote, urlsplit
 
-from symphony.domain import SourceRef, TaskKind, TaskRef
+from symphony.domain import SourceRef
 from symphony.tracker.decisions import timestamp_us
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
@@ -17,6 +17,7 @@ class GitLabPlatform(RepositoryPlatform):
     change_route, web_issue_route, web_change_route = "/merge_requests/", "/-/issues/", "/-/merge_requests/"
     issue_update_method, identity_login = "PUT", "username"
     issue_close = {"state_event": "close"}
+    issue_body_field, comment_anchor = "description", "#note_"
 
     def __init__(self, *args, provider, **kwargs):
         super().__init__(*args, provider=provider, **kwargs)
@@ -44,7 +45,6 @@ class GitLabPlatform(RepositoryPlatform):
             raise ValueError("Unexpected GitLab object URL")
         obj = self.object_fields(item, url, item.get("description"), item.get("labels", []))
         obj["created_at"] = item.get("created_at")
-        obj["closed_by"] = str((item.get("closed_by") or {}).get("id") or "")
         if ref.kind == "issue" and type(item.get("weight")) is int:
             obj["priority"] = item["weight"]
         if ref.kind == "mr":
@@ -58,12 +58,10 @@ class GitLabPlatform(RepositoryPlatform):
                        approved=approved, **self.reviewer_fields(reviewers))
         return obj
 
-    async def change_evidence(self, ref, change):
+    async def native_checks(self, ref, change, *, include_approvals):
         head, route = change["head"], self.route(ref)
-        if self.finalize_issue:
-            notes = await self.notes(ref)
-            reviews = []
-        else:
+        reviews = []
+        if include_approvals:
             approvals, versions, notes = await asyncio.gather(
                 self.api.request(route + "/approvals"), self.api.pages(route + "/versions"), self.notes(ref))
             latest = max(versions, key=lambda v: int(v["id"]), default={})
@@ -112,44 +110,7 @@ class GitLabPlatform(RepositoryPlatform):
                         and native.get("sha") == head and native.get("status") == "success"
                         and native.get("source") in {"push", "merge_request_event"}):
                     checks = [ident]
-        if not reviews:
-            reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
-            attempt = reviewed.attempt if reviewed else None
-            fixed = self.review_inputs(change)
-            result = self.stopped_review_result(attempt, fixed)
-            if result and not self.policy.publish_results:
-                reviews = [attempt.stop_evidence]
-            elif (attempt and self.policy.publish_results and attempt.review_inputs
-                  and attempt.review_inputs.get("target") == fixed["target"]):
-                prior = attempt.review_inputs
-                verdict = (result or self.stopped_review_result(attempt, prior, status="changes_requested")
-                           or self.stopped_review_result(attempt, prior))
-                note = self._published_review(ref, verdict, notes)
-                if note and result:
-                    reviews = [note["url"]]
-                elif note and verdict["status"] == "passed":
-                    return {"head": head, "checks": checks, "review": [], "prior_review": note["url"]}
-                elif note and any(isinstance(f, dict) and f.get("required") is True and f.get("evidence")
-                                  and f.get("location") and f.get("impact") for f in verdict.get("findings", [])):
-                    feedback = {"head": prior["head"], "url": note["url"]}
-                    replies = [n["url"] for n in notes if not n.get("system") and n.get("url")
-                               and str((n.get("author") or {}).get("id")) == change["author"]
-                               and timestamp_us(n.get("created_at")) > timestamp_us(note.get("created_at"))
-                               and (n.get("body") or "").strip()]
-                    return {"head": head, "checks": checks, "review": [], "feedback": feedback, "responses": replies}
-        return {"head": head, "checks": checks, "review": reviews}
-
-    def _published_review(self, ref, verdict, notes):
-        if not verdict:
-            return None
-        url, body = verdict.get("url"), verdict.get("body")
-        marker = self.review_marker(self.review_work(ref))
-        if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*", url)
-                and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
-            return next((n for n in notes if n.get("url") == url and not n.get("system")
-                         and (not self.review_publisher or str((n.get("author") or {}).get("id")) == self.review_publisher)
-                         and (n.get("body") or "").rstrip() == body.rstrip()), None)
-        return None
+        return checks, reviews
 
     async def notes(self, ref):
         if ref.kind == "mr":
@@ -213,6 +174,7 @@ class GitHubPlatform(RepositoryPlatform):
     change_route, web_issue_route, web_change_route = "/pulls/", "/issues/", "/pull/"
     issue_update_method, identity_login = "PATCH", "login"
     issue_close = {"state": "closed"}
+    issue_body_field, comment_anchor = "body", "#issuecomment-"
 
     async def object(self, ref):
         item = await self.api.request(self.route(ref))
@@ -228,17 +190,19 @@ class GitHubPlatform(RepositoryPlatform):
             reviewers = item["requested_reviewers"]
             obj.update(head=(item.get("head") or {}).get("sha") or "", base=item["base"]["sha"], target=item["base"]["ref"],
                        author=str(item["user"]["id"]), **self.reviewer_fields(reviewers),
+                       merge_user=str((item.get("merged_by") or {}).get("id") or ""),
+                       merged_at=timestamp_us(item.get("merged_at")),
                        state="merged" if item.get("merged") else item["state"], approved=False)
         return obj
 
-    async def change_evidence(self, ref, change):
+    async def native_checks(self, ref, change, *, include_approvals):
         head = change["head"]
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head or ""):
-            return {"head": head or "", "checks": [], "review": []}
+            return [], []
         route = "/commits/" + head
-        runs, statuses, reviews = await asyncio.gather(
+        runs, statuses = await asyncio.gather(
             self.api.pages(route + "/check-runs?filter=latest", key="check_runs"),
-            self.api.pages(route + "/statuses"), self.api.pages(self.route(ref) + "/reviews"))
+            self.api.pages(route + "/statuses"))
         latest = {}
         for status in statuses:  # GitHub returns the newest status for each context first.
             latest.setdefault(status["context"], status)
@@ -247,6 +211,9 @@ class GitHubPlatform(RepositoryPlatform):
                 "success", "neutral", "skipped"} for r in runs)
                 and all(s["state"] == "success" for s in latest.values())):
             checks = [r["id"] for r in runs if r.get("conclusion") == "success"] + [s["id"] for s in latest.values()]
+        if not include_approvals:
+            return checks, []
+        reviews = await self.api.pages(self.route(ref) + "/reviews")
         opinions = {}
         for review in sorted(reviews, key=lambda r: r["id"]):
             actor = str(review["user"]["id"])
@@ -255,7 +222,7 @@ class GitHubPlatform(RepositoryPlatform):
         fixed = [r for r in opinions.values() if r.get("commit_id") == head]
         approved = [r["html_url"] for r in fixed if r["state"] == "APPROVED"] if all(
             r["state"] != "CHANGES_REQUESTED" for r in opinions.values()) else []
-        return {"head": head, "checks": checks, "review": approved}
+        return checks, approved
 
     async def notes(self, ref):
         items = await self.api.pages(self.route(ref, issue=True) + "/comments")

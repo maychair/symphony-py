@@ -21,6 +21,7 @@ from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms, observation_event, owns_review
 from symphony.tracker.decisions import trailer
 from symphony.tracker.files import write_atomic
+from symphony.tracker.repository import RepositoryPlatform
 
 log = get_logger(__name__)
 _GAP = re.compile(r"no available slot for project |no (?:clean )?available [\w.-]+ (?:worktree|pool) slot\b|"
@@ -462,7 +463,7 @@ class WorkerExecution:
         manifest = {"contract": agreement.ref, "items": normalized}
         if not agreement.manifest_items(manifest):
             raise ValueError(error)
-        if getattr(self.platform, "provider", None) == "gitlab":
+        if isinstance(self.platform, RepositoryPlatform):
             projects = {d["id"]: d.get("project", self.platform.slug) for d in agreement.deliverables}
             for item in normalized:
                 if item["kind"] != "mr":
@@ -474,7 +475,7 @@ class WorkerExecution:
                 repo, target = resolved
                 native = await repo.object(target)
                 if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", item["version"])
-                        or native["head"] != item["version"] or native["state"] not in {"opened", "merged"}):
+                        or native["head"] != item["version"] or native["state"] not in {repo.open_state, "merged"}):
                     raise ValueError("Expected an open or merged MR at the submitted revision")
                 if url in task.rework_requests:
                     proof = await repo.change_evidence(target, native)
@@ -607,7 +608,7 @@ class WorkerExecution:
             summary = args.get("summary", "")
             if (not isinstance(summary, str) or "<!--" in summary
                     or re.search(r"^\s*/[a-zA-Z]", summary, re.MULTILINE)
-                    or (current.agreement.close_on_conclusion and getattr(self.platform, "finalize_issue", False)
+                    or (current.agreement.close_on_conclusion and self.platform.policy.managed_delivery
                         and not summary.strip())):
                 raise ValueError("A plain, self-contained delivery summary with verification results is required")
             manifest = await self._issue_manifest(current, current.agreement, args.get("items"), summary)

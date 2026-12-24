@@ -19,9 +19,9 @@ from symphony.tracker.forges import GitLabPlatform
 def project():
     async def current_user():
         return "42"
-    platform = GitLabPlatform("a", "1", Policy(assignee="42", issue_cleanup=True), host="gitlab.test",
+    platform = GitLabPlatform("a", "1", Policy(assignee="42", issue_cleanup=True, managed_delivery=True), host="gitlab.test",
                               slug="org/a", api=SimpleNamespace(current_user=current_user), provider={"delivery_publisher": 2,
-                              "review_lane": {"publisher_id": 2}, "finalize_issue": True,
+                              "review_lane": {"publisher_id": 2},
                               "delivery_checks": {"tests": 4}}, interval_ms=100,
                               web_base="https://gitlab.test/org/a", instructions="owner-policy")
     issue = platform.source("issue", 7)
@@ -153,10 +153,10 @@ async def test_managed_review_survives_other_comments_and_approvals(project):
     assert advance(task, event, p.policy).after.phase == Phase.READY
     assert not (await p.change_evidence(mr, await p.object(mr)))["review"]
 
-    p.finalize_issue = False
+    p.policy.managed_delivery = False
     task.observation = await p.read(mr)
     p.previous = lambda key: task if key == task.ref else None
-    p.finalize_issue = True
+    p.policy.managed_delivery = True
     p.instructions = "new-policy"
     old = task.observation
     observed = await p.read(mr)
@@ -174,7 +174,7 @@ def test_policy_upgrade_preserves_waiting_review_until_new_input(project):
                       input_version=old.review_revision, review_inputs=old.review_inputs, stopped=True, stop_evidence="exit")
     task = Task(ref=TaskRef(source=mr, kind=TaskKind.REVIEW), attempt=attempt, observation=old,
                 started=True, phase=Phase.WAITING_INPUT, question={"kind": "evidence", "id": "r", "notice_ref": "note"})
-    updated = old.model_copy(update={"review_revision": "new", "source_data": {"managed_delivery": True}})
+    updated = old.model_copy(update={"review_revision": "new"})
     held = advance(task, observation_event(task.ref, updated, old, "upgrade"), p.policy).after
     assert held.phase == Phase.WAITING_INPUT and held.question == task.question
     pushed = updated.model_copy(update={"review_revision": "push", "review_inputs": {"head": "b" * 40}})

@@ -310,6 +310,7 @@ class Policy(Record):
     assignee: str = ""
     versioned: bool = True
     issue_enabled: bool = True
+    managed_delivery: bool = False
     review_enabled: bool = False
     publish_results: bool = True
     budget_ms: int = Field(default=21600000, gt=0)

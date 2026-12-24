@@ -29,12 +29,12 @@ def parse_args(argv=None):
     parser.add_argument("--state-dir", type=Path, help="Service-owned journal and execution records")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--preflight", action="store_true", help="Inspect configuration and native capabilities")
-    parser.add_argument("--issue", help="Issue number during preflight, full GitLab Issue URL for a decision")
+    parser.add_argument("--issue", help="Issue number during preflight, full GitHub or GitLab Issue URL for a decision")
     mode.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
     mode.add_argument("--status", nargs="?", const="", metavar="URL",
-                      help="Read active task snapshots, or one Issue or MR including completed tasks")
+                      help="Read active task snapshots, or one Issue, PR or MR including completed tasks")
     mode.add_argument("--decide", choices=("start", "pause", "resume", "reply", "rework", "accept", "cancel"),
-                      help='Preview a GitLab decision. JSON stdin: {} for start, pause, accept; '
+                      help='Preview a repository decision. JSON stdin: {} for start, pause, accept; '
                            'resume {"restrictions":["..."]}, reply {"body":"..."}, '
                            'rework {"criteria":["..."],"reason":"..."}, cancel {"reason":"..."}')
     parser.add_argument("--apply", metavar="FINGERPRINT", help="Publish a previewed, explicitly authorized decision")
@@ -116,6 +116,9 @@ async def run(args):
         try:
             payload = json.load(sys.stdin)
             tasks = Journal.snapshots(service.state / "tasks.sqlite3")
+            snapshots = {task.ref: task for task in tasks}
+            for repo in service.repositories:
+                repo.platform.previous = snapshots.get
             result = await decide(service, tasks, args.issue, args.decide, payload, args.apply)
             print(json.dumps(result, ensure_ascii=False))
         finally:

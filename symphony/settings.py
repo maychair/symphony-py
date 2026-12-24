@@ -20,7 +20,7 @@ from symphony.journal import Journal
 from symphony.runtime import Runtime
 from symphony.tracker.files import LocalFilePlatform
 from symphony.tracker.forges import GitHubPlatform, GitLabPlatform
-from symphony.tracker.repository import NativeAPI
+from symphony.tracker.repository import NativeAPI, RepositoryPlatform
 from symphony.workflow import WorkflowLoader
 
 
@@ -106,7 +106,7 @@ class Service:
             self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         from symphony.platform import Registry
         registry = Registry()
-        projects: dict[str, dict[str, GitLabPlatform]] = {}
+        projects: dict[tuple[str, str], dict[str, RepositoryPlatform]] = {}
         try:
             for name, path, wf, env, raw in self.workflows():
                 if name in registry.platforms:
@@ -116,10 +116,10 @@ class Service:
                 if platform.policy.issue_enabled:
                     work_template(wf.prompt_template, name)
                 registry.register_platform(platform)
-                if isinstance(platform, GitLabPlatform):
-                    site = projects.setdefault(platform.host, {})
+                if isinstance(platform, RepositoryPlatform):
+                    site = projects.setdefault((platform.provider, platform.host), {})
                     if platform.slug in site:
-                        raise ValueError(f"Duplicate GitLab project path: {platform.host}/{platform.slug}")
+                        raise ValueError(f"Duplicate repository path on this site: {platform.host}/{platform.slug}")
                     site[platform.slug] = platform
                     platform.projects = site
         except BaseException:
@@ -150,6 +150,7 @@ class Service:
         if provider.get("task_workflow", True) is not True:
             raise ValueError("Only versioned task workflows are supported")
         policy = Policy(assignee=str(tracker.get("assignee") or ""),
+                        managed_delivery=provider.get("finalize_issue") is True,
                         issue_enabled=tracker.get("disabled") is not True, review_enabled=review.get("enabled") is True
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
                         budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
@@ -200,7 +201,7 @@ class Service:
                 raise ValueError("Invalid delegated authority policy")
         if lab and policy.issue_enabled and policy.versioned and not provider.get("delivery_publisher"):
             provider["delivery_publisher"] = gitlab_publisher(native_host, slug)
-        if lab and policy.issue_enabled and provider.get("finalize_issue") is True:
+        if policy.issue_enabled and policy.managed_delivery:
             publisher = str((provider.get("delegated_authority") or {}).get("publisher") or provider["delivery_publisher"])
             if not re.fullmatch(r"[1-9][0-9]*", publisher) or not re.fullmatch(r"[1-9][0-9]*", policy.assignee):
                 raise ValueError(f"{name}: managed delivery requires numeric publisher and owner account IDs")
@@ -225,7 +226,7 @@ class Service:
     async def verify_publishers(self):
         for repo in self.repositories:
             p = repo.platform
-            if isinstance(p, GitLabPlatform) and p.policy.issue_enabled and p.finalize_issue:
+            if isinstance(p, RepositoryPlatform) and p.policy.issue_enabled and p.policy.managed_delivery:
                 if await p.api.current_user() != p.delivery_publisher:
                     raise ValueError(f"{repo.name}: run the scheduler as the configured delivery publisher")
 

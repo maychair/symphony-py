@@ -25,7 +25,7 @@ _COMMENTS = {"request_input", "publish_candidate", "publish_artifact"}
 _STATUS_NOTE = re.compile(r"\n<!-- symphony-review-wait:[a-f0-9]{64} -->\n<!-- symphony-engine-notice -->\Z")
 
 
-def _gitlab_conclusion(task: Task) -> str | None:
+def _conclusion(task: Task, comment_anchor: str) -> str | None:
     obs = task.observation
     decision = task.cancelled_ref or task.manifest_ref
     key = "reason" if task.cancelled_ref else "summary"
@@ -45,7 +45,7 @@ def _gitlab_conclusion(task: Task) -> str | None:
                 checks = ", ".join(map(str, proof["checks"]))
                 lines.append(f"- 已合入 {item.url} · 提交 `{item.version}` · 已通过检查 {checks}")
                 for link in proof.get("review", []):
-                    if isinstance(link, str) and link.startswith(item.url + "#note_"):
+                    if isinstance(link, str) and link.startswith(item.url + "#"):
                         lines.append(f"  - 审查 {link}")
                 if feedback := proof.get("feedback"):
                     lines.append(f"  - 返工依据 {feedback['url']} · 原提交 `{feedback['head']}`")
@@ -53,7 +53,7 @@ def _gitlab_conclusion(task: Task) -> str | None:
                     lines.append(f"  - 原版本审查 {prior} · 本版由验收人确认")
     source = task.cancelled_ref or task.acceptance_source or "验收人合入清单中的全部版本"
     if note := re.match(r"note:([0-9]+)@", source):
-        lines.append(f"- 决定 {obs.url}#note_{note[1]}")
+        lines.append(f"- 决定 {obs.url}{comment_anchor}{note[1]}")
     else:
         lines.append(f"- 依据 `{source}`")
     return "\n".join(lines)
@@ -188,6 +188,8 @@ class RepositoryPlatform(TaskPlatform):
     web_change_route: str
     issue_update_method: str
     issue_close: dict[str, str]
+    issue_body_field: str
+    comment_anchor: str
     identity_login: str
     number_field: str
     open_state: str
@@ -210,7 +212,6 @@ class RepositoryPlatform(TaskPlatform):
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
-        self.finalize_issue = self.provider == "gitlab" and provider.get("finalize_issue") is True
         self.ready_since = timestamp_us(provider.get("ready_since"))
         if "ready_since" in provider and (not isinstance(provider["ready_since"], str) or not self.ready_since):
             raise ValueError("ready_since requires a timestamp with timezone")
@@ -257,8 +258,8 @@ class RepositoryPlatform(TaskPlatform):
         """Return id, url, title, description, state, labels, assignees, closed_at and change inputs."""
 
     @abstractmethod
-    async def change_evidence(self, ref: SourceRef, change: dict) -> dict:
-        """Read the checks and technical approvals for this exact native head."""
+    async def native_checks(self, ref: SourceRef, change: dict, *, include_approvals: bool) -> tuple[list, list]:
+        """Return successful checks and native approvals for the observed head."""
 
     @abstractmethod
     async def notes(self, ref: SourceRef) -> list[dict]: ...
@@ -294,9 +295,9 @@ class RepositoryPlatform(TaskPlatform):
 
     def unavailable_projects(self, outputs, dependencies):
         missing = {d["project"] for d in outputs + dependencies if d.get("project")} - self.projects.keys()
-        if self.finalize_issue:
+        if self.policy.managed_delivery:
             missing.update(d["project"] for d in outputs if d.get("project") in self.projects
-                           and not self.projects[d["project"]].finalize_issue)
+                           and not self.projects[d["project"]].policy.managed_delivery)
         return sorted(missing)
 
     def resolve_change(self, url: str, project: str | None = None) -> tuple[RepositoryPlatform, SourceRef] | None:
@@ -312,13 +313,13 @@ class RepositoryPlatform(TaskPlatform):
     def _matches_closure(self, task, obj):
         if obj["state"] != "closed" or not obj["closed_at"]:
             return False
-        if not self.finalize_issue:
+        if not self.policy.managed_delivery:
             return True
         if (not task or not task.observation or not self.delivery_publisher
                 or obj["closed_by"] != self.delivery_publisher or obj["assignees"] != task.observation.assignees):
             return False
         if allows_close(task) or ("finalization" in task.restrictions and not task.observation.closed_at):
-            return obj["description"] == _gitlab_conclusion(task)
+            return obj["description"] == _conclusion(task, self.comment_anchor)
         return (task.observation.closed_at == obj["closed_at"]
                 and task.observation.source_data.get("archive_sha") == digest(obj["description"]))
 
@@ -327,19 +328,20 @@ class RepositoryPlatform(TaskPlatform):
         if ref.kind != "issue":
             raise ValueError("Issue closure requires an Issue")
         update = self.issue_close
-        if self.finalize_issue:
+        if self.policy.managed_delivery:
             if not self.delivery_publisher:
-                raise ValueError("GitLab closure requires a verified publisher")
-            body = _gitlab_conclusion(task)
+                raise ValueError("Issue closure requires a verified publisher")
+            body = _conclusion(task, self.comment_anchor)
             if not body or re.search(r"(?m)^[ \t]*/[A-Za-z]\w*(?:\s|$)", body):
-                raise ValueError("GitLab closure requires a summary without quick actions")
-            update = {**update, "description": body}
+                raise ValueError("Issue closure requires a summary without quick actions")
+            update = {**update, self.issue_body_field: body}
         await self.api.request(self.route(ref), self.issue_update_method, update)
 
     def object_fields(self, item, url, description, labels):
         people = item.get("assignees") or []
         fields = dict(title=item["title"], description=description or "", state=item["state"], url=url,
-                      labels=labels, closed_at=item.get("closed_at"), assignees=[str(a["id"]) for a in people])
+                      labels=labels, closed_at=item.get("closed_at"),
+                      closed_by=str((item.get("closed_by") or {}).get("id") or ""), assignees=[str(a["id"]) for a in people])
         if len(people) == 1:
             fields["owner_login"] = people[0][self.identity_login]
         return fields
@@ -385,6 +387,49 @@ class RepositoryPlatform(TaskPlatform):
             policies.add(digest([*self._review_policy_inputs, attempt.backend]))
         if policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
             return result
+        return None
+
+    async def change_evidence(self, ref, change):
+        head = change["head"]
+        checks, reviews = await self.native_checks(ref, change, include_approvals=not self.policy.managed_delivery)
+        if not reviews:
+            reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
+            attempt = reviewed.attempt if reviewed else None
+            fixed = self.review_inputs(change)
+            result = self.stopped_review_result(attempt, fixed)
+            if result and not self.policy.publish_results:
+                reviews = [attempt.stop_evidence]
+            elif (attempt and self.policy.publish_results and attempt.review_inputs
+                  and attempt.review_inputs.get("target") == fixed["target"]):
+                prior = attempt.review_inputs
+                verdict = (result or self.stopped_review_result(attempt, prior, status="changes_requested")
+                           or self.stopped_review_result(attempt, prior))
+                notes = await self.notes(ref) if verdict else []
+                note = self._published_review(ref, verdict, notes)
+                if note and result:
+                    reviews = [note["url"]]
+                elif note and verdict["status"] == "passed":
+                    return {"head": head, "checks": checks, "review": [], "prior_review": note["url"]}
+                elif note and any(isinstance(f, dict) and f.get("required") is True and f.get("evidence")
+                                  and f.get("location") and f.get("impact") for f in verdict.get("findings", [])):
+                    feedback = {"head": prior["head"], "url": note["url"]}
+                    replies = [n["url"] for n in notes if not n.get("system") and n.get("url")
+                               and str((n.get("author") or {}).get("id")) == change["author"]
+                               and timestamp_us(n.get("created_at")) > timestamp_us(note.get("created_at"))
+                               and (n.get("body") or "").strip()]
+                    return {"head": head, "checks": checks, "review": [], "feedback": feedback, "responses": replies}
+        return {"head": head, "checks": checks, "review": reviews}
+
+    def _published_review(self, ref, verdict, notes):
+        if not verdict:
+            return None
+        url, body = verdict.get("url"), verdict.get("body")
+        marker = self.review_marker(self.review_work(ref))
+        if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref) + self.comment_anchor) + r"[1-9][0-9]*", url)
+                and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
+            return next((n for n in notes if n.get("url") == url and not n.get("system")
+                         and (not self.review_publisher or str((n.get("author") or {}).get("id")) == self.review_publisher)
+                         and (n.get("body") or "").rstrip() == body.rstrip()), None)
         return None
 
     async def review_context(self, task):
@@ -469,7 +514,7 @@ class RepositoryPlatform(TaskPlatform):
             marked = {}
             assigned = self.reviewer in obj["reviewers"]
             prior = obj.get("approved", False)
-            if self.finalize_issue:
+            if self.policy.managed_delivery:
                 task = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
                 old = task.observation if task else None
                 prior = bool(old and old.prior_review and not old.marked_comments and old.assigned_review
@@ -479,9 +524,9 @@ class RepositoryPlatform(TaskPlatform):
                 state, system = note.get("state"), note.get("system")
                 actor = (note.get("author") or {}).get("id")
                 if (not system and note.get("url") and body.endswith("\n\n" + marker)
-                        and (not self.finalize_issue or str(actor) == self.review_publisher)):
+                        and (not self.policy.managed_delivery or str(actor) == self.review_publisher)):
                     marked[note["url"]] = body
-                if self.finalize_issue or _STATUS_NOTE.search(body):
+                if self.policy.managed_delivery or _STATUS_NOTE.search(body):
                     continue
                 if (state == "APPROVED" or system and re.search(r"\bapproved\b", body, re.I)
                         or not system and actor and str(actor) != obj["author"]
@@ -490,10 +535,9 @@ class RepositoryPlatform(TaskPlatform):
             return Observation(**common, assigned_review=assigned, prior_review=prior,
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
-                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work,
-                                            "managed_delivery": self.finalize_issue})
+                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
         archived = None
-        if self.finalize_issue and obj["state"] == "closed":
+        if self.policy.managed_delivery and obj["state"] == "closed":
             previous = self.previous(TaskRef(source=ref))
             if self._matches_closure(previous, obj):
                 archived = previous.observation
@@ -501,7 +545,7 @@ class RepositoryPlatform(TaskPlatform):
         labels = obj["labels"]
         history = await self.labels(ref) if self.policy.versioned else []
         owner = obj["assignees"][0] if len(obj["assignees"]) == 1 else ""
-        contract = draft_contract(common["description"], labels, owner, finalize=self.finalize_issue)
+        contract = draft_contract(common["description"], labels, owner, finalize=self.policy.managed_delivery)
         ready_body_since = 0
         drafting = (self.policy.versioned and self.policy.issue_enabled and contract
                     and ("symphony:todo" in labels or all(name in labels for name in self.issue_labels)))
@@ -515,7 +559,7 @@ class RepositoryPlatform(TaskPlatform):
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
             self.delivery_publisher, ready_body_since=ready_body_since,
-            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, finalize=self.finalize_issue)
+            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, finalize=self.policy.managed_delivery)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         if agreement:
@@ -524,19 +568,16 @@ class RepositoryPlatform(TaskPlatform):
             if progress:
                 update = max(progress, key=lambda d: (d.at, d.ref))
                 facts["progress"] = {"message": update.data["message"], "at": update.at}
-        if self.provider == "gitlab":
-            if self.finalize_issue:
-                facts["managed_delivery"] = True
-            facts["ready_body_since"] = ready_body_since
-            if self.finalize_issue and obj["state"] == "closed":
-                facts["finalized"] = archived is not None
-                if archived:
-                    facts["archive_sha"] = digest(obj["description"])
+        facts["ready_body_since"] = ready_body_since
+        if self.policy.managed_delivery and obj["state"] == "closed":
+            facts["finalized"] = archived is not None
+            if archived:
+                facts["archive_sha"] = digest(obj["description"])
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
         if proposal and owner and owner_matches:
             routes = {*self.issue_labels, "symphony:todo"}
-            if not self.finalize_issue or not self.ready_since or agreement or any(
+            if not self.policy.managed_delivery or not self.ready_since or agreement or any(
                 event.get("action") == "add" and (event.get("label") or {}).get("name") in routes
                 and timestamp_us(event.get("created_at")) >= self.ready_since for event in history
             ):
@@ -558,7 +599,7 @@ class RepositoryPlatform(TaskPlatform):
         unknown = self.unavailable_projects(outputs, dependencies)
         if unknown:
             facts["unregistered_projects"] = unknown
-        session_start = (self.provider == "gitlab" and self.issue_labels == ["symphony:ready"]
+        session_start = (self.issue_labels == ["symphony:ready"]
                          and "symphony:todo" in labels and agreement and agreement.ref.startswith("note:")
                          and not removal and agreement.source_version == digest([contract, None]))
         route = not unknown and (bool(session_start) or all(s in labels for s in self.issue_labels))
@@ -584,7 +625,7 @@ class RepositoryPlatform(TaskPlatform):
                     delivered.append(url)
                 if url in changes:
                     evidence[url] = await repo.change_evidence(target, change)
-                    if self.finalize_issue:
+                    if self.policy.managed_delivery:
                         evidence[url].update(merged_by=change["merge_user"], merged_at=change["merged_at"])
             except NativeRequestError as error:
                 if error.identity_failure or error.status != 404:
@@ -652,7 +693,7 @@ class RepositoryPlatform(TaskPlatform):
 
         def notice(t):
             return needs_notice(t) and (t.after.ref.kind != TaskKind.REVIEW
-                                        or self.provider == "gitlab" and self.policy.publish_results)
+                                        or self.policy.publish_results)
 
         entries = [StateCallback("sync_status", need_sync, self._write),
                    StateCallback("publish_candidate", need_candidate, self._write),

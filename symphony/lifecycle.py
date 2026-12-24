@@ -126,8 +126,8 @@ def _billable(task: Task) -> bool:
                              task.phase == Phase.WAITING_CONDITION and task.retry_at > task.clock_at)
 
 
-def _request_rework(task: Task, obs: Observation) -> None:
-    if (not obs.source_data.get("managed_delivery") or not task.stopped or not task.manifest or task.cancelled_ref or not task.agreement
+def _request_rework(task: Task, obs: Observation, policy: Policy) -> None:
+    if (not policy.managed_delivery or not task.stopped or not task.manifest or task.cancelled_ref or not task.agreement
             or task.agreement != obs.agreement or obs.closed_at or not obs.routed):
         return
     requests = {}
@@ -144,7 +144,7 @@ def _request_rework(task: Task, obs: Observation) -> None:
         _release(task, "delivery_changed")
 
 
-def _verified_item(task: Task, item: Delivery, *, before_merge=False) -> bool:
+def _verified_item(task: Task, item: Delivery, policy: Policy, *, before_merge=False) -> bool:
     obs = task.observation
     url = item.url
     if obs.artifact_kinds.get(url) != item.kind or obs.versions.get(url) != item.version:
@@ -156,7 +156,7 @@ def _verified_item(task: Task, item: Delivery, *, before_merge=False) -> bool:
     proof = obs.change_evidence.get(url, {})
     if proof.get("head") != item.version or not proof.get("checks"):
         return False
-    if not obs.source_data.get("managed_delivery"):
+    if not policy.managed_delivery:
         return bool(proof.get("review"))
     if not task.agreement:
         return False
@@ -254,7 +254,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             task.question = None
             _release(task, "question")
             _release(task, "handoff")
-    _request_rework(task, obs)
+    _request_rework(task, obs, policy)
     if task.manifest:
         if any(obs.versions.get(item.url) != item.version for item in task.manifest):
             _hold(task, "delivery_changed", "decision", task.manifest_ref, at * 1000, "Confirm a new manifest for the changed delivery")
@@ -268,7 +268,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 retained.acceptance == "verified_merge" and task.agreement.acceptance_mode == "merge"
                 and len(task.manifest) == 1 and task.manifest[0].kind == "mr")))
         task.delivery_ready = all(
-            _verified_item(task, item) or (
+            _verified_item(task, item, policy) or (
                 accepted_before_migration and item.checks and item.review and item.url in obs.delivered
                 and obs.artifact_kinds.get(item.url) == item.kind and obs.versions.get(item.url) == item.version)
             for item in task.manifest
@@ -331,8 +331,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
             or (contract and set(contract.criteria).issubset(blocked))):
         return Phase.WAITING_CONDITION
     if task.manifest:
-        ready = task.delivery_ready or (obs.source_data.get("managed_delivery")
-                                        and all(_verified_item(task, item, before_merge=True) for item in task.manifest))
+        ready = task.delivery_ready or (policy.managed_delivery
+                                        and all(_verified_item(task, item, policy, before_merge=True) for item in task.manifest))
         return Phase.AWAITING_ACCEPTANCE if ready else Phase.WAITING_CONDITION
     if task.question:
         return Phase.WAITING_INPUT
@@ -348,7 +348,7 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     changed = bool(old and (old.review_revision != obs.review_revision or not old.assigned_review and obs.assigned_review))
     marker_removed = bool(old and old.marked_comments and not obs.marked_comments)
     superseded = bool(task.attempt and task.attempt.input_version != obs.review_revision)
-    same_assignment = (obs.source_data.get("managed_delivery") and old and old.assigned_review and obs.assigned_review
+    same_assignment = (policy.managed_delivery and old and old.assigned_review and obs.assigned_review
                        and task.stopped and task.attempt and task.attempt.review_inputs == obs.review_inputs
                        and old.review_inputs == obs.review_inputs and old.native_state == obs.native_state)
     if task.started and (marker_removed or (changed or superseded) and not same_assignment):
@@ -360,7 +360,7 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     if obs.marked_comments and not (own_publication and not task.review_result):
         task.review_url = next(iter(obs.marked_comments))
         return Phase.COMPLETED if task.stopped else Phase.FINALIZING
-    if (obs.source_data.get("managed_delivery") and task.stopped and task.attempt and task.attempt.submitted
+    if (policy.managed_delivery and task.stopped and task.attempt and task.attempt.submitted
             and task.attempt.submitted.get("status") in FINAL_REVIEW_STATUSES and task.attempt.submitted.get("url")):
         task.last_error = "Published Review was removed or changed. Verify it before accepting delivery."
         return Phase.WAITING_INPUT

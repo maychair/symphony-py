@@ -19,8 +19,8 @@ def at(second):
 @pytest.fixture
 def issue():
     api = SimpleNamespace()
-    repo = GitLabPlatform("p", "1", Policy(assignee="10"), host="gitlab.test",
-                          slug="team/project", api=api, provider={"delivery_publisher": 11, "finalize_issue": True},
+    repo = GitLabPlatform("p", "1", Policy(assignee="10", managed_delivery=True), host="gitlab.test",
+                          slug="team/project", api=api, provider={"delivery_publisher": 11},
                           interval_ms=1000, web_base="https://gitlab.test/team/project", instructions="")
     ref = repo.source("issue", 3)
     native = {"web_url": repo.url(ref), "project_id": 1, "iid": 3, "title": "调研",

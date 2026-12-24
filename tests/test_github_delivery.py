@@ -1,0 +1,153 @@
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+
+from symphony.coordination import decide
+from symphony.domain import EventKind, Phase, TaskEvent, TaskKind, TaskRef
+from symphony.tracker.decisions import trailer
+from symphony.settings import Service
+from symphony.lifecycle import advance
+
+
+@pytest_asyncio.fixture
+async def github(tmp_path):
+    workflows = []
+    for i, name in enumerate(("main", "lib"), 1):
+        provider = {"repo": f"org/{name}", "repository_id": i, "delivery_publisher": 42, "finalize_issue": True,
+                    "review_lane": {"enabled": True, "reviewer_id": 42, "publisher_id": 42}}
+        config = {"tracker": {"kind": "github", "assignee": 42, "provider": provider}}
+        (tmp_path / name).write_text("---\n" + json.dumps(config) + "\n---\nRun {{ issue.title }}.")
+        workflows.append({"id": name, "workflow": name})
+    path = tmp_path / "SERVICE.md"
+    path.write_text("---\n" + json.dumps({"repositories": workflows}) + "\n---")
+    binding = SimpleNamespace(identity="test", adapter=SimpleNamespace(validate=lambda *_: None))
+    service = await Service(path, binding=binding).load()
+    main, lib = [r.platform for r in service.repositories]
+    issue, pr = main.source("issue", 8), lib.source("pr", 9)
+    owner = {"login": "owner", "id": 42}
+    obj = {"html_url": main.url(issue), "number": 8, "title": "Build", "state": "open", "assignees": [owner],
+           "labels": [], "body": "## 交付仓库\n- `org/lib`\n\n## 验收条件\n- [ ] Build"}
+    change = {"html_url": lib.url(pr), "number": 9, "title": "Build", "state": "open", "user": owner,
+              "base": {"repo": {"id": 2}, "ref": "main", "sha": "a" * 40}, "head": {"sha": "b" * 40},
+              "requested_reviewers": []}
+    comments = {"/issues/8/comments": [], "/issues/9/comments": []}
+
+    async def request(route, method="GET", data=None):
+        if route == "/issues/8/labels":
+            assert method == "POST"
+            obj["labels"].extend({"name": label} for label in data["labels"])
+        elif route in comments:
+            assert method == "POST"
+            rows = comments[route]
+            ident = len(rows) + 1
+            when = f"2026-12-01T00:01:{ident:02}Z"
+            url = change["html_url"] if route == "/issues/9/comments" else obj["html_url"]
+            rows.append(dict(id=ident, user=owner, created_at=when, updated_at=when, body=data["body"],
+                             html_url=f"{url}#issuecomment-{ident}"))
+        elif route == "/issues/8":
+            if method == "PATCH":
+                obj.update(**data, closed_by=owner, closed_at="2026-12-01T00:05:00Z")
+            return obj
+        else:
+            assert route == "/pulls/9" and method == "GET"
+            return change
+
+    async def pages(route, **kwargs):
+        if route in comments:
+            return comments[route]
+        if route.endswith("check-runs?filter=latest"):
+            return [dict(id=5, head_sha=change["head"]["sha"], status="completed", conclusion="success")]
+        if route == "/pulls/9/reviews":
+            return [dict(id=3, user={"id": 10}, body="", state="APPROVED", commit_id=change["head"]["sha"],
+                         html_url=lib.url(pr) + "#pullrequestreview-3", submitted_at="2026-12-01T00:02:00Z")]
+        assert route == "/issues/8/events" or route.endswith("/statuses")
+        return []
+
+    async def metadata(query, variables):
+        return {"repository": {"databaseId": 1, "issue": {"number": 8, "url": obj["html_url"], "body": obj["body"],
+                                                         "createdAt": "2026-12-01T00:00:00Z"}}}
+
+    main.api = lib.api = SimpleNamespace(current_user=AsyncMock(return_value="42"), request=request, pages=pages,
+                                         github_query=metadata)
+    return service, main, lib, issue, pr, obj, change, comments
+
+
+@pytest.mark.asyncio
+async def test_github_session_decision_and_versioned_closure(github):
+    service, main, lib, issue, pr, obj, change, comments = github
+    runtime = service.make_runtime()
+    url = main.url(issue)
+    preview = await decide(service, [], url, "start", {}, None)
+    assert not comments["/issues/8/comments"] and not obj["labels"]
+    assert preview["data"]["acceptance_mode"] == "merge"
+    await decide(service, [], url, "start", {}, preview["fingerprint"])
+    await runtime.accept(main, await main.read_events(issue, "start"), None)
+    runtime.reduce()
+    task = runtime.journal.get(TaskRef(source=issue))
+    assert task.phase == Phase.READY
+    assert [label["name"] for label in obj["labels"]] == ["symphony:todo"]
+    for action, data in (("pause", {}), ("resume", {})):
+        if action == "resume":
+            data["restrictions"] = list(task.restrictions)
+        check = await decide(service, [task], url, action, data, None)
+        await decide(service, [task], url, action, data, check["fingerprint"])
+        await runtime.accept(main, await main.read_events(issue, action), None)
+        runtime.reduce()
+        task = runtime.journal.get(task.ref)
+        assert bool(task.restrictions) == (action == "pause")
+
+    worker = runtime.executors["main"]
+    item = {"kind": "mr", "id": "code-1", "url": lib.url(pr), "version": change["head"]["sha"], "criteria": ["Build"]}
+    with pytest.raises(ValueError, match="submitted revision"):
+        await worker._issue_manifest(task, task.agreement, [{**item, "version": "c" * 40}])
+    manifest = await worker._issue_manifest(task, task.agreement, [item])
+    manifest["summary"] = "Build verified"
+    await main.add_note(issue, trailer("workflow", {"action": "manifest", "contract": task.agreement.ref,
+                                                    "data": manifest}), False)
+    await runtime.accept(main, await main.read_events(issue, "delivery"), None)
+    runtime.reduce()
+    task = runtime.journal.get(task.ref)
+    assert task.phase == Phase.WAITING_CONDITION
+    assert not task.observation.change_evidence[lib.url(pr)]["review"]
+
+    change["requested_reviewers"] = [{"login": "owner", "id": 42}]
+    await runtime.accept(lib, await lib.read_events(pr, "review"), None)
+    runtime.reduce()
+    review = runtime.journal.get(TaskRef(source=pr, kind=TaskKind.REVIEW))
+    assert review.phase == Phase.READY
+    runtime.internal(TaskEvent(task=review.ref, kind=EventKind.CLAIM, id="claim", owner="reviewer", attempt_id="one",
+                               source_version=review.observation.review_revision, data={"version": review.version}, at=1))
+    runtime.reduce()
+    body = "Verified\n\n" + review.observation.review_marker
+    await lib.add_note(pr, body, False)
+    note = comments["/issues/9/comments"][-1]["html_url"]
+    verdict = dict(protocol=3, status="passed", policy_sha=lib.instructions, base=change["base"]["sha"],
+                   head=item["version"], url=note, body=body)
+    for at, kind, data in [(2, EventKind.SUBMITTED, verdict), (3, EventKind.STOPPED, {})]:
+        runtime.internal(TaskEvent(task=review.ref, kind=kind, id=str(at), owner="reviewer", attempt_id="one",
+                                   data=data, at=at, evidence="exit"))
+    runtime.reduce()
+    await runtime.accept(main, await main.read_events(issue, "reviewed"), None)
+    runtime.reduce()
+    task = runtime.journal.get(task.ref)
+    assert task.phase == Phase.AWAITING_ACCEPTANCE
+    assert task.observation.change_evidence[lib.url(pr)]["review"] == [note]
+    change.update(merged=True, merged_by={"id": 42}, merged_at="2026-12-01T00:04:00Z", state="closed")
+    event, = await main.read_events(issue, "merged")
+    transition = advance(task, event, main.policy)
+    assert transition.after.phase == Phase.FINALIZING
+    call, = runtime.registry.actions(transition, only="close")
+    await runtime.accept(main, [event], None)
+    runtime.reduce()
+    await runtime.registry.callback(call).run(call)
+    assert obj["state"] == "closed"
+    assert "Build verified" in obj["body"] and note in obj["body"] and item["version"] in obj["body"]
+    assert (await main.readback(call)).status == "matched"
+    await runtime.accept(main, await main.read_events(issue, "closed"), None)
+    runtime.reduce()
+    assert runtime.journal.get(task.ref).phase == Phase.COMPLETED
+    obj["closed_by"] = {"id": 23}
+    assert (await main.readback(call)).status == "absent"
