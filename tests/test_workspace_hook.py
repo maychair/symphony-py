@@ -53,7 +53,13 @@ async def test_managed_checkout_is_revalidated_on_resume_and_released_only_after
     assert request.worker["checkout"] == checkout
     task.generation = 2
     task.attempt = task.attempt.model_copy(update={"owner": "two", "id": "second", "generation": 2})
+    worker.runtime.draining = True
     await worker._work(task, asyncio.Event())
+    worker.runtime.draining = False
+    task.generation = 3
+    task.attempt = task.attempt.model_copy(update={"owner": "three", "id": "third", "generation": 3})
+    await worker._work(task, asyncio.Event())
+    assert worker.binding.session.call_count == 2
     assert worker.binding.session.call_args.args[0].previous["thread"] == "thread"
     first, second = map(json.loads, requests.read_text().splitlines())
     assert first["checkout"] == {} and second["checkout"] == checkout
