@@ -567,8 +567,9 @@ class RepositoryPlatform(TaskPlatform):
                                review_revision=digest([fixed, self.instructions]),
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
         archived = None
+        previous = self.previous(TaskRef(source=ref)) if obj["state"] == "closed" else None
+        historical_agreement = previous.agreement if previous else None
         if self.policy.managed_delivery and obj["state"] == "closed":
-            previous = self.previous(TaskRef(source=ref))
             if self._matches_closure(previous, obj):
                 archived = previous.observation
                 common["description"] = archived.description
@@ -587,9 +588,11 @@ class RepositoryPlatform(TaskPlatform):
         owner_matches = self.policy.allows_assignee(obj["assignees"], obj.get("owner_login"))
         agreement, decisions, removal, signed, proposal = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
-            self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"), retained_agreement,
+            self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"),
+            historical_agreement.ref if historical_agreement else retained_agreement,
             self.delivery_publisher, ready_body_since=ready_body_since,
-            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, finalize=self.policy.managed_delivery)
+            implicit_ready_since=self.ready_since if self.policy.issue_enabled else None, finalize=self.policy.managed_delivery,
+            closed_at=timestamp_us(obj.get("closed_at")), historical_agreement=historical_agreement)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": self.delivery_publisher,
                  "owner_login": obj.get("owner_login")}
         if agreement:
@@ -603,6 +606,8 @@ class RepositoryPlatform(TaskPlatform):
             facts["finalized"] = archived is not None
             if archived:
                 facts["archive_sha"] = digest(obj["description"])
+        if obj["state"] == "closed":
+            facts["closed_by"] = obj["closed_by"]
         if obj.get("priority") is not None:
             facts["priority"] = obj["priority"]
         if proposal and owner and owner_matches:
@@ -718,7 +723,7 @@ class RepositoryPlatform(TaskPlatform):
             obs = t.after.observation
             before = t.before.observation
             return bool(self.policy.versioned and self.policy.issue_enabled and t.after.ref.kind == TaskKind.WORK
-                        and obs and not obs.closed_at and (obs.routed or obs.board_member)
+                        and obs and obs.native_state != "closed" and (obs.routed or obs.board_member)
                         and obs.source_data.get("candidate") and (not before or not (before.routed or before.board_member)
                         or before.source_data.get("candidate") != obs.source_data["candidate"]))
 

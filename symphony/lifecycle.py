@@ -182,6 +182,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
     time_us = at * 1000
     if old and not old.closed_at and obs.closed_at and obs.source_data.get("finalized") is True:
         _release(task, "finalization")
+    if old and old.source_data.get("finalized") and obs.closed_at and obs.source_data.get("finalized") is False:
+        _hold(task, "finalization", "decision", old.closed_at, time_us, "Verify changed closure archive")
     if policy.versioned and old and old.closed_at and not obs.closed_at:
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
@@ -243,7 +245,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         refs = {d.ref for d in obs.decisions}
         _hold(task, "manifest_source", "decision", task.manifest_ref, time_us, "Verify changed delivery manifest",
               when=bool(task.manifest_ref) and task.manifest_ref not in refs)
-        if task.acceptance_source and task.acceptance_source not in refs:
+        if task.acceptance_source and (new != task.agreement or task.acceptance_source not in refs):
             task.accepted_ref = task.acceptance_source = ""
         _hold(task, "cancel_source", "decision", task.cancelled_ref, time_us,
               when=bool(task.cancelled_ref) and task.cancelled_ref not in refs)
@@ -295,6 +297,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     else:
         _release(task, "deadline")
     closed = obs.native_state == "closed"
+    if closed and not task.stopped:
+        return Phase.FINALIZING
     if "finalization" in task.restrictions:
         return Phase.WAITING_INPUT
     valid = owner_ok and not any(k in task.restrictions for k in (
@@ -316,7 +320,9 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     if closed:
         if not policy.versioned:
             return Phase.COMPLETED if task.stopped else Phase.FINALIZING
-        return Phase.WAITING_INPUT
+        if obs.source_data.get("finalized"):
+            return Phase.WAITING_INPUT
+        return Phase.CANCELLED
     if task.incident:
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     if task.stopped and task.retry_at > at:
@@ -408,7 +414,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     attempt = task.attempt
     if event.kind in NATIVE_EVENTS:
         obs = event.native_observation(old)
-        if obs == old:
+        if obs == old and not (task.ref.kind == TaskKind.WORK and obs.native_state == "closed"):
             return None
         task.observation = obs
         if task.ref.kind == TaskKind.WORK:
@@ -453,7 +459,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             return None
         if (task.ref.kind == TaskKind.WORK and policy.versioned
                 and event.kind in {EventKind.HANDOFF, EventKind.PUBLICATION, EventKind.SUBMITTED}
-                and not attempt.owns_agreement(task.agreement, task.observation.agreement)):
+                and (task.observation.native_state == "closed"
+                     or not attempt.owns_agreement(task.agreement, task.observation.agreement))):
             return None
         if event.kind == EventKind.ALLOCATING:
             attempt.allocation_intent = True

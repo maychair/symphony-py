@@ -107,11 +107,30 @@ class Journal:
         return [Task.model_validate_json(row[0]) for row in rows]
 
     @staticmethod
-    def snapshots(path: Path) -> list[Task]:
+    @contextmanager
+    def _snapshot(path: Path) -> Iterator[sqlite3.Connection]:
         with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
             if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 raise ValueError("Unsupported task journal")
+            yield db
+
+    @classmethod
+    def snapshots(cls, path: Path) -> list[Task]:
+        with cls._snapshot(path) as db:
             return [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
+
+    @classmethod
+    def status_snapshot(cls, path: Path) -> tuple[list[Task], dict[str, list[dict[str, str]]]]:
+        with cls._snapshot(path) as db:
+            tasks = [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
+            actions: dict[str, list[dict[str, str]]] = {}
+            for key, name, state in db.execute(
+                "SELECT task,json_extract(body,'$.name'),status FROM outbox "
+                "WHERE status IN ('pending','sending','uncertain') ORDER BY seq"
+            ):
+                actions.setdefault(key, []).append({"name": name, "state": state})
+            return tasks, actions
 
     def review_requested(self, ref: SourceRef, head: str) -> bool:
         rows = self.lookup("SELECT body FROM tasks WHERE phase=? AND json_array_length(body,'$.manifest') > 0",

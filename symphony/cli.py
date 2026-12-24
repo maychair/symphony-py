@@ -109,7 +109,8 @@ async def reconfigure(service, runtime):
 async def run(args):
     service = Service(Path(args.workflow_path), args.state_dir)
     if args.status is not None:
-        print(json.dumps(status(Journal.snapshots(service.state / "tasks.sqlite3"), args.status, service), ensure_ascii=False))
+        tasks, actions = Journal.status_snapshot(service.state / "tasks.sqlite3")
+        print(json.dumps(status(tasks, args.status, service, actions=actions), ensure_ascii=False))
         return
     await service.load()
     if args.decide:

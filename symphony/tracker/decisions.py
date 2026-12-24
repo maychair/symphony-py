@@ -207,7 +207,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
-                    implicit_ready_since: int | None = 0, finalize: bool = False
+                    implicit_ready_since: int | None = 0, finalize: bool = False,
+                    closed_at: int = 0, historical_agreement: Agreement | None = None,
                     ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner, finalize=finalize)
@@ -271,6 +272,8 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
     owner_ready = ("symphony:ready" in labels and last_ready[2].get("action") == "add"
                    and str((last_ready[2].get("user") or {}).get("id")) == owner)
     issue_version = digest(body)
+    historical_draft = (draft_contract(body, labels, owner, finalize=historical_agreement.close_on_conclusion)
+                        if closed_at and historical_agreement and not baseline else None)
     valid_draft = draft is not None and _current_authorization(
         draft, issue_version, types, baseline, owner, "draft") is not None
 
@@ -316,6 +319,14 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 decisions.append(Decision(action=LABELS[name], actor=str(raw_actor), ref=ref, at=at,
                                           contract=payload.get("contract") or "",
                                           data={**payload["data"], "_binding": note_ref(candidate)}))
+            elif (name == "symphony:ready" and str(raw_actor) == owner and historical_draft
+                  and historical_agreement and ref == historical_agreement.ref and ready_body_since and at <= closed_at
+                  and _current_authorization(historical_draft, issue_version, types, baseline, owner, ref, "issue-body")
+                  == historical_agreement
+                  and all(_unchanged_proposal(note, payload) and payload["data"] == historical_draft
+                          for note, payload in latest)):
+                decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
+                                          data={**historical_draft, "_binding": "issue-body"}))
             elif (name == "symphony:ready" and str(raw_actor) == owner and valid_draft and not baseline
                   and ready_body_since and implicit_ready_since is not None and at >= implicit_ready_since
                   and (owner_ready and (at, raw_id) == last_ready[:2]
@@ -331,26 +342,32 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
             continue
         if d.ref.startswith("note:") and d.at < scope_since:
             continue
+        if closed_at and d.at > closed_at:
+            continue
         if finalize and d.at < (implicit_ready_since or 0) and d.ref != retained_agreement:
             continue
         data = {k: v for k, v in d.data.items() if k != "_binding"}
         if "<!-- symphony-contract" in body and not baseline:
             continue
         candidate = _current_authorization(data, issue_version, types, baseline, owner, d.ref, d.data.get("_binding"))
-        if candidate is None or (agreement and agreement.source_version == candidate.source_version
+        if candidate is None or (closed_at and historical_agreement and candidate != historical_agreement) or (
+                agreement and agreement.source_version == candidate.source_version
                                  and d.ref != retained_agreement):
             continue
         agreement = candidate
         authorized_at = d.at
     relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
+    if closed_at:
+        relevant = [d for d in relevant if d.action not in {"accept", "manifest", "rework", "cancel"} or d.at <= closed_at]
     if agreement:
         eligible = []
         for note, decision in manifests:
-            if decision.at >= authorized_at and agreement.published_manifest(decision, publisher):
+            if (decision.at >= authorized_at and (not closed_at or decision.at <= closed_at)
+                    and agreement.published_manifest(decision, publisher)):
                 relevant.append(decision)
                 eligible.append((note, {"action": "accept", "data": {"manifest": decision.ref}}))
         for label in acceptance_labels:
-            if label.actor == agreement.acceptor and label.at >= authorized_at:
+            if label.actor == agreement.acceptor and label.at >= authorized_at and (not closed_at or label.at <= closed_at):
                 bound = _candidate(eligible, "accept", label.at)
                 if bound:
                     candidate, payload = bound

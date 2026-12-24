@@ -223,6 +223,8 @@ class Runtime:
             return (not current.question or not old.question or current.question["id"] != old.question["id"]
                     or current.question.get("notice_ref")
                     or current.observation and current.observation.native_state == "closed")
+        if call.name == "publish_candidate":
+            return current.observation and current.observation.native_state == "closed"
         if call.name == "close":
             from symphony.platform import allows_close
             return not allows_close(current) or current.manifest_ref != old.manifest_ref or current.cancelled_ref != old.cancelled_ref

@@ -1,14 +1,17 @@
+import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from symphony.coordination import status
-from symphony.domain import Phase, Policy, Task, TaskRef, digest
+from symphony.domain import EventKind, Phase, Policy, Task, TaskEvent, TaskRef, digest
+from symphony.execution import WorkerExecution
 from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.platform import Registry
 from symphony.runtime import Runtime
-from symphony.tracker.decisions import trailer
+from symphony.tracker.decisions import timestamp_us, trailer
 from symphony.tracker.forges import GitLabPlatform
 
 
@@ -92,7 +95,10 @@ async def test_lost_close_response_recovers_only_exact_verified_conclusion(issue
     closed = advance(task, event, repo.policy).after
     assert closed.phase == Phase.COMPLETED and closed.agreement == task.agreement
     repo.previous = lambda _: Task.model_validate_json(closed.model_dump_json())
-    assert (await repo.read(ref)).source_data["finalized"]
+    repo.ready_since = timestamp_us(at(9))
+    reread = await repo.read(ref)
+    assert reread.source_data["finalized"] and reread.agreement == task.agreement
+    assert closed.acceptance_source == task.acceptance_source
     native["closed_by"] = {"id": 9}
     assert (await repo.readback(call)).status != "matched"
     assert not (await repo.read(ref)).source_data["finalized"]
@@ -189,3 +195,154 @@ async def test_closure_stops_after_budget_and_reconciles_late_success(issue, tmp
     await runtime.accept(repo, await repo.read_events(ref, "late"), None)
     runtime.reduce()
     assert runtime.journal.get(task.ref).phase == Phase.COMPLETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("managed_after_takeover", [True, False])
+async def test_direct_close_retains_implicit_agreement_after_takeover(issue, tmp_path, managed_after_takeover):
+    repo, source, native, notes, writes = issue
+    (await repo.labels(source)).pop()
+    notes.pop(0)
+    ref = TaskRef(source=source)
+    path = tmp_path / "tasks.db"
+    service = SimpleNamespace(workflows=lambda: [("p", None, None, None, {})])
+    native["labels"].append("symphony:review")
+
+    def open_runtime(*, shadow=False):
+        runtime = Runtime(Journal(path), shadow=shadow)
+        runtime.register_platform(repo, 1, SimpleNamespace(actions=lambda change: []))
+        return runtime
+
+    async def observe(runtime, serial):
+        await runtime.accept(repo, await repo.read_events(source, serial), None)
+        runtime.reduce()
+        return runtime.journal.get(ref)
+
+    runtime = open_runtime(shadow=True)
+    before = await observe(runtime, "open")
+    assert before.phase == Phase.AWAITING_ACCEPTANCE
+    assert status([before], "", service)["tasks"][0]["needs_decision"]
+    native.update(state="closed", closed_by={"id": 10}, closed_at=at(7))
+    runtime = open_runtime()
+    closed = await observe(runtime, "closed")
+    assert closed.phase == Phase.CANCELLED and closed.stopped
+    call, _ = runtime.journal.next_call(10**15)
+    assert call.name == "sync_status"
+    native["labels"].remove("symphony:review")
+    runtime.journal.defer_call(call, "status label write response lost", 0, uncertain=True)
+    tasks, actions = Journal.status_snapshot(path)
+    row, = status(tasks, "", service, actions=actions)["tasks"]
+    assert not row["needs_decision"]
+    assert row["pending_actions"] == [{"name": "sync_status", "state": "uncertain"}]
+    await runtime.dispatch(*runtime.journal.next_call(10**15))
+    runtime.reduce()
+    repo.ready_since = timestamp_us(at(9))
+    repo.policy.managed_delivery = managed_after_takeover
+    runtime = open_runtime()
+    recovered = await observe(runtime, "takeover")
+    assert recovered.observation.agreement == recovered.agreement == before.agreement
+    assert recovered.manifest == before.manifest and recovered.manifest_ref == before.manifest_ref
+    assert not recovered.restrictions and not recovered.accepted_ref
+    row, = status([recovered], repo.url(source), service)["tasks"]
+    assert row["closed_at"] == at(7) and row["closed_by"] == "10"
+    assert row["accepted"] is row["cancelled"] is None and not row["needs_decision"]
+    assert row["delivery"][0]["version"] == row["delivery"][0]["current"] == digest("报告正文")
+    assert await observe(runtime, "repeat") == recovered
+    assert runtime.journal.next_call(10**15) is None and not writes
+
+    notes[0]["body"] = "改过的报告"
+    native["description"] += "\n新的范围"
+    changed = await observe(runtime, "edited")
+    assert changed.agreement == before.agreement and changed.manifest == before.manifest
+    assert not changed.observation.agreement and not changed.delivery_ready and not changed.acceptance_source
+    assert changed.phase == Phase.CANCELLED and status([changed], "", service)["tasks"] == []
+    native.update(state="opened", closed_at=None, description=before.observation.description)
+    reopened = await observe(runtime, "reopen")
+    assert not reopened.observation.agreement and reopened.phase != Phase.READY
+    assert "reopen" in reopened.restrictions
+    assert not runtime.journal.ready_tasks("p")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_action(issue, tmp_path, monkeypatch, cleanup_failure):
+    repo, source, native, notes, writes = issue
+    (await repo.labels(source)).pop()
+    notes.clear()
+    repo.policy.issue_cleanup = True
+    repo.policy.finalization_retries = 1
+    ref = TaskRef(source=source)
+    path = tmp_path / "tasks.db"
+    service = SimpleNamespace(workflows=lambda: [("p", None, None, None, {})])
+    runtime = Runtime(Journal(path), shadow=True)
+    worker = WorkerExecution(runtime, repo, {}, "", tmp_path / "runs", {}, SimpleNamespace())
+    runtime.register_platform(repo, 1, worker)
+
+    async def observe(serial):
+        await runtime.accept(repo, await repo.read_events(source, serial), None)
+        runtime.reduce()
+        return runtime.journal.get(ref)
+
+    ready = await observe("ready")
+    assert ready.phase == Phase.READY
+    runtime.internal(TaskEvent(task=ref, kind=EventKind.CLAIM, at=ready.clock_at, id="claim",
+                               owner="worker", attempt_id="worker", data={"version": ready.version}))
+    runtime.reduce()
+    active = runtime.journal.get(ref)
+    assert active.phase == Phase.RUNNING
+    worker.pool.acquire(active, {})
+    runtime.shadow = False
+
+    native.update(state="closed", closed_by={"id": 10}, closed_at=at(7))
+    stopping = await observe("closed")
+    assert stopping.phase == Phase.FINALIZING and not stopping.stopped and not stopping.cleanup_due
+    assert not runtime.journal.ready_tasks("p")
+    call, _ = runtime.journal.next_call(10**15)
+    assert call.name == "stop"
+    signal = asyncio.Event()
+    running = asyncio.create_task(signal.wait())
+    worker._running[active.attempt.id] = (signal, running)
+    try:
+        await runtime.dispatch(call, False)
+        assert await asyncio.wait_for(running, 2)
+    finally:
+        running.cancel()
+    lease = worker.pool.lease_path(active)
+    assert not json.loads(lease.read_text())["returned"]
+    worker.event(active, EventKind.UNCERTAIN, {"reason": "Native stop has not been confirmed"})
+    worker.event(active, EventKind.STOPPED)
+    assert not runtime.journal.get(ref).stopped and runtime.journal.next_call(10**15) is None
+    assert status(Journal.snapshots(path), "", service)["tasks"][0]["active"]
+
+    worker.event(active, EventKind.STOPPED, evidence="native-stop-receipt")
+    release, _ = runtime.journal.next_call(10**15)
+    assert release.name == "release_workspace"
+    runtime.journal.defer_call(release, "result unknown", 0, uncertain=True)
+    tasks, actions = Journal.status_snapshot(path)
+    row, = status(tasks, "", service, actions=actions)["tasks"]
+    assert row["release_pending"] and row["pending_actions"] == [{"name": "release_workspace", "state": "uncertain"}]
+    pending, uncertain = runtime.journal.next_call(10**15)
+    assert pending.id == release.id and uncertain
+    if cleanup_failure:
+        async def fail(_call):
+            raise ValueError("Workspace is still in use")
+
+        monkeypatch.setattr(worker, "_cleanup", fail)
+    await runtime.dispatch(pending, uncertain)
+    runtime.reduce()
+    settled = await observe("settled")
+    if cleanup_failure:
+        row, = status([settled], "", service)["tasks"]
+        assert settled.phase == Phase.WAITING_INPUT and row["needs_decision"]
+        assert "Workspace is still in use" in row["restrictions"]["finalization"]["message"]
+        assert not json.loads(lease.read_text())["returned"]
+        call, uncertain = runtime.journal.next_call(10**15)
+        assert call.name == "sync_status"
+        native["labels"].append("symphony:blocked")
+        await runtime.dispatch(call, uncertain)
+        assert runtime.journal.next_call(10**15) is None
+        return
+    assert settled.phase == Phase.CANCELLED and settled.cleanup_done == at(7)
+    assert json.loads(lease.read_text())["returned"]
+    assert await observe("repeat") == settled
+    assert runtime.journal.next_call(10**15) is None and not writes

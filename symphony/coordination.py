@@ -8,7 +8,7 @@ from symphony.tracker.decisions import draft_contract, trailer
 from symphony.tracker.repository import RepositoryPlatform
 
 
-def status(tasks: list[Task], url: str, service: Service) -> dict:
+def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, list[dict[str, str]]] | None = None) -> dict:
     routes = {}
     for name, _, _, _, raw in service.workflows():
         tracker = raw.get("tracker") or {}
@@ -21,13 +21,15 @@ def status(tasks: list[Task], url: str, service: Service) -> dict:
         if not obs or task.ref.kind.retired or (url and obs.url != url.replace("/-/work_items/", "/-/issues/")):
             continue
         enabled = routes.get(task.ref.source.platform_id, {}).get(task.ref.kind, False)
-        if not url and not task.cleanup_due and (not enabled or task.phase in {Phase.COMPLETED, Phase.CANCELLED}
+        pending = (actions or {}).get(task.ref.key, [])
+        unresolved_close = obs.native_state == "closed" and (not task.stopped or pending or "finalization" in task.restrictions)
+        if not url and not task.cleanup_due and not unresolved_close and (not enabled or task.phase in {Phase.COMPLETED, Phase.CANCELLED}
                                                 or obs.native_state == "closed" and not task.started and not task.agreement
                                                 or task.phase == Phase.PENDING and not obs.routed):
             continue
         question = task.question or {}
         blocking = enabled and (task.phase == Phase.AWAITING_ACCEPTANCE or task.phase == Phase.WAITING_INPUT and (
-            question.get("kind") == "decision" or
+            obs.native_state != "closed" and question.get("kind") == "decision" or
             any(key != "question" and r.kind == "decision" and not r.criteria
                 for key, r in task.restrictions.items())))
         delivery = []
@@ -40,6 +42,7 @@ def status(tasks: list[Task], url: str, service: Service) -> dict:
                                  merged_by=proof.get("merged_by")))
         rows.append(dict(url=obs.url, title=obs.title, kind=task.ref.kind, phase=task.phase, version=task.version,
                          enabled=enabled, task_updated_at_ms=task.clock_at, active=not task.stopped,
+                         native_state=obs.native_state, closed_at=obs.closed_at, closed_by=obs.source_data.get("closed_by"),
                          agreement=task.agreement.model_dump() if task.agreement else None,
                          last_reply=task.last_reply,
                          progress=obs.source_data.get("progress"), restrictions={
@@ -48,6 +51,8 @@ def status(tasks: list[Task], url: str, service: Service) -> dict:
                          rework=task.rework_requests,
                          unregistered_projects=obs.source_data.get("unregistered_projects", []),
                          manifest=task.manifest_ref or None, delivery=delivery, accepted=task.acceptance_source or None,
+                         cancelled=task.cancelled_ref or None, finalized=obs.source_data.get("finalized"),
+                         pending_actions=pending,
                          review=(task.review_result or {}).get("status"), review_url=task.review_url or None,
                          release_pending=bool(task.cleanup_due), released=bool(task.cleanup_done)))
     return {"configured": routes, "tasks": rows}

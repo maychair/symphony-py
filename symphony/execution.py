@@ -273,7 +273,9 @@ class WorkerExecution:
         actions = {}
         if change.event.kind == EventKind.CLAIM and task.attempt and task.phase == Phase.RUNNING:
             actions["start"] = task.attempt.id
-        if not task.stopped and (before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
+        closed = (task.ref.kind == TaskKind.WORK and task.observation and task.observation.native_state == "closed"
+                  and before.observation and before.observation.native_state != "closed")
+        if not task.stopped and (closed or before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
                                  or task.restrictions != before.restrictions and task.started):
             actions["stop"] = task.attempt.id
         if task.cleanup_due and task.cleanup_due != before.cleanup_due:
