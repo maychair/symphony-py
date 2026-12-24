@@ -73,12 +73,19 @@ class TaskRef(Record):
         return digest(self)
 
 
+class FinalizationFailure(Record):
+    action: Literal["close", "release_workspace"]
+    target: str
+    reason: str
+
+
 class Restriction(Record):
     kind: str
     source: str
     at: int
     criteria: list[str] = Field(default_factory=list)
     message: str = ""
+    failure: FinalizationFailure | None = None
 
 
 class Decision(Record):

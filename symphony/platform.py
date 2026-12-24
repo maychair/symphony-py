@@ -219,6 +219,8 @@ def needs_notice(t: Transition) -> bool:
     if not t.after.stopped or not t.after.question or t.after.phase != Phase.WAITING_INPUT:
         return False
     question = t.after.question
+    if t.after.ref.kind == TaskKind.WORK and t.after.observation and t.after.observation.native_state == "closed":
+        return False
     if t.after.ref.kind == TaskKind.WORK and question.get("kind") != "decision":
         return False
     return (not question.get("notice_ref")

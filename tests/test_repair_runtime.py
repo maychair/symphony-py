@@ -318,7 +318,12 @@ async def test_reopened_waiting_question_notifies_once(tmp_path, monkeypatch, pr
         notes.append({"id": 1, "body": body, "url": url + "#note_1", "author": {"id": 7},
                       "created_at": "2026-01-01T00:00:00Z"})
 
+    async def native_object(target):
+        assert target == source_ref
+        return {"state": observation.native_state}
+
     monkeypatch.setattr(platform, "read", read)
+    monkeypatch.setattr(platform, "object", native_object)
     monkeypatch.setattr(platform, "notes", list_notes)
     monkeypatch.setattr(platform, "add_note", post)
 

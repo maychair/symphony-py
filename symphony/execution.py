@@ -273,7 +273,9 @@ class WorkerExecution:
         actions = {}
         if change.event.kind == EventKind.CLAIM and task.attempt and task.phase == Phase.RUNNING:
             actions["start"] = task.attempt.id
-        if not task.stopped and (before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
+        closed = (task.ref.kind == TaskKind.WORK and task.observation and task.observation.native_state == "closed"
+                  and before.observation and before.observation.native_state != "closed")
+        if not task.stopped and (closed or before.phase == Phase.RUNNING and task.phase != Phase.RUNNING
                                  or task.restrictions != before.restrictions and task.started):
             actions["stop"] = task.attempt.id
         if task.cleanup_due and task.cleanup_due != before.cleanup_due:
@@ -848,10 +850,7 @@ class WorkerExecution:
                 raise ValueError("Cannot return another task's workspace")
             if lease.get("acquisition") and not self.checkout_command:
                 raise ValueError("Restoring the project checkout hook is required to return this lease")
-            if lease.get("returned"):
-                if lease.get("closure") != call.target:
-                    raise ValueError("Workspace was already returned for another closure")
-            else:
+            if not lease.get("returned"):
                 if self.cleanup_command and (not self.checkout_command or lease.get("acquisition")):
                     await self._workspace_hook(current, lease, self.cleanup_command, call.name, call.id)
                 self.pool.release(current, call.target)

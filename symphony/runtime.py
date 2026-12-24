@@ -223,6 +223,8 @@ class Runtime:
             return (not current.question or not old.question or current.question["id"] != old.question["id"]
                     or current.question.get("notice_ref")
                     or current.observation and current.observation.native_state == "closed")
+        if call.name == "publish_candidate":
+            return current.observation and current.observation.native_state == "closed"
         if call.name == "close":
             from symphony.platform import allows_close
             return not allows_close(current) or current.manifest_ref != old.manifest_ref or current.cancelled_ref != old.cancelled_ref
@@ -247,14 +249,14 @@ class Runtime:
         if task.ref.kind.retired or call.handler in {"@judge", "@plans"} or call.name == "merge_cleanup":
             self.journal.skip_call(call, "Callback belongs to a retired capability")
             return
-        current = self.journal.get(task.ref)
-        if current is None:
-            raise RuntimeError("Committed callback has no task")
         executor = call.handler == "@execution"
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
         sending = uncertain
         try:
             read = await handler.readback(call)
+            current = self.journal.get(task.ref)
+            if current is None:
+                raise RuntimeError("Committed callback has no task")
             if read.status == "matched" and read.receipt:
                 receipt = read.receipt
             elif self._obsolete(call, current):

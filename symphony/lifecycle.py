@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from symphony.domain import (
-    Attempt, Decision, Delivery, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
+    Attempt, Decision, Delivery, EventKind, FinalizationFailure, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
 
@@ -162,7 +162,7 @@ def _verified_item(task: Task, item: Delivery, policy: Policy, *, before_merge=F
     proof = obs.change_evidence.get(url, {})
     if proof.get("head") != item.version or not proof.get("checks"):
         return False
-    if not policy.managed_delivery:
+    if not policy.managed_delivery and not obs.source_data.get("finalized"):
         return bool(proof.get("review"))
     if not task.agreement:
         return False
@@ -182,6 +182,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
     time_us = at * 1000
     if old and not old.closed_at and obs.closed_at and obs.source_data.get("finalized") is True:
         _release(task, "finalization")
+    if old and old.source_data.get("finalized") and obs.closed_at and obs.source_data.get("finalized") is False:
+        _hold(task, "finalization", "decision", old.closed_at, time_us, "Verify changed closure archive")
     if policy.versioned and old and old.closed_at and not obs.closed_at:
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
@@ -243,7 +245,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         refs = {d.ref for d in obs.decisions}
         _hold(task, "manifest_source", "decision", task.manifest_ref, time_us, "Verify changed delivery manifest",
               when=bool(task.manifest_ref) and task.manifest_ref not in refs)
-        if task.acceptance_source and task.acceptance_source not in refs:
+        if task.acceptance_source and (new != task.agreement or task.acceptance_source not in refs):
             task.accepted_ref = task.acceptance_source = ""
         _hold(task, "cancel_source", "decision", task.cancelled_ref, time_us,
               when=bool(task.cancelled_ref) and task.cancelled_ref not in refs)
@@ -295,6 +297,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     else:
         _release(task, "deadline")
     closed = obs.native_state == "closed"
+    if closed and not task.stopped:
+        return Phase.FINALIZING
     if "finalization" in task.restrictions:
         return Phase.WAITING_INPUT
     valid = owner_ok and not any(k in task.restrictions for k in (
@@ -316,7 +320,9 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     if closed:
         if not policy.versioned:
             return Phase.COMPLETED if task.stopped else Phase.FINALIZING
-        return Phase.WAITING_INPUT
+        if obs.source_data.get("finalized"):
+            return Phase.WAITING_INPUT
+        return Phase.CANCELLED
     if task.incident:
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     if task.stopped and task.retry_at > at:
@@ -408,7 +414,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     attempt = task.attempt
     if event.kind in NATIVE_EVENTS:
         obs = event.native_observation(old)
-        if obs == old:
+        if obs == old and not (task.ref.kind == TaskKind.WORK and obs.native_state == "closed"):
             return None
         task.observation = obs
         if task.ref.kind == TaskKind.WORK:
@@ -425,6 +431,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.last_error = ""
         task.retry_at = 0
         task.publication = None
+        task.cleanup_done = ""
         task.attempt = Attempt(id=event.attempt_id, owner=event.owner, generation=task.generation,
                                input_version=event.source_version, role=task.ref.kind.value,
                                backend=policy.backend, host="local")
@@ -436,11 +443,16 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         if task.clock_at == at:
             return None
     elif event.kind == EventKind.FINALIZATION_FAILED:
-        if (task.ref.kind != TaskKind.WORK or task.manifest_ref != data["manifest"]
-                or (data["action"] == "release_workspace" and task.cleanup_due != data["target"])
-                or (data["action"] == "close" and task.phase != Phase.FINALIZING)):
+        if task.ref.kind != TaskKind.WORK or task.manifest_ref != data["manifest"]:
             return None
-        _hold(task, "finalization", "decision", event.id, at * 1000, f'{data["action"]}: {data["reason"]}')
+        failure = FinalizationFailure(action=data["action"], target=data["target"], reason=data["reason"])
+        if (failure.action == "release_workspace" and task.cleanup_due != failure.target
+                or failure.action == "close" and task.phase != Phase.FINALIZING):
+            return None
+        task.restrictions["finalization"] = Restriction(
+            kind="decision", source=event.id, at=at * 1000,
+            message=f"{failure.action}: {failure.reason}", failure=failure,
+        )
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
@@ -453,7 +465,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             return None
         if (task.ref.kind == TaskKind.WORK and policy.versioned
                 and event.kind in {EventKind.HANDOFF, EventKind.PUBLICATION, EventKind.SUBMITTED}
-                and not attempt.owns_agreement(task.agreement, task.observation.agreement)):
+                and (task.observation.native_state == "closed"
+                     or not attempt.owns_agreement(task.agreement, task.observation.agreement))):
             return None
         if event.kind == EventKind.ALLOCATING:
             attempt.allocation_intent = True
@@ -517,7 +530,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.phase = _issue_phase(task, policy, at)
         obs = task.observation
         task.cleanup_due = (obs.closed_at if obs and obs.closed_at and task.stopped and task.attempt
-                            and policy.issue_cleanup and task.cleanup_done != obs.closed_at
+                            and policy.issue_cleanup and not task.cleanup_done
                             and task.phase in {Phase.COMPLETED, Phase.CANCELLED} else "")
     task.charging = _billable(task)
     changed = [name for name in type(task).model_fields if name not in {"version", "clock_at"}

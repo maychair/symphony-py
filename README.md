@@ -90,6 +90,8 @@ Work 提交清单并停止后，Symphony 按清单中的仓库、PR/MR 和提交
 
 用与服务相同的配置和状态目录查询。汇总显示启用中的任务和待归还工作区。点查完整 URL 也能查看历史记录。`--status` 只读 SQLite 快照，`configured` 表示配置。结合平台最新内容核对 `progress`、`restrictions`、`question`、`delivery` 和 `needs_decision`。快照无法证明服务仍在运行。
 
+直接关闭未验收的版本化 Issue 后，停止和收尾完成的任务退出默认汇总。按 URL 可查 `closed_at`、`closed_by`、原约定和交付版本，并用 `accepted`、`cancelled` 和 `finalized` 核对验收决定、正式取消及收尾归档。仍在等待停止凭据、外部动作回读或工作区归还的任务继续显示，`pending_actions` 列出尚未确认的动作。
+
 ```sh
 symphony SERVICE.md --state-dir ./state --status
 symphony SERVICE.md --state-dir ./state --status "$ISSUE_URL"
