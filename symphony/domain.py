@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from enum import StrEnum
 from typing import Literal
 
@@ -120,12 +121,15 @@ class Agreement(Record):
     def manifest_items(self, data: dict) -> list[Delivery] | None:
         if data.get("contract") != self.ref or not isinstance(data.get("items"), list):
             return None
+        if not isinstance(data.get("summary", ""), str):
+            return None
         try:
             items = [Delivery.model_validate(item) for item in data["items"]]
         except ValueError:
             return None
         declared = {d["id"]: d for d in self.deliverables}
-        if len(items) != len(declared) or {x.id for x in items} != set(declared):
+        if (len(items) != len(declared) or {x.id for x in items} != set(declared)
+                or len({x.url for x in items}) != len(items)):
             return None
         for item in items:
             output = declared[item.id]
@@ -150,6 +154,9 @@ class Agreement(Record):
         if {d.get("kind") for d in self.deliverables} != expected[self.type]:
             raise ValueError("Deliverable kinds do not match task type")
         for output in self.deliverables:
+            if "project" in output and (output["kind"] != "mr" or not isinstance(output["project"], str)
+                                        or not re.fullmatch(r"[\w.-]+(?:/[\w.-]+)+", output["project"])):
+                raise ValueError("Expected a project path for an MR")
             if "criteria" in output and (not isinstance(output["criteria"], list) or not output["criteria"]
                     or not all(isinstance(item, str) and item in self.criteria for item in output["criteria"])):
                 raise ValueError("Invalid deliverable criterion")
@@ -157,12 +164,13 @@ class Agreement(Record):
             ids = [d.get("id") for d in group]
             if not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids):
                 raise ValueError("Deliverables and dependencies require unique nonempty IDs")
-        if self.acceptance_mode == "merge" and (self.type != "development" or len(self.deliverables) != 1):
-            raise ValueError("Merge acceptance requires one development MR")
+        if self.acceptance_mode == "merge" and self.type != "development":
+            raise ValueError("Merge acceptance requires development MRs")
         for dep in self.dependencies:
             scope = dep.get("scope", [])
             if (dep.get("kind") not in {"mr", "issue"} or type(dep.get("number")) is not int
                     or dep["number"] < 1 or not isinstance(scope, list)
+                    or "project" in dep and (not isinstance(dep["project"], str) or not dep["project"].strip())
                     or not all(isinstance(c, str) and c in self.criteria for c in scope)):
                 raise ValueError("Invalid dependency")
         return self
@@ -213,6 +221,7 @@ class EventKind(StrEnum):
     UNCERTAIN = "uncertain"
     CLOCK = "clock"
     RECEIPT = "receipt"
+    FINALIZATION_FAILED = "finalization_failed"
 
 
 NATIVE_EVENTS = frozenset({
@@ -307,6 +316,7 @@ class Policy(Record):
     backend: str = ""
     host_slots: int | None = Field(default=None, gt=0)
     issue_cleanup: bool = False
+    finalization_retries: int = Field(default=1, ge=0)
     retry_backoff_ms: int = Field(default=1000, ge=0)
 
     def allows_assignee(self, assignees: list[str], login: str | None) -> bool:
@@ -344,6 +354,7 @@ class Task(Record):
     last_reply: dict | None = None
     judged_resume_at: int = 0  # Stored by earlier versions.
     delivery_ready: bool = False
+    rework_requests: dict[str, str] = Field(default_factory=dict)
     review_url: str = ""
     review_result: dict | None = None
     publication: dict | None = None

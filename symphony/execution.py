@@ -114,7 +114,7 @@ class WorkspacePool:
     def lease_path(self, task):
         return self.ledger / (task.ref.key + ".json")
 
-    def acquire(self, task, previous):
+    def acquire(self, task, previous, *, external=False):
         with file_lock(self.ledger / "lock"):
             path = self.lease_path(task)
             row = read_record(path)
@@ -127,6 +127,15 @@ class WorkspacePool:
                 occupied = sum(not read_record(p).get("returned") for p in self.ledger.glob("*.json"))
                 if occupied >= self.limit:
                     raise ValueError("No free clean workspace slot")
+            if external:
+                if not row or row.get("returned"):
+                    row = {"task": task.ref.key, "acquisition": task.attempt.id, "checkout": {}}
+                if "acquisition" not in row:
+                    raise ValueError("Existing local workspace cannot become a managed checkout")
+                write_atomic(path, {**row, "owner": task.attempt.owner, "generation": task.generation, "returned": False})
+                return self.root
+            if row.get("acquisition") and not row.get("returned"):
+                raise ValueError("Existing managed checkout must be returned before changing workspace mode")
             name = task.ref.kind.value + "-" + task.ref.key
             if task.ref.kind == TaskKind.REVIEW:
                 name += f"-{task.generation}"
@@ -140,12 +149,14 @@ class WorkspacePool:
                                 "generation": task.generation, "returned": False, "prepared": prepared})
             return directory
 
-    def set_prepared(self, task, prepared):
+    def set_prepared(self, task, prepared, *, checkout=None):
         with file_lock(self.ledger / "lock"):
             path = self.lease_path(task)
             lease = read_record(path)
             if lease.get("owner") != task.attempt.owner or lease.get("returned"):
                 raise ValueError("Workspace owner changed during preparation")
+            if checkout is not None:
+                lease.update(path=checkout["path"], checkout=checkout)
             write_atomic(path, {**lease, "prepared": prepared})
 
     def release(self, task, closure):
@@ -167,10 +178,53 @@ class WorkerExecution:
         self.instructions = instructions
         workspace = raw.get("workspace") or {}
         self.pool = WorkspacePool(workspace.get("root", self.directory / "workspaces"), workspace.get("max_workspaces"))
+        self.checkout_command = workspace.get("issue_checkout_command")
+        self.cleanup_command = workspace.get("issue_cleanup_command")
+        if self.checkout_command and (not self.cleanup_command or (raw.get("hooks") or {}).get("after_create")):
+            raise ValueError("issue_checkout_command requires issue_cleanup_command and replaces after_create")
         self._running: dict[str, tuple[asyncio.Event, asyncio.Task]] = {}
         self.cleanup_lock = asyncio.Lock()
         self.environment = dict(environment)
         self.tick_timeout = (raw.get("hooks") or {}).get("timeout_ms", 60000) / 1000
+
+    async def _workspace_hook(self, task, lease, command, name, operation):
+        obs = task.observation
+        hint = {"provider": getattr(self.platform, "provider", "local"),
+                "project": getattr(self.platform, "slug", self.platform.scope),
+                "iid": task.ref.source.key, "url": obs.url, "closed_at": obs.closed_at}
+        if lease.get("acquisition"):
+            outputs = task.agreement.deliverables if task.agreement else []
+            projects = [item.get("project", hint["project"]) for item in outputs if item["kind"] == "mr"]
+            hint.update(acquisition=lease["acquisition"], checkout=lease["checkout"], projects=projects)
+        env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": operation,
+               "WORKSPACE_TASK_OWNER": task.attempt.owner}
+        proc = await asyncio.create_subprocess_exec("bash", "-c", command, name, canonical(hint),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True)
+        try:
+            async with asyncio.timeout(self.tick_timeout):
+                stdout, stderr = await proc.communicate()
+        finally:
+            if proc.returncode is None:
+                signal_group(proc, signal.SIGKILL)
+                await proc.wait()
+        if proc.returncode:
+            raise RuntimeError(f"{name} exited {proc.returncode}: {os.fsdecode(stderr[-512:]).strip()}")
+        return stdout
+
+    async def _checkout(self, task):
+        lease = read_record(self.pool.lease_path(task))
+        result = await self._workspace_hook(task, lease, self.checkout_command, "issue_checkout_command", task.attempt.id)
+        checkout = json.loads(result)
+        if not isinstance(checkout, dict) or not isinstance(checkout.get("path"), str):
+            raise ValueError("Checkout hook must return a JSON object with a path")
+        cwd = Path(checkout["path"])
+        previous = lease["checkout"]
+        if previous and previous["path"] != str(cwd):
+            raise ValueError("Checkout path changed during resume")
+        if not cwd.is_absolute() or cwd.resolve() != cwd or not await self._valid_checkout(cwd):
+            raise ValueError("Checkout hook must return a physical Git root")
+        self.pool.set_prepared(task, True, checkout=checkout)
+        return cwd, checkout
 
     async def _prepare_checkout(self, cwd):
         script = (self.raw.get("hooks") or {}).get("after_create")
@@ -291,9 +345,12 @@ class WorkerExecution:
         return env
 
     def _transport(self, task, cwd, previous):
+        worker = self.raw.get("worker") or {}
+        if self.checkout_command and task.ref.kind == TaskKind.WORK:
+            worker = {**worker, "checkout": read_record(self.pool.lease_path(task)).get("checkout")}
         return self.binding.session(SessionRequest(task, cwd, self._env(), previous,
                                                    self._record(task).parent, self.pool.root,
-                                                   self.raw.get("worker") or {}, instructions=self.instructions,
+                                                   worker, instructions=self.instructions,
                                                    host_tool=lambda name, args: self._tool(task, name, args)))
 
     async def _valid_checkout(self, cwd):
@@ -320,9 +377,15 @@ class WorkerExecution:
         rendered = render_work_prompt(self.prompt, task)
         return (rendered + "\n\nTask and current agreement:\n" + canonical(issue) + "\n" + canonical(task.agreement) +
                 "\nExecution generation and latest authorized answer:\n" +
-                canonical({"generation": task.generation, "reply": task.last_reply}) +
-                "\nUse task_handoff for a concrete question or intermediate review. Use publish_evidence for a report "
-                "and workflow_submit for the complete delivery. Human control decisions belong to the assignee.")
+                canonical({"generation": task.generation, "reply": task.last_reply,
+                           "restrictions": {k: v.model_dump() for k, v in task.restrictions.items()},
+                           "progress": obs.source_data.get("progress"), "review_requests": task.rework_requests}) +
+                "\nUse task_handoff(kind=progress) for material milestones without stopping. "
+                "Use decision for a blocking owner choice or blocked for a missing external prerequisite "
+                "after finishing independent work. Use publish_evidence for a report "
+                "and workflow_submit with items and a self-contained summary for the complete delivery. "
+                "For each review request fix it or explain contrary evidence on the MR. Include the exact MR reply "
+                "URL on its own line in the new summary. Human control decisions belong to the assignee.")
 
     async def _finish_review(self, task, args):
         context = await self.platform.review_context(task)
@@ -379,7 +442,7 @@ class WorkerExecution:
                 or not task.attempt.owns_agreement(current.agreement, current.observation.agreement)):
             raise AgreementChanged("The execution's authorized agreement changed")
 
-    async def _issue_manifest(self, task, agreement, items):
+    async def _issue_manifest(self, task, agreement, items, summary=""):
         error = "Manifest does not cover the authorized deliverables and criteria"
         if not isinstance(items, list):
             raise ValueError(error)
@@ -399,6 +462,24 @@ class WorkerExecution:
         manifest = {"contract": agreement.ref, "items": normalized}
         if not agreement.manifest_items(manifest):
             raise ValueError(error)
+        if getattr(self.platform, "provider", None) == "gitlab":
+            projects = {d["id"]: d.get("project", self.platform.slug) for d in agreement.deliverables}
+            for item in normalized:
+                if item["kind"] != "mr":
+                    continue
+                url = item["url"]
+                resolved = self.platform.resolve_change(url, projects[item["id"]])
+                if not resolved:
+                    raise ValueError("MR is outside the authorized delivery project")
+                repo, target = resolved
+                native = await repo.object(target)
+                if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", item["version"])
+                        or native["head"] != item["version"] or native["state"] not in {"opened", "merged"}):
+                    raise ValueError("Expected an open or merged MR at the submitted revision")
+                if url in task.rework_requests:
+                    proof = await repo.change_evidence(target, native)
+                    if not any(reply in summary.split() for reply in proof.get("responses", [])) and not proof.get("review"):
+                        raise ValueError("Include the exact author's MR response URL on its own line in the summary")
         for index, item in enumerate(normalized):
             if item["id"] in reports:
                 receipt = await self._artifact(task, "report", reports[item["id"]])
@@ -449,15 +530,21 @@ class WorkerExecution:
             return await self._finish_review(current, args)
         if name == "task_handoff" and not review:
             kind, message = args.get("kind"), args.get("message") or args.get("reason")
+            if kind == "progress" and current.agreement:
+                if not isinstance(message, str) or not message.strip() or "<!--" in message:
+                    raise ValueError("A plain milestone is required")
+                update = {"action": "progress", "contract": current.agreement.ref, "data": {"message": message}}
+                return await self._artifact(task, "progress", message + "\n\n" + trailer("workflow", update))
             if kind not in {"decision", "review", "blocked"} or not isinstance(message, str) or not message.strip():
                 raise ValueError("A concrete handoff kind and question are required")
             data = {"id": digest([task.attempt.id, kind, message]), "kind": kind, "message": message}
             if args.get("continue_after") == "merged":
                 url, sha = args.get("url", ""), args.get("version", "")
-                change_number = getattr(self.platform, "change_number", lambda _: "")(url)
-                if not change_number or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+                resolved = self.platform.resolve_change(url) if hasattr(self.platform, "resolve_change") else None
+                if not resolved or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
                     raise ValueError("Intermediate delivery requires a scoped change request and fixed revision")
-                native = await self.platform.object(self.platform.source(self.platform.change_kind, change_number))
+                platform, target = resolved
+                native = await platform.object(target)
                 if native["head"] != sha:
                     raise ValueError("Intermediate delivery revision changed")
                 data.update(continue_after="merged", url=url, version=sha)
@@ -517,11 +604,19 @@ class WorkerExecution:
             else:
                 raise ValueError("Unsupported Review status")
         elif current.agreement:
-            manifest = await self._issue_manifest(task, current.agreement, args.get("items"))
+            summary = args.get("summary", "")
+            if (not isinstance(summary, str) or "<!--" in summary
+                    or re.search(r"^\s*/[a-zA-Z]", summary, re.MULTILINE)
+                    or (current.agreement.close_on_conclusion and getattr(self.platform, "finalize_issue", False)
+                        and not summary.strip())):
+                raise ValueError("A plain, self-contained delivery summary with verification results is required")
+            manifest = await self._issue_manifest(current, current.agreement, args.get("items"), summary)
+            if summary:
+                manifest["summary"] = summary.strip()
             note = {"action": "manifest", "contract": current.agreement.ref, "data": manifest}
             items = "\n".join("- " + x["url"] for x in manifest["items"])
             action = "合并已审查的交付。" if current.agreement.acceptance_mode == "merge" else "核对交付后添加 symphony:accept，或说明需要返工的验收项。"
-            body = "交付清单\n\n" + items + "\n\n需要你做什么\n\n" + action + "\n\n" + trailer("workflow", note)
+            body = "\n\n".join(filter(None, ("交付清单", items, summary.strip(), action, trailer("workflow", note))))
             result = await self._artifact(task, "manifest", body, manifest=manifest)
             args = {"manifest": result}
         return self.finish_submission(task, args)
@@ -567,19 +662,35 @@ class WorkerExecution:
             if self.runtime.draining or current.phase != Phase.RUNNING or stop_signal.is_set():
                 stop_signal.set()
                 return
-            cwd = self.pool.acquire(task, previous)
+            runs_hooks = task.ref.kind == TaskKind.WORK
+            needs_checkout = runs_hooks and (not task.agreement or task.agreement.type != "research")
+            external = bool(self.checkout_command and needs_checkout)
+            cwd = self.pool.acquire(task, previous, external=external)
+            checkout = None
+            jobs.append(asyncio.create_task(stop_signal.wait()))
+            if external:
+                allocation = asyncio.create_task(self._checkout(current))
+                jobs.append(allocation)
+                await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+                if stop_signal.is_set():
+                    return
+                cwd, checkout = allocation.result()
+                jobs.remove(allocation)
+                current, fresh = await self._observe(task, current.observation, "checkout:" + ident)
+                if current.phase != Phase.RUNNING or current.observation != fresh or stop_signal.is_set():
+                    stop_signal.set()
+                    return
+                self._check_agreement(task, current)
             stop = previous.get("stop") or {}
             reusable = bool(stop and previous.get("thread") and task.ref.kind == TaskKind.WORK
                             and previous.get("host") == task.attempt.host and previous.get("backend") == task.attempt.backend
                             and previous.get("agreement_version", "") == task.attempt.agreement_version
                             and self.binding.adapter.can_resume(previous, cwd))
             native = self._transport(task, cwd, previous if reusable else {})
-            runs_hooks = task.ref.kind == TaskKind.WORK
-            needs_checkout = runs_hooks and (not task.agreement or task.agreement.type != "research")
             goal = bool(runs_hooks and self.raw.get("agent", {}).get("goal_mode"))
             self._save(task, stage="workspace", workspace=str(cwd), goal=goal)
             self.event(task, EventKind.ALLOCATING, {"workspace": native.native_cwd, "goal": goal})
-            if runs_hooks:
+            if runs_hooks and not self.checkout_command:
                 prepared = read_record(self.pool.lease_path(task)).get("prepared")
                 if prepared and needs_checkout and not await self._valid_checkout(cwd):
                     prepared = False
@@ -605,7 +716,10 @@ class WorkerExecution:
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "model": native.model, "effort": native.effort})
             if stop_signal.is_set():
                 return
-            await native.launch(self._prompt(current), goal)
+            prompt = self._prompt(current)
+            if checkout:
+                prompt += "\nUse the registered checkouts below for this Issue. Resume in place by task URL.\n" + canonical(checkout)
+            await native.launch(prompt, goal)
             if native.pid is not None:
                 self._save(task, pid=native.pid)
 
@@ -624,7 +738,6 @@ class WorkerExecution:
                 self._save(task, thread=native.thread, turn=native.turn, **{k: v for k, v in data.items() if k != "turn"})
                 self.event(task, EventKind.SESSION, {"thread": native.thread, "turn": native.turn, **data})
             record({})
-            jobs.append(asyncio.create_task(stop_signal.wait()))
             command = asyncio.create_task(native.consume(partial(self._tool, task), record))
             jobs.append(command)
             seconds = min(task.budget_ms - task.used_ms, self.binding.turn_timeout_ms) / 1000
@@ -714,25 +827,25 @@ class WorkerExecution:
 
     async def _cleanup(self, call):
         task = call.transition.after
-        fresh = dict(await self.platform.read_tasks(task.ref.source))[task.ref]
-        current = self.runtime.journal.get(task.ref)
-        if not current.stopped or fresh.closed_at != call.target or fresh.decisions != current.observation.decisions:
-            raise ValueError("Current closure, owner or source evidence changed")
-        hint = {"provider": getattr(self.platform, "provider", "local"), "project": getattr(self.platform, "slug", self.platform.scope),
-                "iid": task.ref.source.key, "url": fresh.url, "closed_at": fresh.closed_at}
-        workspace = self.raw.get("workspace", {})
         async with self.cleanup_lock:
-            command = workspace.get("issue_cleanup_command")
-            if command:
-                env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": call.id,
-                       "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
-                proc = await asyncio.create_subprocess_exec("bash", "-c", command, call.name, canonical(hint),
-                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, env=env)
-                async with child_deadline(proc, self.tick_timeout):
-                    await proc.communicate()
-                if proc.returncode:
-                    raise RuntimeError(f"issue_cleanup_command exited {proc.returncode}")
-            self.pool.release(current, call.target)
+            baseline = self.runtime.journal.get(task.ref).observation
+            current, fresh = await self._observe(task, baseline, "cleanup:" + call.id)
+            if (not current.stopped or not current.attempt or current.attempt.owner != task.attempt.owner
+                    or current.cleanup_due != call.target or fresh.closed_at != call.target
+                    or fresh != current.observation or current.phase not in {Phase.COMPLETED, Phase.CANCELLED}):
+                raise ValueError("Current closure, owner or source evidence changed")
+            lease = read_record(self.pool.lease_path(current))
+            if lease and (lease["owner"] != current.attempt.owner or lease["task"] != current.ref.key):
+                raise ValueError("Cannot return another task's workspace")
+            if lease.get("acquisition") and not self.checkout_command:
+                raise ValueError("Restoring the project checkout hook is required to return this lease")
+            if lease.get("returned"):
+                if lease.get("closure") != call.target:
+                    raise ValueError("Workspace was already returned for another closure")
+            else:
+                if self.cleanup_command and (not self.checkout_command or lease.get("acquisition")):
+                    await self._workspace_hook(current, lease, self.cleanup_command, call.name, call.id)
+                self.pool.release(current, call.target)
             return Receipt(native_ref=fresh.url, version=call.target, data={"closure": call.target})
 
     async def shutdown(self):

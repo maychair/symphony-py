@@ -38,7 +38,7 @@ def build_info():
             "executable_sha256": hashlib.sha256(Path(sys.argv[0]).read_bytes()).hexdigest() if Path(sys.argv[0]).is_file() else None,
             "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
-                             "delegated_authority": 1}}
+                             "delegated_authority": 1, "coordination": 1, "issue_checkout": 1}}
 
 
 def expand(value, env):
@@ -86,30 +86,42 @@ class Service:
         self.repositories: list[Repository] = []
         self.binding = binding
 
-    async def load(self):
-        if self.binding is None:
-            self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
+    def workflows(self):
         definitions = self.raw.get("repositories")
         if definitions is None:
             definitions = [{"id": self.raw.get("id") or self.path.parent.name, "workflow": str(self.path)}]
         if not isinstance(definitions, list) or not definitions:
             raise ValueError("A service must contain at least one repository")
+        for entry in definitions:
+            name = entry["id"]
+            if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."}:
+                raise ValueError("Invalid repository name")
+            path = (self.path.parent / entry["workflow"]).resolve(strict=True)
+            wf = WorkflowLoader(path).load()
+            env = expand(entry.get("environment") or {}, os.environ)
+            yield name, path, wf, env, expand(wf.config, {**os.environ, **env})
+
+    async def load(self):
+        if self.binding is None:
+            self.binding = ExecutionBinding.load(os.environ.get("SYMPHONY_EXECUTION_CONFIG"))
         from symphony.platform import Registry
         registry = Registry()
+        projects: dict[str, dict[str, GitLabPlatform]] = {}
         try:
-            for entry in definitions:
-                name = entry["id"]
-                if not isinstance(name, str) or not re.fullmatch(r"[\w.-]+", name) or name in {".", ".."} or name in registry.platforms:
+            for name, path, wf, env, raw in self.workflows():
+                if name in registry.platforms:
                     raise ValueError("Invalid or duplicate repository name")
-                path = (self.path.parent / entry["workflow"]).resolve(strict=True)
-                wf = WorkflowLoader(path).load()
-                env = expand(entry.get("environment") or {}, os.environ)
-                raw = expand(wf.config, {**os.environ, **env})
                 platform, instructions = await self._platform(name, raw, env, path)
                 self.repositories.append(Repository(name, path, raw, wf.prompt_template, env, platform, instructions))
                 if platform.policy.issue_enabled:
                     work_template(wf.prompt_template, name)
                 registry.register_platform(platform)
+                if isinstance(platform, GitLabPlatform):
+                    site = projects.setdefault(platform.host, {})
+                    if platform.slug in site:
+                        raise ValueError(f"Duplicate GitLab project path: {platform.host}/{platform.slug}")
+                    site[platform.slug] = platform
+                    platform.projects = site
         except BaseException:
             await self.close()
             raise
@@ -142,7 +154,8 @@ class Service:
                         and review.get("disabled") is not True, publish_results=review.get("publish_results") is not False,
                         budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
                         host_slots=worker.get("max_concurrent_agents_per_host"),
-                        issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")))
+                        issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")),
+                        finalization_retries=agent.get("finalization_retries", 1))
         if "backend" in agent:
             raise ValueError("Move agent.backend to the deployment execution configuration")
         self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})
@@ -187,6 +200,12 @@ class Service:
                 raise ValueError("Invalid delegated authority policy")
         if lab and policy.issue_enabled and policy.versioned and not provider.get("delivery_publisher"):
             provider["delivery_publisher"] = gitlab_publisher(native_host, slug)
+        if lab and policy.issue_enabled and provider.get("finalize_issue") is True:
+            publisher = str((provider.get("delegated_authority") or {}).get("publisher") or provider["delivery_publisher"])
+            if not re.fullmatch(r"[1-9][0-9]*", publisher) or not re.fullmatch(r"[1-9][0-9]*", policy.assignee):
+                raise ValueError(f"{name}: managed delivery requires numeric publisher and owner account IDs")
+            if not policy.review_enabled or not policy.publish_results or str(review.get("publisher_id")) != publisher:
+                raise ValueError(f"{name}: enable automatic Review publication under the delivery identity")
         if policy.review_enabled and not str(review.get("reviewer_id", "")).isdigit():
             raise ValueError("Review requires a native reviewer ID")
         if provider.get("event_driven") and not provider.get("webhook_secret") and not review.get("webhook_secret"):
@@ -202,6 +221,13 @@ class Service:
                        interval_ms=interval, web_base=f"{url.scheme}://{native_host}/{slug}",
                        instructions=digest(policy_inputs))
         return platform, instructions
+
+    async def verify_publishers(self):
+        for repo in self.repositories:
+            p = repo.platform
+            if isinstance(p, GitLabPlatform) and p.policy.issue_enabled and p.finalize_issue:
+                if await p.api.current_user() != p.delivery_publisher:
+                    raise ValueError(f"{repo.name}: run the scheduler as the configured delivery publisher")
 
     def make_runtime(self, *, shadow=False):
         if not self.binding:

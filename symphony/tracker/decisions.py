@@ -69,8 +69,7 @@ def checked_contract(body: str) -> dict | None:
     return None
 
 
-def draft_contract(body: str, labels: list[str], owner: str) -> dict | None:
-    """Keep human-authored criteria intact; a draft never grants execution or closure."""
+def draft_contract(body: str, labels: list[str], owner: str, *, finalize: bool = False) -> dict | None:
     if "<!-- symphony-" in body:
         return checked_contract(body)
     kinds = TYPE_LABELS.intersection(labels)
@@ -80,10 +79,29 @@ def draft_contract(body: str, labels: list[str], owner: str) -> dict | None:
     if not criteria:
         criteria = [body.strip()]
     kind = next(iter(kinds), "type:development").removeprefix("type:")
-    outputs = {"development": [("code", "mr")], "research": [("report", "report")],
-               "mixed": [("code", "mr"), ("report", "report")]}[kind]
+    sections = re.split(r"(?m)^##[ \t]+交付仓库[ \t]*\r?$", body)
+    outputs = []
+    if len(sections) > 1:
+        if len(sections) != 2 or kind == "research":
+            return None
+        block = re.split(r"(?m)^#{1,2}[ \t]+", sections[1], maxsplit=1)[0].strip()
+        for line in block.splitlines():
+            match = re.fullmatch(r"[-*] +`([\w.-]+(?:/[\w.-]+)+)`", line.strip())
+            if not match:
+                return None
+            outputs.append({"id": f"code-{len(outputs) + 1}", "kind": "mr", "project": match[1]})
+        if not outputs:
+            return None
+    elif kind != "research":
+        outputs.append({"id": "code", "kind": "mr"})
+    if kind != "development":
+        outputs.append({"id": "report", "kind": "report"})
     scope = {"type": kind, "criteria": list(dict.fromkeys(criteria)), "acceptor": owner,
-             "deliverables": [{"id": ident, "kind": typ} for ident, typ in outputs]}
+             "deliverables": outputs}
+    if finalize:
+        scope["close_on_conclusion"] = True
+        if kind == "development":
+            scope["acceptance_mode"] = "merge"
     return {**scope, "contract_sha": digest(scope), "issue_version": digest(body)}
 
 
@@ -189,10 +207,10 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
-                    implicit_ready_since: int | None = 0
+                    implicit_ready_since: int | None = 0, finalize: bool = False
                     ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None]:
     baseline = checked_contract(body)
-    draft = baseline or draft_contract(body, labels, owner)
+    draft = baseline or draft_contract(body, labels, owner, finalize=finalize)
     types = {s[5:] for s in TYPE_LABELS.intersection(labels)}
     if not types and not baseline:
         types = {"development"}
@@ -311,6 +329,10 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
     for d in sorted(decisions, key=lambda d: (d.at, d.ref)):
         if d.actor != owner or d.action != "authorize":
             continue
+        if d.ref.startswith("note:") and d.at < scope_since:
+            continue
+        if finalize and d.at < (implicit_ready_since or 0) and d.ref != retained_agreement:
+            continue
         data = {k: v for k, v in d.data.items() if k != "_binding"}
         if "<!-- symphony-contract" in body and not baseline:
             continue
@@ -352,7 +374,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     relevant.append(Decision(ref=ref, action="reply", actor=actor, at=at, contract=agreement.ref,
                                              data={"question": question["id"], "native_id": note["id"], "body": text}))
     proposal = None
-    if valid_draft:
+    if valid_draft and not (agreement and agreement.source_version == digest([draft, None])):
         if agreement and agreement.source_version == digest([draft, "issue-body"]):
             if draft not in summaries:
                 proposal = {"action": "summarize", "data": draft}

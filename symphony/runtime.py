@@ -100,11 +100,9 @@ class Runtime:
 
     def notify(self, owner: str, refs: Sequence[SourceRef], delivery: str = "") -> None:
         platform = self.registry.platforms[owner]
-        related = []
         for ref in refs:
             platform.check_scope(ref)
-            related.extend(self.journal.routing_dependencies(ref))
-        self.journal.notify(owner, list(dict.fromkeys([*refs, *related])), delivery)
+        self.journal.notify(owner, refs, delivery)
         self.wake.set()
 
     async def _listen(self, platform: TaskPlatform) -> None:
@@ -231,6 +229,18 @@ class Runtime:
             return not current.stopped or not old.cleanup_due or current.cleanup_due != old.cleanup_due
         return False
 
+    def _defer(self, call: Invocation, reason: str, due: int, uncertain: bool) -> None:
+        task = call.transition.after
+        if call.name not in {"close", "release_workspace"}:
+            self.journal.defer_call(call, reason, due, uncertain=uncertain)
+            return
+        exhausted = TaskEvent(task=task.ref, kind=EventKind.FINALIZATION_FAILED, id="blocked:" + call.id,
+                              at=now_ms(), data={"action": call.name, "target": call.target,
+                                                "manifest": task.manifest_ref, "reason": reason})
+        retries = self.registry.for_task(task.ref).policy.finalization_retries
+        self.journal.defer_call(call, reason, due, uncertain=uncertain, exhausted=exhausted, retries=retries)
+        self.wake.set()
+
     async def dispatch(self, call: Invocation, uncertain: bool) -> None:
         task = call.transition.after
         if task.ref.kind.retired or call.handler in {"@judge", "@plans"} or call.name == "merge_cleanup":
@@ -252,7 +262,7 @@ class Runtime:
             elif read.status != "absent" or uncertain and (
                     self.draining and not (executor and call.name in {"start", "stop"}) or
                     call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW):
-                self.journal.defer_call(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
+                self._defer(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
                 return
             else:
                 sending = True
@@ -269,7 +279,7 @@ class Runtime:
             log.error("callback.failed", repository=task.ref.source.platform_id, key=task.ref.source.key,
                       operation=call.id, callback=call.name, error=str(error))
             retry_at = max(getattr(error, "retry_at", 0), now_ms() + 3000)
-            self.journal.defer_call(call, str(error), retry_at, uncertain=sending)
+            self._defer(call, str(error), retry_at, uncertain=sending)
 
     async def _effects(self) -> None:
         while not self.stop.is_set():

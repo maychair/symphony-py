@@ -12,6 +12,8 @@ from pathlib import Path
 import uvicorn
 
 from symphony.errors import SymphonyError
+from symphony.coordination import decide, status
+from symphony.journal import Journal
 from symphony.logging_ import configure_logging, get_logger
 from symphony.settings import Service
 from symphony.webhooks import webhook_app
@@ -25,13 +27,25 @@ def parse_args(argv=None):
     parser.add_argument("--port", type=int, help="Override the HTTP listen port")
     parser.add_argument("--json-log", action="store_true", help="Emit structured JSON logs")
     parser.add_argument("--state-dir", type=Path, help="Service-owned journal and execution records")
-    parser.add_argument("--preflight", action="store_true", help="Inspect configuration and native capabilities")
-    parser.add_argument("--issue", help="Read a single native Issue during single-repository preflight")
-    parser.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preflight", action="store_true", help="Inspect configuration and native capabilities")
+    parser.add_argument("--issue", help="Issue number during preflight, full GitLab Issue URL for a decision")
+    mode.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
+    mode.add_argument("--status", nargs="?", const="", metavar="URL",
+                      help="Read active task snapshots, or one Issue or MR including completed tasks")
+    mode.add_argument("--decide", choices=("start", "pause", "resume", "reply", "rework", "accept", "cancel"),
+                      help='Preview a GitLab decision. JSON stdin: {} for start, pause, accept; '
+                           'resume {"restrictions":["..."]}, reply {"body":"..."}, '
+                           'rework {"criteria":["..."],"reason":"..."}, cancel {"reason":"..."}')
+    parser.add_argument("--apply", metavar="FINGERPRINT", help="Publish a previewed, explicitly authorized decision")
     parser.add_argument("--drain-file", type=Path, help="While this file exists, accept input and suspend new claims")
     args = parser.parse_args(argv)
-    if args.issue is not None and not args.preflight:
-        parser.error("--issue requires --preflight")
+    if args.issue is not None and not (args.preflight or args.decide):
+        parser.error("--issue requires --preflight or --decide")
+    if args.decide and not args.issue:
+        parser.error("--decide requires --issue")
+    if args.apply is not None and not args.decide:
+        parser.error("--apply requires --decide")
     return args
 
 
@@ -82,6 +96,7 @@ async def reconfigure(service, runtime):
                 before.prompt, before.raw = repo.prompt, repo.raw
                 runtime.capacity[repo.name] = repo.raw.get("agent", {}).get("max_concurrent_agents", 10)
                 before.platform.policy.budget_ms = repo.platform.policy.budget_ms
+                before.platform.policy.finalization_retries = repo.platform.policy.finalization_retries
                 if hasattr(before.platform, "interval"):
                     before.platform.interval = repo.platform.interval
         except Exception as exc:
@@ -92,7 +107,20 @@ async def reconfigure(service, runtime):
 
 
 async def run(args):
-    service = await Service(Path(args.workflow_path), args.state_dir).load()
+    service = Service(Path(args.workflow_path), args.state_dir)
+    if args.status is not None:
+        print(json.dumps(status(Journal.snapshots(service.state / "tasks.sqlite3"), args.status, service), ensure_ascii=False))
+        return
+    await service.load()
+    if args.decide:
+        try:
+            payload = json.load(sys.stdin)
+            tasks = Journal.snapshots(service.state / "tasks.sqlite3")
+            result = await decide(service, tasks, args.issue, args.decide, payload, args.apply)
+            print(json.dumps(result, ensure_ascii=False))
+        finally:
+            await service.close()
+        return
     if args.preflight:
         try:
             print(json.dumps(await service.preflight(args.issue), ensure_ascii=False, indent=2))
@@ -101,6 +129,8 @@ async def run(args):
         return
     if args.shadow:
         service.state = service.state / "shadow"
+    else:
+        await service.verify_publishers()
     runtime = service.make_runtime(shadow=args.shadow)
     if args.drain_file:
         runtime.draining = args.drain_file.exists()

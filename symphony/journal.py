@@ -106,6 +106,13 @@ class Journal:
         rows = self.lookup(sql) if platform is None else self.lookup(sql + " WHERE platform=?", (platform,))
         return [Task.model_validate_json(row[0]) for row in rows]
 
+    @staticmethod
+    def snapshots(path: Path) -> list[Task]:
+        with closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+                raise ValueError("Unsupported task journal")
+            return [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
+
     def ready_tasks(self, platform: str) -> list[Task]:
         rows = self.lookup(
             "SELECT t.body FROM tasks t WHERE t.platform=? AND t.phase='ready' AND t.active=0 "
@@ -188,8 +195,14 @@ class Journal:
             if event:
                 self._enqueue(db, [event])
 
-    def defer_call(self, call: Invocation, reason: str, due: int, *, uncertain: bool) -> None:
+    def defer_call(self, call: Invocation, reason: str, due: int, *, uncertain: bool,
+                   exhausted: TaskEvent | None = None, retries: int = 0) -> None:
         with self.transaction() as db:
+            if exhausted and db.execute(
+                    "UPDATE outbox SET status='blocked',error=? WHERE id=? AND status='sending' AND tries>?",
+                    (reason, call.id, retries)).rowcount:
+                self._enqueue(db, [exhausted])
+                return
             db.execute("UPDATE outbox SET status=?,error=?,due=? WHERE id=? AND status='sending'",
                        ("uncertain" if uncertain else "pending", reason, due, call.id))
 
@@ -211,11 +224,20 @@ class Journal:
                 row = db.execute("INSERT OR IGNORE INTO deliveries VALUES(?,?)", (platform, delivery))
                 if not row.rowcount:
                     return
-            for ref in refs:
+            targets = dict.fromkeys(refs)
+            for source, watches in db.execute(
+                    "SELECT json_extract(body,'$.ref.source'),json_extract(body,'$.observation.source_data.watches') "
+                    "FROM tasks WHERE json_array_length(body,'$.observation.source_data.watches') > 0"):
+                owner = SourceRef.model_validate_json(source)
+                watched = json.loads(watches)
+                if any(ref.model_dump() in watched or (owner.platform_id == platform and owner.scope == ref.scope
+                                                       and [ref.kind, ref.key] in watched) for ref in refs):
+                    targets[owner] = None
+            for ref in targets:
                 db.execute(
                     "INSERT INTO hints(key,platform,ref,generation) VALUES(?,?,?,1) "
                     "ON CONFLICT(key) DO UPDATE SET generation=generation+1,tries=0,due=0,last_error=''",
-                    (digest(ref), platform, ref.model_dump_json()),
+                    (digest(ref), ref.platform_id, ref.model_dump_json()),
                 )
 
     def pending_hints(self, platform: str, now: int) -> list[sqlite3.Row]:
@@ -232,13 +254,3 @@ class Journal:
         with self.transaction() as db:
             db.execute("UPDATE hints SET tries=tries+?,last_error=?,due=? WHERE key=? AND generation=?",
                        (int(count_attempt), error, due, key, generation))
-
-    def routing_dependencies(self, ref: SourceRef) -> list[SourceRef]:
-        targets = []
-        for task in self.list_tasks(ref.platform_id):
-            if task.ref.source == ref or not task.observation:
-                continue
-            facts = task.observation.source_data
-            if [ref.kind, ref.key] in facts.get("watches", []):
-                targets.append(task.ref.source)
-        return targets

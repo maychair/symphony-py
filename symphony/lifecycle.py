@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from symphony.domain import (
-    Attempt, Decision, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
+    Attempt, Decision, Delivery, EventKind, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
 )
 
@@ -62,6 +62,9 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
         task.manifest_ref = task.accepted_ref = task.acceptance_source = ""
         task.manifest = []
         task.question = None
+        task.last_reply = {"source": d.ref, "contract": c.ref, "actor": actor,
+                           "criteria": criteria, "answer": data.get("reason", "")}
+        _release(task, "delivery_changed")
         _release(task, "question")
         if task.stopped:
             _clear_incident(task)
@@ -89,6 +92,8 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
                 continue
             rest = task.restrictions.get(key)
             if rest and d.at > rest.at:
+                if key == "question" and task.question and task.question["kind"] != "blocked":
+                    continue
                 if key == "external_routing" and not obs.routed:
                     deferred = True
                     continue
@@ -121,8 +126,61 @@ def _billable(task: Task) -> bool:
                              task.phase == Phase.WAITING_CONDITION and task.retry_at > task.clock_at)
 
 
+def _request_rework(task: Task, obs: Observation) -> None:
+    if (not obs.source_data.get("managed_delivery") or not task.stopped or not task.manifest or task.cancelled_ref or not task.agreement
+            or task.agreement != obs.agreement or obs.closed_at or not obs.routed):
+        return
+    requests = {}
+    for item in task.manifest:
+        proof = obs.change_evidence.get(item.url, {})
+        feedback = proof.get("feedback")
+        if (feedback and item.url not in task.rework_requests and item.url not in obs.delivered
+                and item.version == proof["head"] == feedback["head"] and not proof.get("review")):
+            requests[item.url] = feedback["url"]
+    if requests:
+        task.rework_requests.update(requests)
+        task.manifest_ref = task.accepted_ref = task.acceptance_source = ""
+        task.manifest = []
+        _release(task, "delivery_changed")
+
+
+def _verified_item(task: Task, item: Delivery, *, before_merge=False) -> bool:
+    obs = task.observation
+    url = item.url
+    if obs.artifact_kinds.get(url) != item.kind or obs.versions.get(url) != item.version:
+        return False
+    if item.kind == "report":
+        return url in obs.delivered
+    if not before_merge and url not in obs.delivered:
+        return False
+    proof = obs.change_evidence.get(url, {})
+    if proof.get("head") != item.version or not proof.get("checks"):
+        return False
+    if not obs.source_data.get("managed_delivery"):
+        return bool(proof.get("review"))
+    if not task.agreement:
+        return False
+    accepted = task.accepted_ref == task.manifest_ref
+    owner_merged = task.agreement.acceptance_mode == "merge" and proof.get("merged_by") == task.agreement.acceptor
+    if proof.get("review"):
+        return before_merge or task.agreement.acceptance_mode != "merge" or accepted or owner_merged
+    submission = next((d for d in obs.decisions if d.ref == task.manifest_ref), None)
+    if not submission:
+        return False
+    feedback = proof.get("feedback")
+    if feedback:
+        if task.rework_requests.get(url) != feedback["url"] or not any(
+                reply in submission.data.get("summary", "").split() for reply in proof["responses"]):
+            return False
+    elif not proof.get("prior_review"):
+        return False
+    return before_merge or accepted or (owner_merged and proof.get("merged_at", 0) > submission.at)
+
+
 def _issue_observed(task: Task, obs: Observation, old: Observation | None, policy: Policy, at: int) -> None:
     time_us = at * 1000
+    if old and not old.closed_at and obs.closed_at and obs.source_data.get("finalized") is True:
+        _release(task, "finalization")
     if policy.versioned and old and old.closed_at and not obs.closed_at:
         _hold(task, "reopen", "decision", old.closed_at, time_us, "Confirm reopened task")
     if not obs.closed_at:
@@ -143,6 +201,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 task.manifest_ref = task.accepted_ref = task.acceptance_source = task.cancelled_ref = ""
                 task.manifest = []
                 task.publication = None
+                task.rework_requests.clear()
+                _release(task, "delivery_changed")
         _hold(task, "agreement", "decision", obs.source.key, time_us, "Confirm the current task agreement",
               when=new is None or new != task.agreement)
         if task.started:
@@ -194,6 +254,7 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             task.question = None
             _release(task, "question")
             _release(task, "handoff")
+    _request_rework(task, obs)
     if task.manifest:
         if any(obs.versions.get(item.url) != item.version for item in task.manifest):
             _hold(task, "delivery_changed", "decision", task.manifest_ref, at * 1000, "Confirm a new manifest for the changed delivery")
@@ -207,10 +268,9 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 retained.acceptance == "verified_merge" and task.agreement.acceptance_mode == "merge"
                 and len(task.manifest) == 1 and task.manifest[0].kind == "mr")))
         task.delivery_ready = all(
-            obs.artifact_kinds.get(item.url) == item.kind and obs.versions.get(item.url) == item.version and item.url in obs.delivered
-            and (item.kind == "report" or accepted_before_migration and item.checks and item.review or (
-                (proof := obs.change_evidence.get(item.url, {})).get("head") == item.version
-                and proof.get("checks") and proof.get("review")))
+            _verified_item(task, item) or (
+                accepted_before_migration and item.checks and item.review and item.url in obs.delivered
+                and obs.artifact_kinds.get(item.url) == item.kind and obs.versions.get(item.url) == item.version)
             for item in task.manifest
         )
     else:
@@ -233,15 +293,13 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
         _hold(task, "deadline", "decision", contract.ref, deadline * 1000)
     else:
         _release(task, "deadline")
-    if obs.closed_at and task.stopped and task.attempt and policy.issue_cleanup and task.cleanup_done != obs.closed_at:
-        task.cleanup_due = obs.closed_at
-    else:
-        task.cleanup_due = ""
     closed = obs.native_state == "closed"
+    if "finalization" in task.restrictions:
+        return Phase.WAITING_INPUT
     valid = owner_ok and not any(k in task.restrictions for k in (
         "agreement", "reopen", "manifest_source", "cancel_source"))
-    merged = bool(contract and contract.acceptance_mode == "merge" and len(task.manifest) == 1
-                  and task.manifest[0].kind == "mr")
+    merged = bool(contract and contract.acceptance_mode == "merge" and task.manifest
+                  and all(item.kind == "mr" for item in task.manifest))
     accepted = task.delivery_ready and (merged or (task.accepted_ref and task.accepted_ref == task.manifest_ref))
     if valid and task.cancelled_ref and accepted:
         _hold(task, "conclusion_conflict", "decision", task.cancelled_ref, at * 1000)
@@ -250,6 +308,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
     accepted = accepted and all(r.kind in {"pause", "budget", "review", "acceptance"} for r in task.restrictions.values())
     if valid and (task.cancelled_ref or accepted):
         if closed and task.stopped:
+            if contract and contract.close_on_conclusion and obs.source_data.get("finalized") is False:
+                return Phase.WAITING_INPUT
             return Phase.CANCELLED if task.cancelled_ref else Phase.COMPLETED
         return Phase.FINALIZING
     if closed:
@@ -271,7 +331,9 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
             or (contract and set(contract.criteria).issubset(blocked))):
         return Phase.WAITING_CONDITION
     if task.manifest:
-        return Phase.AWAITING_ACCEPTANCE if task.delivery_ready else Phase.WAITING_CONDITION
+        ready = task.delivery_ready or (obs.source_data.get("managed_delivery")
+                                        and all(_verified_item(task, item, before_merge=True) for item in task.manifest))
+        return Phase.AWAITING_ACCEPTANCE if ready else Phase.WAITING_CONDITION
     if task.question:
         return Phase.WAITING_INPUT
     if not policy.versioned and task.stopped and task.attempt and task.attempt.submitted is not None:
@@ -286,7 +348,10 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     changed = bool(old and (old.review_revision != obs.review_revision or not old.assigned_review and obs.assigned_review))
     marker_removed = bool(old and old.marked_comments and not obs.marked_comments)
     superseded = bool(task.attempt and task.attempt.input_version != obs.review_revision)
-    if (changed or marker_removed or superseded) and task.started:
+    same_assignment = (obs.source_data.get("managed_delivery") and old and old.assigned_review and obs.assigned_review
+                       and task.stopped and task.attempt and task.attempt.review_inputs == obs.review_inputs
+                       and old.review_inputs == obs.review_inputs and old.native_state == obs.native_state)
+    if task.started and (marker_removed or (changed or superseded) and not same_assignment):
         if not task.stopped:
             return Phase.FINALIZING
         task.question = task.review_result = None
@@ -295,6 +360,10 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     if obs.marked_comments and not (own_publication and not task.review_result):
         task.review_url = next(iter(obs.marked_comments))
         return Phase.COMPLETED if task.stopped else Phase.FINALIZING
+    if (obs.source_data.get("managed_delivery") and task.stopped and task.attempt and task.attempt.submitted
+            and task.attempt.submitted.get("status") in FINAL_REVIEW_STATUSES and task.attempt.submitted.get("url")):
+        task.last_error = "Published Review was removed or changed. Verify it before accepting delivery."
+        return Phase.WAITING_INPUT
     eligible = (policy.review_enabled and obs.assigned_review and obs.native_state in {"open", "opened"}
                 and (not obs.prior_review or own_publication and obs.marked_comments))
     if not eligible:
@@ -365,6 +434,12 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     elif event.kind == EventKind.CLOCK:
         if task.clock_at == at:
             return None
+    elif event.kind == EventKind.FINALIZATION_FAILED:
+        if (task.ref.kind != TaskKind.WORK or task.manifest_ref != data["manifest"]
+                or (data["action"] == "release_workspace" and task.cleanup_due != data["target"])
+                or (data["action"] == "close" and task.phase != Phase.FINALIZING)):
+            return None
+        _hold(task, "finalization", "decision", event.id, at * 1000, f'{data["action"]}: {data["reason"]}')
     elif event.kind == EventKind.RECEIPT:
         if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
@@ -439,6 +514,10 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
         task.phase = _review_phase(task, old, policy, at)
     else:
         task.phase = _issue_phase(task, policy, at)
+        obs = task.observation
+        task.cleanup_due = (obs.closed_at if obs and obs.closed_at and task.stopped and task.attempt
+                            and policy.issue_cleanup and task.cleanup_done != obs.closed_at
+                            and task.phase in {Phase.COMPLETED, Phase.CANCELLED} else "")
     task.charging = _billable(task)
     changed = [name for name in type(task).model_fields if name not in {"version", "clock_at"}
                and getattr(before, name) != getattr(task, name)]

@@ -44,6 +44,7 @@ class GitLabPlatform(RepositoryPlatform):
             raise ValueError("Unexpected GitLab object URL")
         obj = self.object_fields(item, url, item.get("description"), item.get("labels", []))
         obj["created_at"] = item.get("created_at")
+        obj["closed_by"] = str((item.get("closed_by") or {}).get("id") or "")
         if ref.kind == "issue" and type(item.get("weight")) is int:
             obj["priority"] = item["weight"]
         if ref.kind == "mr":
@@ -52,20 +53,25 @@ class GitLabPlatform(RepositoryPlatform):
             obj.update(head=item.get("sha") or "", base=(item.get("diff_refs") or {}).get("base_sha") or "",
                        pipeline=item.get("head_pipeline") or {},
                        target=item.get("target_branch") or "", source_branch=item.get("source_branch") or "",
-                       author=str(item["author"]["id"]),
+                       merge_user=str((item.get("merge_user") or item.get("merged_by") or {}).get("id") or ""),
+                       merged_at=timestamp_us(item.get("merged_at")), author=str(item["author"]["id"]),
                        approved=approved, **self.reviewer_fields(reviewers))
         return obj
 
     async def change_evidence(self, ref, change):
         head, route = change["head"], self.route(ref)
-        approvals, versions, notes = await asyncio.gather(
-            self.api.request(route + "/approvals"), self.api.pages(route + "/versions"), self.notes(ref))
-        latest = max(versions, key=lambda v: int(v["id"]), default={})
-        since = timestamp_us(latest.get("created_at"))
-        actors = {str(a["user"]["id"]) for a in approvals.get("approved_by", [])}
-        reviews = [n["url"] for n in notes if n.get("system") and n.get("body") == "approved this merge request"
-                   and str(n["author"]["id"]) in actors and str(n["author"]["id"]) != change["author"]
-                   and since and timestamp_us(n.get("created_at")) > since and latest.get("head_commit_sha") == head]
+        if self.finalize_issue:
+            notes = await self.notes(ref)
+            reviews = []
+        else:
+            approvals, versions, notes = await asyncio.gather(
+                self.api.request(route + "/approvals"), self.api.pages(route + "/versions"), self.notes(ref))
+            latest = max(versions, key=lambda v: int(v["id"]), default={})
+            since = timestamp_us(latest.get("created_at"))
+            actors = {str(a["user"]["id"]) for a in approvals.get("approved_by", [])}
+            reviews = [n["url"] for n in notes if n.get("system") and n.get("body") == "approved this merge request"
+                       and str(n["author"]["id"]) in actors and str(n["author"]["id"]) != change["author"]
+                       and since and timestamp_us(n.get("created_at")) > since and latest.get("head_commit_sha") == head]
         checks = []
         if self.delivery_checks:
             statuses = await self.api.pages(f"/repository/commits/{head}/statuses?all=true") if head else []
@@ -110,17 +116,40 @@ class GitLabPlatform(RepositoryPlatform):
             reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
             attempt = reviewed.attempt if reviewed else None
             fixed = self.review_inputs(change)
-            if result := self.stopped_review_result(attempt, fixed):
-                if self.policy.publish_results:
-                    url, body = result.get("url"), result.get("body")
-                    marker = self.review_marker(self.review_work(ref))
-                    if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*", url)
-                            and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
-                        reviews = [note["url"] for note in notes if note.get("url") == url and not note.get("system")
-                                   and (note.get("body") or "").rstrip() == body.rstrip()]
-                else:
-                    reviews = [attempt.stop_evidence]
+            result = self.stopped_review_result(attempt, fixed)
+            if result and not self.policy.publish_results:
+                reviews = [attempt.stop_evidence]
+            elif (attempt and self.policy.publish_results and attempt.review_inputs
+                  and attempt.review_inputs.get("target") == fixed["target"]):
+                prior = attempt.review_inputs
+                verdict = (result or self.stopped_review_result(attempt, prior, status="changes_requested")
+                           or self.stopped_review_result(attempt, prior))
+                note = self._published_review(ref, verdict, notes)
+                if note and result:
+                    reviews = [note["url"]]
+                elif note and verdict["status"] == "passed":
+                    return {"head": head, "checks": checks, "review": [], "prior_review": note["url"]}
+                elif note and any(isinstance(f, dict) and f.get("required") is True and f.get("evidence")
+                                  and f.get("location") and f.get("impact") for f in verdict.get("findings", [])):
+                    feedback = {"head": prior["head"], "url": note["url"]}
+                    replies = [n["url"] for n in notes if not n.get("system") and n.get("url")
+                               and str((n.get("author") or {}).get("id")) == change["author"]
+                               and timestamp_us(n.get("created_at")) > timestamp_us(note.get("created_at"))
+                               and (n.get("body") or "").strip()]
+                    return {"head": head, "checks": checks, "review": [], "feedback": feedback, "responses": replies}
         return {"head": head, "checks": checks, "review": reviews}
+
+    def _published_review(self, ref, verdict, notes):
+        if not verdict:
+            return None
+        url, body = verdict.get("url"), verdict.get("body")
+        marker = self.review_marker(self.review_work(ref))
+        if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref)) + r"#note_[1-9][0-9]*", url)
+                and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
+            return next((n for n in notes if n.get("url") == url and not n.get("system")
+                         and (not self.review_publisher or str((n.get("author") or {}).get("id")) == self.review_publisher)
+                         and (n.get("body") or "").rstrip() == body.rstrip()), None)
+        return None
 
     async def notes(self, ref):
         if ref.kind == "mr":

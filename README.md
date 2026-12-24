@@ -55,7 +55,7 @@ workspace:
 
 使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定中的账号来发布交付清单。`symphony:accept` 仍由约定的验收人添加。
 
-GitLab 的 MR 交付核对项目原生流水线在固定提交上的成功结果和技术 Review。有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中用「状态名称 → GitLab 发布者数字 ID」声明必需项。服务在 MR 的固定提交上，按配置的发布者读回每项最新状态。正式批准和 Symphony 已停机的固定版本 Review 结果都可提供技术审查凭证。
+GitLab 的 MR 交付核对项目原生流水线在固定提交上的成功结果和技术 Review。有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中用「状态名称 → GitLab 发布者数字 ID」声明必需项。服务在 MR 的固定提交上，按配置的发布者读回每项最新状态。普通工作流接受正式批准或 Symphony 已停机的固定版本 Review。启用下方托管交付后，每条 MR 必须有独立自动审查凭证。普通讨论和平台批准不能代替这次审查。
 
 检查发布在专用验收分支时，可为该检查设置 `publisher_id` 和 `ref_template`。例如 `candidate: {publisher_id: 42, ref_template: "verify/issue*-{short_sha}-web-*"}`。`{sha}` 代表完整提交，`{short_sha}` 代表前八位。服务同时核对 ref 模板、发布者和完整提交。
 
@@ -74,11 +74,45 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 1. 在 Issue 正文写清目标和验收条件，指派给唯一负责人。如果工作流指定了 `tracker.assignee`，就指派给该账号。默认按开发任务处理。需要调研或混合任务时，先加 `type:research` 或 `type:mixed`。
 2. 负责人加一次 `symphony:ready` 即可启动普通任务。Symphony 会从正文的 Markdown 复选项提取验收条件，正文没有复选项时使用整段正文，并自动发布任务约定摘要。贴标后修改正文时，负责人需重新贴标确认新版本。正文内含结构化约定的任务继续用候选评论确认。
-3. 执行期间需要补充信息时，负责人在原 Issue 回复问题。收到交付清单后，验收人核对当前版本并添加 `symphony:accept`。约定允许自动关闭时，服务关闭当前 Issue。启用 `workspace.release_on_close` 后，该 Issue 可以独立归还自己的工作区。
+3. 需要决定时，负责人在原 Issue 回答对应问题，或通过调度命令转达决定。执行中的关键进展放在评论里，只有改变约定时才更新正文。收到交付清单后，验收人核对当前版本并按约定合入或添加 `symphony:accept`。验收和代为合入分别授权。
 
-**自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。任何账号留下的有效标记都表示该 MR 或 PR 已审查，后续推送也沿用这个结果。删除评论或编辑掉标记后，服务重新检查指派和审查条件。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
+**自动 Review** 由 MR 或 PR 的 reviewer 指派触发。开启结果发布时，最终评论带有 `symphony-review` 标记。标记避免重复调度。技术审查凭证另行绑定实际提交和审查版本。普通工作流删除标记后会重新核对审查条件。启用下述 GitLab 自动收尾后，已发布最终结果的 MR 丢失凭证时等待核实。领取工作区失败时，原因记入本地日志，该轮向远端写入的评论数为零。
 
 
+
+### GitLab 调度与收尾
+
+用与服务相同的配置和状态目录查询。汇总显示启用中的任务和待归还工作区。点查完整 URL 也能查看历史记录。`--status` 只读 SQLite 快照，`configured` 表示配置。结合 GitLab 最新内容核对 `progress`、`restrictions`、`question`、`delivery` 和 `needs_decision`。快照无法证明服务仍在运行。
+
+```sh
+symphony SERVICE.md --state-dir ./state --status
+symphony SERVICE.md --state-dir ./state --status "$ISSUE_URL"
+printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL" --decide start
+```
+
+第三条命令只预览。配置 `SYMPHONY_EXECUTION_CONFIG` 并以工单唯一负责人的身份运行。核对用户授权、项目、约定和清单版本后，使用同一输入追加 `--apply <fingerprint>` 才发布决定。开工通过 `symphony:todo` 发现工单，授权来自指向该版本的负责人评论。结果未知时先回读。用户也能直接贴 `symphony:ready`。两种入口共用同一份约定。
+
+| 动作 | 标准输入 |
+| --- | --- |
+| `start`、`pause`、`accept` | `{}`，分别授权开工、暂停、确认当前清单 |
+| `reply` | `{"body":"已确认的答复"}`，绑定待答问题 |
+| `resume` | `{"restrictions":["限制标识"]}`，外部条件恢复时可释放 `question`。待决策问题用 `reply` |
+| `rework` | `{"criteria":["原验收项"],"reason":"证据与预期"}` |
+| `cancel` | `{"reason":"取消原因"}` |
+
+一张 Issue 可关联同一 GitLab 站点已登记项目的多个 MR。单个本仓 MR 可省略仓库列表。跨仓或多个 MR 时，在正文增加以下段落，按 MR 各列一行。清单依次使用 `code-1`、`code-2` 等 ID。每项列出实际覆盖的验收条件，合计须覆盖全部条件。
+
+```markdown
+## 交付仓库
+- `group/service`
+- `group/client`
+```
+
+启用 `tracker.provider.finalize_issue: true` 时，`tracker.assignee` 和 `tracker.provider.delivery_publisher` 填 GitLab 数字 ID，可以使用同一账号。启用自动 Review 发布，`review_lane.publisher_id` 使用交付账号 ID。预检核对配置，服务启动时核对实际登录账号。Work 只报告进展、请求决定和提交交付清单。开工和验收由负责人决定，调度会话按明确授权转达。使用同一账号时，GitLab 记录无法区分本人和代操作的会话。
+
+新生成的开发约定在验收人合入全部交付或明确确认当前清单并完成合入后收尾。调研和混合任务需要明确验收。已有结构化约定按其自身条款执行。Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 分别记录进展、请求决定和报告外部条件。全部完成后用 `workflow_submit` 提交 `items` 与自包含的 `summary`。报告项可直接提供 `body`，MR 项提供完整 URL 和提交 ID。正文在收尾时归档结论与验证依据。由服务关闭的工单须同时核对发布身份与归档内容，误关单会保留工作区。
+
+自动审查有必改项和可核实证据时，原 MR 返回 Work 一次。修正或有据拒绝后，开发者在 MR 回复，在新的交付摘要中单独一行附上该回复的完整 URL。发生版本变化时重新核对清单和检查。旧审查只作历史依据，分歧由当前版本的验收人裁决。所有调度命令均不执行合入。
 
 执行预算包含运行和自动重试退避的时间。执行器确认停止后，等待人工合并和验收期间停表。负责人可以在当前约定下用 `budget` 决定追加 `add_ms`，用 `deadline` 决定单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
 
@@ -86,7 +120,7 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 ## 配置执行适配器
 
-工作区和执行器均在调度服务本机运行。开发任务通过 `hooks.after_create` 准备 Git 检出。启动前和结束后的附加钩子已退役。曾在 SSH worker 上运行的任务，确认停止后进入本机派工。升级前仍须停止远端在途执行并核对凭证。
+工作区和执行器均在调度服务本机运行。普通开发任务通过 `hooks.after_create` 准备 Git 检出。需要复用外部工作区管理器时，改用成对的 `workspace.issue_checkout_command` 与 `workspace.issue_cleanup_command`。宿主以单个 `$1` JSON 参数传入工单、授权项目、领取标识和上次回执。前者返回含绝对 `path` 的 JSON 回执，后者按同一归属幂等释放。纯调研跳过开发检出。`agent.finalization_retries` 约束关闭和归还的重试次数，默认 1，设为 0 时只执行首次尝试。耗尽后核实失败原因，通过 `resume` 释放 `finalization`。启动前和结束后的附加钩子已退役。曾在 SSH worker 上运行的任务，确认停止后进入本机派工。升级前仍须停止远端在途执行并核对凭证。
 
 由服务管理员在仓库外创建 JSON 文件，将其绝对路径设为服务环境变量 `SYMPHONY_EXECUTION_CONFIG`。单仓和多仓服务均在启动和预检时读取它。移除工作流中的 `agent.backend`，将命令、模型和审查模型迁入适配器的 `options`。更换适配器前暂停派工并等待现有执行停止，再重启服务。
 
