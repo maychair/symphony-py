@@ -168,3 +168,58 @@ async def test_github_session_decision_and_versioned_closure(github):
     assert runtime.journal.get(task.ref).phase == Phase.COMPLETED
     obj["closed_by"] = {"id": 23}
     assert (await main.readback(call)).status == "absent"
+
+
+@pytest.mark.asyncio
+async def test_only_owner_can_request_another_review_at_a_fixed_version(github):
+    service, _, lib, _, pr, _, change, comments = github
+    runtime = service.make_runtime()
+    ref = TaskRef(source=pr, kind=TaskKind.REVIEW)
+    change["requested_reviewers"] = [{"id": 42, "login": "owner"}]
+
+    async def read(serial):
+        await runtime.accept(lib, await lib.read_events(pr, serial), None)
+        runtime.reduce()
+        return runtime.journal.get(ref)
+
+    first = await read("assigned")
+    await lib.add_note(pr, "Passed\n\n" + first.observation.review_marker, False)
+    previous = await read("published")
+    assert previous.phase == Phase.COMPLETED
+    change["head"]["sha"] = "c" * 40
+    assert (await read("push")).phase == Phase.COMPLETED
+    notes = comments["/issues/9/comments"]
+    original = notes.pop()
+    assert (await read("deleted")).phase == Phase.WAITING_INPUT
+    notes.append(original)
+    change["requested_reviewers"] = []
+    previous = await read("restored")
+    assert previous.phase == Phase.COMPLETED
+    args = (service, [previous], lib.url(pr), "rereview", {})
+    lib.api.current_user.return_value = "10"
+    with pytest.raises(ValueError, match="owner"):
+        await decide(*args, None)
+    lib.api.current_user.return_value = "42"
+    preview = await decide(*args, None)
+    change["head"]["sha"] = "d" * 40
+    with pytest.raises(ValueError, match="Stale"):
+        await decide(*args, preview["fingerprint"])
+    preview = await decide(*args, None)
+    assert len(notes) == 1
+    await lib.add_note(pr, trailer("workflow", {"action": "rereview", "data": preview["data"]}), False)
+    notes[-1]["user"] = {"id": 10, "login": "other"}
+    assert (await lib.read(pr)).marked_comments == previous.observation.marked_comments
+    await decide(*args, preview["fingerprint"])
+    change["head"]["sha"] = "e" * 40
+    assert (await read("stale request")).phase == Phase.COMPLETED
+    preview = await decide(*args, None)
+    await decide(*args, preview["fingerprint"])
+    requested = await read("owner")
+    assert requested.phase == Phase.READY
+    assert requested.observation.review_marker != first.observation.review_marker
+    with pytest.raises(ValueError):
+        await decide(*args, preview["fingerprint"])
+    await lib.add_note(pr, "Passed\n\n" + requested.observation.review_marker, False)
+    done = await read("second")
+    assert done.phase == Phase.COMPLETED and done.review_url == notes[-1]["html_url"]
+    assert len(runtime.journal.list_tasks("lib")) == 1

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from symphony.domain import Phase, Task, TaskRef, digest
+from symphony.domain import Phase, Task, TaskKind, TaskRef, digest
 from symphony.settings import Service
 from symphony.tracker.decisions import draft_contract, trailer
 from symphony.tracker.repository import RepositoryPlatform
@@ -109,34 +109,49 @@ def _decision(action, data, platform, obs, task):
 async def decide(service: Service, tasks: list[Task], url: str, action: str, data: dict, apply: str | None) -> dict:
     url = url.replace("/-/work_items/", "/-/issues/")
     platforms = [repo.platform for repo in service.repositories if isinstance(repo.platform, RepositoryPlatform)]
+    review = action == "rereview"
     for platform in platforms:
-        match = re.fullmatch(re.escape(platform.web_base + platform.web_issue_route) + r"([1-9][0-9]*)", url)
-        if match and platform.policy.issue_enabled:
-            ref = platform.source("issue", match[1])
-            break
+        if review:
+            if platform.policy.review_enabled and (number := platform.change_number(url)):
+                ref = platform.source(platform.change_kind, number)
+                break
+        else:
+            match = re.fullmatch(re.escape(platform.web_base + platform.web_issue_route) + r"([1-9][0-9]*)", url)
+            if match and platform.policy.issue_enabled:
+                ref = platform.source("issue", match[1])
+                break
     else:
-        raise ValueError("Expected a registered repository Issue with claims enabled")
-    target = TaskRef(source=ref)
+        raise ValueError("Expected a registered PR/MR for rereview or an enabled repository Issue")
+    target = TaskRef(source=ref, kind=TaskKind.REVIEW if review else TaskKind.WORK)
     task = next((t for t in tasks if t.ref == target), None)
     obs = (await platform.read_tasks(ref))[0][1]
-    retry_release = (action == "resume" and data == {"restrictions": ["finalization"]}
-                     and obs.source_data.get("finalized") is True)
-    if ((obs.native_state != platform.open_state and not retry_release) or len(obs.assignees) != 1
-            or not platform.policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))):
-        raise ValueError("An open Issue assigned to the configured owner is required")
-    owner = obs.assignees[0]
+    if review:
+        owner = platform.policy.assignee
+        if (data != {} or not owner.isdecimal() or not platform.review_publisher
+                or not platform.policy.publish_results or not obs.marked_comments
+                or obs.native_state != platform.open_state or task and not task.stopped):
+            raise ValueError("Rereview requires an open change, a published result and a configured owner")
+        previous = next(iter(obs.marked_comments))
+        decision = {"action": action, "data": {"previous": previous, "revision": obs.review_inputs}}
+    else:
+        retry_release = (action == "resume" and data == {"restrictions": ["finalization"]}
+                         and obs.source_data.get("finalized") is True)
+        if ((obs.native_state != platform.open_state and not retry_release) or len(obs.assignees) != 1
+                or not platform.policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))):
+            raise ValueError("An open Issue assigned to the configured owner is required")
+        owner = obs.assignees[0]
+        decision = _decision(action, data, platform, obs, task)
     if await platform.api.current_user() != owner:
         raise ValueError("This command must run as the assigned owner")
-    decision = _decision(action, data, platform, obs, task)
     preview = {"issue": url, "owner": owner, "action": action, "data": decision["data"],
                "contract": decision.get("contract"), "manifest": task.manifest_ref if task else ""}
     fingerprint = digest([preview, [d.ref for d in obs.decisions], task.question if task else None,
-                          task.incident if task else None, obs.versions, obs.routing_removal.ref if obs.routing_removal else "",
+                          task.incident if task else None, obs.versions, obs.marked_comments, obs.routing_removal.ref if obs.routing_removal else "",
                           {k: r.source for k, r in task.restrictions.items()} if task else {}])
     if apply is None:
         return {**preview, "fingerprint": fingerprint}
     if apply != fingerprint:
-        raise ValueError("Stale decision preview; read the Issue and preview again")
+        raise ValueError("Stale decision preview; read the source and preview again")
     if action == "start" and not obs.routed and not obs.board_member:
         await platform.set_labels(ref, {"symphony:todo"}, set())
     reason = data.get("reason") or data.get("body") or ""
@@ -151,7 +166,7 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
             return {**preview, "recorded": current.agreement.ref}
     elif current.agreement == obs.agreement:
         for row in current.decisions:
-            if (row.actor == owner and row.contract == preview["contract"] and row.action == action
+            if (row.actor == owner and row.contract == (preview["contract"] or "") and row.action == action
                     and row.data == decision["data"] and row not in obs.decisions):
                 return {**preview, "recorded": row.ref}
-    raise ValueError("Decision not confirmed; inspect the Issue before retrying")
+    raise ValueError("Decision not confirmed; inspect the source before retrying")

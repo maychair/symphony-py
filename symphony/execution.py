@@ -479,16 +479,16 @@ class WorkerExecution:
                 url = item["url"]
                 resolved = self.platform.resolve_change(url, projects[item["id"]])
                 if not resolved:
-                    raise ValueError("MR is outside the authorized delivery project")
+                    raise ValueError("PR/MR is outside the authorized delivery project")
                 repo, target = resolved
                 native = await repo.object(target)
                 if (not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", item["version"])
                         or native["head"] != item["version"] or native["state"] not in {repo.open_state, "merged"}):
-                    raise ValueError("Expected an open or merged MR at the submitted revision")
+                    raise ValueError("Expected an open or merged PR/MR at the submitted revision")
                 if url in task.rework_requests:
                     proof = await repo.change_evidence(target, native)
                     if not any(reply in summary.split() for reply in proof.get("responses", [])) and not proof.get("review"):
-                        raise ValueError("Include the exact author's MR response URL on its own line in the summary")
+                        raise ValueError("Include the exact author's PR/MR response URL on its own line in the summary")
         for index, item in enumerate(normalized):
             if item["id"] in reports:
                 receipt = await self._artifact(task, "report", reports[item["id"]])

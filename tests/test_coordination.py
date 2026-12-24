@@ -177,6 +177,9 @@ def test_policy_upgrade_preserves_waiting_review_until_new_input(project):
     updated = old.model_copy(update={"review_revision": "new"})
     held = advance(task, observation_event(task.ref, updated, old, "upgrade"), p.policy).after
     assert held.phase == Phase.WAITING_INPUT and held.question == task.question
+    assigned = updated.model_copy(update={"source_data": {"reviewer_login": "owner"}})
+    resumed = advance(held, observation_event(task.ref, assigned, updated, "assign"), p.policy).after
+    assert resumed.phase == Phase.READY and not resumed.question
     pushed = updated.model_copy(update={"review_revision": "push", "review_inputs": {"head": "b" * 40}})
     changed = advance(held, observation_event(task.ref, pushed, updated, "push"), p.policy).after
     assert changed.phase == Phase.READY and not changed.question
@@ -248,6 +251,11 @@ async def test_one_evidenced_return_requires_response_and_current_checks(project
         assert task.delivery_ready is ready
         assert not obs.change_evidence[url]["review"]
     assert task.phase == Phase.FINALIZING
+    first_delivery = Task(ref=task.ref, started=True)
+    latest = obs.model_copy(update={"decisions": [d for d in obs.decisions
+                                                  if d.action != "manifest" or d.ref == task.manifest_ref]})
+    submitted = advance(first_delivery, observation_event(task.ref, latest, None, "manual-first"), p.policy).after
+    assert submitted.delivery_ready and submitted.phase == Phase.FINALIZING
     event = TaskEvent(task=task.ref, kind=EventKind.FINALIZATION_FAILED, id="timeout", at=task.clock_at,
                       data={"target": task.ref.key, "manifest": task.manifest_ref, "action": "close", "reason": "stale"})
     assert advance(task, event, p.policy).after.phase == Phase.WAITING_INPUT

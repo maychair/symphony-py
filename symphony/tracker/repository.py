@@ -11,11 +11,11 @@ from urllib.parse import urlencode, urlsplit
 
 from symphony.process import child_deadline
 from symphony.domain import (
-    Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
+    Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
     canonical, digest, required_changes,
 )
 from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
-from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, parse_block, timestamp_us, trailer
+from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, note_ref, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
 _STATES = {Phase.RUNNING: "symphony:running", Phase.AWAITING_ACCEPTANCE: "symphony:review",
@@ -390,46 +390,76 @@ class RepositoryPlatform(TaskPlatform):
         return None
 
     async def change_evidence(self, ref, change):
-        head = change["head"]
         checks, reviews = await self.native_checks(ref, change, include_approvals=not self.policy.managed_delivery)
-        if not reviews:
-            reviewed = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
-            attempt = reviewed.attempt if reviewed else None
-            fixed = self.review_inputs(change)
-            result = self.stopped_review_result(attempt, fixed)
-            if result and not self.policy.publish_results:
-                reviews = [attempt.stop_evidence]
-            elif (attempt and self.policy.publish_results and attempt.review_inputs
-                  and attempt.review_inputs.get("target") == fixed["target"]):
-                prior = attempt.review_inputs
-                verdict = (result or self.stopped_review_result(attempt, prior, status="changes_requested")
-                           or self.stopped_review_result(attempt, prior))
-                notes = await self.notes(ref) if verdict else []
-                note = self._published_review(ref, verdict, notes)
-                if note and result:
-                    reviews = [note["url"]]
-                elif note and verdict["status"] == "passed":
-                    return {"head": head, "checks": checks, "review": [], "prior_review": note["url"]}
-                elif note and required_changes(verdict):
-                    feedback = {"head": prior["head"], "url": note["url"]}
-                    replies = [n["url"] for n in notes if not n.get("system") and n.get("url")
-                               and str((n.get("author") or {}).get("id")) == change["author"]
-                               and timestamp_us(n.get("created_at")) > timestamp_us(note.get("created_at"))
-                               and (n.get("body") or "").strip()]
-                    return {"head": head, "checks": checks, "review": [], "feedback": feedback, "responses": replies}
-        return {"head": head, "checks": checks, "review": reviews}
-
-    def _published_review(self, ref, verdict, notes):
+        proof = {"head": change["head"], "checks": checks, "review": reviews}
+        if reviews:
+            return proof
+        task = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
+        attempt = task.attempt if task else None
+        fixed = self.review_inputs(change)
+        if not attempt or not attempt.review_inputs or attempt.review_inputs.get("target") != fixed["target"]:
+            return proof
+        prior = attempt.review_inputs
+        passed = self.stopped_review_result(attempt, prior)
+        if not self.policy.publish_results:
+            if passed and prior == fixed:
+                proof["review"] = [attempt.stop_evidence]
+            return proof
+        verdict = passed or self.stopped_review_result(attempt, prior, status="changes_requested")
         if not verdict:
-            return None
-        url, body = verdict.get("url"), verdict.get("body")
-        marker = self.review_marker(self.review_work(ref))
-        if (isinstance(url, str) and re.fullmatch(re.escape(self.url(ref) + self.comment_anchor) + r"[1-9][0-9]*", url)
-                and isinstance(body, str) and body.rstrip().endswith("\n\n" + marker)):
-            return next((n for n in notes if n.get("url") == url and not n.get("system")
-                         and (not self.review_publisher or str((n.get("author") or {}).get("id")) == self.review_publisher)
-                         and (n.get("body") or "").rstrip() == body.rstrip()), None)
-        return None
+            return proof
+        notes = await self.notes(ref)
+        _, marked, _ = self._review_round(ref, fixed, notes)
+        url = verdict.get("url")
+        if not isinstance(url, str) or marked.get(url) != (verdict.get("body") or "").rstrip():
+            return proof
+        if passed:
+            if prior == fixed:
+                proof["review"] = [url]
+            else:
+                proof["prior_review"] = url
+        elif required_changes(verdict):
+            note = next(n for n in notes if n["url"] == url)
+            proof["feedback"] = {"head": prior["head"], "url": url}
+            proof["responses"] = [
+                n["url"] for n in notes if not n.get("system") and not n.get("state")
+                and str((n.get("author") or {}).get("id")) == change["author"]
+                and (timestamp_us(n.get("created_at")), n["id"]) > (timestamp_us(note.get("created_at")), note["id"])
+                and (n.get("body") or "").strip() and "<!-- symphony-" not in n["body"]
+            ]
+        return proof
+
+    def _review_round(self, ref, fixed, notes):
+        work = self.review_work(ref)
+        marker = self.review_marker(work)
+        marked = {}
+        request = pending = None
+        for note in sorted(notes, key=lambda n: n["id"]):
+            if note.get("system") or note.get("state") or not note.get("url"):
+                continue
+            body = (note.get("body") or "").rstrip()
+            actor = str((note.get("author") or {}).get("id") or "")
+            if not self.review_publisher or actor == self.review_publisher:
+                if pending and body.endswith("\n\n" + pending[0]):
+                    marker, request = pending
+                    marked, pending = {}, None
+                if body.endswith("\n\n" + marker):
+                    marked[note["url"]] = body
+                    continue
+            created = timestamp_us(note.get("created_at"))
+            if (not marked or not self.review_publisher or actor != self.policy.assignee
+                    or not created or created != timestamp_us(note.get("updated_at"))):
+                continue
+            _, payload = parse_block(body, {"workflow"}, final=True) or ("", {})
+            data = payload.get("data")
+            if (payload.get("action") == "rereview" and isinstance(data, dict)
+                    and isinstance(data.get("previous"), str) and data["previous"] in marked
+                    and isinstance(data.get("revision"), dict)):
+                decision = Decision(action="rereview", actor=actor, at=created, ref=note_ref(note), data=data)
+                pending = self.review_marker({**work, "request": decision.ref}), decision
+        if pending and pending[1].data["revision"] == fixed:
+            return pending[0], {}, pending[1]
+        return marker, marked, request
 
     async def review_context(self, task):
         """Read the pinned native diff with the repository's verified tracker identity."""
@@ -509,9 +539,8 @@ class RepositoryPlatform(TaskPlatform):
                       native_state=obj["state"], closed_at=obj.get("closed_at"), assignees=obj["assignees"])
         if ref.kind != "issue":
             fixed, work = self.review_inputs(obj), self.review_work(ref)
-            marker = self.review_marker(work)
-            marked = {}
-            requested = self.review_requested(ref, fixed["head"])
+            marker, marked, request = self._review_round(ref, fixed, notes)
+            requested = bool(request) or self.review_requested(ref, fixed["head"])
             assigned = self.reviewer in obj["reviewers"] or requested
             prior = obj.get("approved", False)
             if self.policy.managed_delivery:
@@ -523,16 +552,14 @@ class RepositoryPlatform(TaskPlatform):
                 body = (note.get("body") or "").rstrip()
                 state, system = note.get("state"), note.get("system")
                 actor = (note.get("author") or {}).get("id")
-                if (not system and note.get("url") and body.endswith("\n\n" + marker)
-                        and (not self.policy.managed_delivery or str(actor) == self.review_publisher)):
-                    marked[note["url"]] = body
                 if self.policy.managed_delivery or _STATUS_NOTE.search(body):
                     continue
                 if (state == "APPROVED" or system and re.search(r"\bapproved\b", body, re.I)
                         or not system and actor and str(actor) != obj["author"]
                         and (body or state in {"CHANGES_REQUESTED", "COMMENTED"})):
                     prior = True
-            return Observation(**common, assigned_review=assigned, prior_review=prior,
+            return Observation(**common, assigned_review=assigned, prior_review=prior and not requested,
+                               decisions=[request] if request else [],
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
                                source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
@@ -739,11 +766,11 @@ class RepositoryPlatform(TaskPlatform):
         if name in _COMMENTS:
             expected = self._text(call).rstrip()
             for note in await self.notes(ref):
-                if note.get("system") or (note.get("body") or "").rstrip() != expected:
+                if note.get("system") or note.get("state") or (note.get("body") or "").rstrip() != expected:
                     continue
                 if name == "publish_artifact":
-                    if (task.ref.kind == TaskKind.WORK and self.delivery_publisher
-                            and str((note.get("author") or {}).get("id")) != self.delivery_publisher):
+                    publisher = self.review_publisher if task.ref.kind == TaskKind.REVIEW else self.delivery_publisher
+                    if publisher and str((note.get("author") or {}).get("id")) != publisher:
                         continue
                 data = {"native_id": note["id"], "posted_at": timestamp_us(note["created_at"])}
                 if name == "request_input":

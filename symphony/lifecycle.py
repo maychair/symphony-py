@@ -126,16 +126,22 @@ def _billable(task: Task) -> bool:
                              task.phase == Phase.WAITING_CONDITION and task.retry_at > task.clock_at)
 
 
+def _answered(submission: Decision | None, proof: dict) -> bool:
+    summary = submission.data.get("summary", "") if submission else ""
+    return any(reply in summary.split() for reply in proof["responses"])
+
+
 def _request_rework(task: Task, obs: Observation, policy: Policy) -> None:
     if (not policy.managed_delivery or not task.stopped or not task.manifest or task.cancelled_ref or not task.agreement
             or task.agreement != obs.agreement or obs.closed_at or not obs.routed):
         return
+    submission = next((d for d in obs.decisions if d.ref == task.manifest_ref), None)
     requests = {}
     for item in task.manifest:
         proof = obs.change_evidence.get(item.url, {})
         feedback = proof.get("feedback")
-        if (feedback and item.url not in task.rework_requests and item.url not in obs.delivered
-                and item.version == proof["head"] == feedback["head"] and not proof.get("review")):
+        if (feedback and task.rework_requests.get(item.url) != feedback["url"] and item.url not in obs.delivered
+                and item.version == proof["head"] and not _answered(submission, proof)):
             requests[item.url] = feedback["url"]
     if requests:
         task.rework_requests.update(requests)
@@ -167,12 +173,7 @@ def _verified_item(task: Task, item: Delivery, policy: Policy, *, before_merge=F
     submission = next((d for d in obs.decisions if d.ref == task.manifest_ref), None)
     if not submission:
         return False
-    feedback = proof.get("feedback")
-    if feedback:
-        if task.rework_requests.get(url) != feedback["url"] or not any(
-                reply in submission.data.get("summary", "").split() for reply in proof["responses"]):
-            return False
-    elif not proof.get("prior_review"):
+    if not (proof.get("prior_review") or proof.get("feedback") and _answered(submission, proof)):
         return False
     return before_merge or accepted or (owner_merged and proof.get("merged_at", 0) > submission.at)
 
@@ -345,13 +346,28 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     obs = task.observation
     if not obs:
         return Phase.PENDING
-    changed = bool(old and (old.review_revision != obs.review_revision or not old.assigned_review and obs.assigned_review))
-    marker_removed = bool(old and old.marked_comments and not obs.marked_comments)
+    requested = next((d for d in obs.decisions if d.action == "rereview" and d.ref not in task.consumed), None)
+    if requested and task.stopped:
+        task.consumed.append(requested.ref)
+    result = task.review_result or {}
+    if not requested and task.stopped and (task.review_url or result.get("status") in FINAL_REVIEW_STATUSES):
+        if not policy.publish_results:
+            return Phase.COMPLETED
+        url = task.review_url or result.get("url")
+        if url in obs.marked_comments and (not result or obs.marked_comments[url] == result.get("body")):
+            task.review_url = url
+            task.last_error = ""
+            return Phase.COMPLETED
+        task.last_error = "Published Review was removed or changed. Verify it before accepting delivery."
+        return Phase.WAITING_INPUT
+    assigned = bool(old and obs.assigned_review and (not old.assigned_review or (
+        task.stopped and obs.source_data.get("reviewer_login") and not old.source_data.get("reviewer_login"))))
+    changed = bool(old and old.review_revision != obs.review_revision)
     superseded = bool(task.attempt and task.attempt.input_version != obs.review_revision)
     same_assignment = (policy.managed_delivery and old and old.assigned_review and obs.assigned_review
                        and task.stopped and task.attempt and task.attempt.review_inputs == obs.review_inputs
                        and old.review_inputs == obs.review_inputs and old.native_state == obs.native_state)
-    if task.started and (marker_removed or (changed or superseded) and not same_assignment):
+    if requested or task.started and (assigned or (changed or superseded) and not same_assignment):
         if not task.stopped:
             return Phase.FINALIZING
         task.question = task.review_result = None
@@ -360,10 +376,6 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     if obs.marked_comments and not (own_publication and not task.review_result):
         task.review_url = next(iter(obs.marked_comments))
         return Phase.COMPLETED if task.stopped else Phase.FINALIZING
-    if (policy.managed_delivery and task.stopped and task.attempt and task.attempt.submitted
-            and task.attempt.submitted.get("status") in FINAL_REVIEW_STATUSES and task.attempt.submitted.get("url")):
-        task.last_error = "Published Review was removed or changed. Verify it before accepting delivery."
-        return Phase.WAITING_INPUT
     eligible = (policy.review_enabled and obs.assigned_review and obs.native_state in {"open", "opened"}
                 and (not obs.prior_review or own_publication and obs.marked_comments))
     if not eligible:
@@ -373,20 +385,9 @@ def _review_phase(task: Task, old: Observation | None, policy: Policy, at: int) 
     if task.incident or task.last_error:
         return Phase.FAILED if task.stopped else Phase.FINALIZING
     result = task.review_result
-    if result and task.stopped:
-        if result.get("status") in FINAL_REVIEW_STATUSES:
-            if not policy.publish_results:
-                return Phase.COMPLETED
-            url, body = result.get("url", ""), result.get("body", "")
-            if url and body and obs.marked_comments.get(url) == body:
-                task.review_url = url
-                return Phase.COMPLETED
-            if task.phase != Phase.COMPLETED:
-                return Phase.FINALIZING
-        elif result.get("status") == "needs_input":
-            if result.get("missing") and not task.question:
-                task.question = {"id": task.attempt.id, "kind": "evidence", "at": at * 1000,
-                                 "missing": result["missing"], "confirmed": result.get("confirmed", [])}
+    if result and task.stopped and result.get("status") == "needs_input" and result.get("missing") and not task.question:
+        task.question = {"id": task.attempt.id, "kind": "evidence", "at": at * 1000,
+                         "missing": result["missing"], "confirmed": result.get("confirmed", [])}
     if task.question:
         return Phase.WAITING_INPUT
     if result and not task.stopped:

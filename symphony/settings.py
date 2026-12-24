@@ -202,7 +202,7 @@ class Service:
         if lab and policy.issue_enabled and policy.versioned and not provider.get("delivery_publisher"):
             provider["delivery_publisher"] = gitlab_publisher(native_host, slug)
         if policy.issue_enabled and policy.managed_delivery:
-            publisher = str((provider.get("delegated_authority") or {}).get("publisher") or provider["delivery_publisher"])
+            publisher = str((provider.get("delegated_authority") or {}).get("publisher") or provider.get("delivery_publisher"))
             if not re.fullmatch(r"[1-9][0-9]*", publisher) or not re.fullmatch(r"[1-9][0-9]*", policy.assignee):
                 raise ValueError(f"{name}: managed delivery requires numeric publisher and owner account IDs")
             if not policy.review_enabled or not policy.publish_results or str(review.get("publisher_id")) != publisher:

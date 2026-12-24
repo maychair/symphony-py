@@ -9,18 +9,18 @@ from symphony.domain import TaskKind, canonical
 from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
 
 SPECS = [
-    {"name": "task_handoff", "description": "Publish progress without stopping, or hand off a blocking decision, external dependency or intermediate MR.",
+    {"name": "task_handoff", "description": "Publish progress without stopping, or hand off a blocking decision, external dependency or intermediate PR/MR.",
      "inputSchema": {"type": "object", "required": ["kind"], "properties": {
          "kind": {"enum": ["progress", "decision", "review", "blocked"]}, "message": {"type": "string"}, "reason": {"type": "string"},
          "continue_after": {"enum": ["merged"]}, "url": {"type": "string"}, "version": {"type": "string"}}}},
-    {"name": "workflow_submit", "description": "Submit the task's fixed delivery or Review result and evidence.",
+    {"name": "workflow_submit", "description": "Submit the task's fixed delivery and evidence.",
      "inputSchema": {"type": "object", "properties": {
          "result": {"type": "object", "description": "The complete workflow result, including status and evidence."},
          "status": {"enum": ["completed", "failed", "needs_input"]}, "body": {"type": "string"},
          "url": {"type": "string"}, "artifacts": {"type": "array", "items": {"type": "object"}},
          "items": {"type": "array", "items": {"type": "object"}}, "summary": {"type": "string"}, "axes": {"type": "object"},
          "findings": {"type": "array"}, "reason": {"type": "string"}, "failure_kind": {"type": "string"}}}},
-    {"name": "publish_evidence", "description": "Publish an Issue report or the final marked Review comment on this task only.",
+    {"name": "publish_evidence", "description": "Publish a report on this Issue.",
      "inputSchema": {"type": "object", "required": ["body"], "properties": {"body": {"type": "string"}}}},
 ]
 
