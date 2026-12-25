@@ -47,7 +47,7 @@ def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, 
                          last_reply=task.last_reply,
                          progress=obs.source_data.get("progress"), restrictions={
                              k: r.model_dump() for k, r in task.restrictions.items()},
-                         question=question or None, needs_decision=blocking, error=task.last_error or None,
+                         waiting=task.intermediate, question=question or None, needs_decision=blocking, error=task.last_error or None,
                          rework=task.rework_requests,
                          unregistered_projects=obs.source_data.get("unregistered_projects", []),
                          manifest=task.manifest_ref or None, delivery=delivery, accepted=task.acceptance_source or None,

@@ -87,6 +87,11 @@ class ExecutionAdapter(ABC):
     def validate(self, hosts, goal, hooks):
         """Reject unsupported deployment settings before accepting tasks."""
 
+    async def ready_conditions(self, tasks: list[Task]) -> dict[str, str]:
+        """Map resolved wait IDs to an empty string, or a blocking error. Never start a worker."""
+        return {task.intermediate["id"]: "The active adapter cannot resolve this wait."
+                for task in tasks if task.intermediate}
+
     def can_resume(self, previous, cwd) -> bool:
         return False
 

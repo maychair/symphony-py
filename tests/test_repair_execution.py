@@ -193,7 +193,7 @@ async def test_mixed_scope_validates_all_items_before_publishing_report(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["workflow_submit", "publish_evidence", "task_handoff"])
+@pytest.mark.parametrize("name", ["adapter_admit", "adapter_wait", "workflow_submit", "publish_evidence", "task_handoff"])
 async def test_late_work_submission_is_rejected_after_native_close(tmp_path, name):
     claimed, policy = running_task()
     ref = claimed.ref
@@ -308,3 +308,108 @@ def test_handoff_schema_and_blocked_validation():
             with pytest.raises(ValueError):
                 card({**BLOCKED, key: bad})
     assert card(dict(DECISION, acceptance_impact=dict(changes_acceptance=False, detail="")))["message"]
+
+
+def adapter_parked():
+    task, policy = running_task()
+    def event(kind, data, at):
+        return TaskEvent(task=task.ref, kind=kind, id=str(at), at=at, attempt_id="attempt",
+                         owner="owner", data=data, evidence="confirmed")
+    handoff = event(EventKind.HANDOFF, dict(kind="adapter", id="w1", ticket="q1", contract="A"), 3)
+    waiting = advance(task, handoff, policy).after
+    assert waiting.phase == Phase.WAITING_CONDITION and not waiting.question
+    ready = event(EventKind.RECEIPT, dict(action="condition", id="w1"), 6)
+    assert advance(waiting, ready, policy) is None
+    parked = advance(waiting, event(EventKind.STOPPED, {}, 4), policy).after
+    assert parked.stopped and not parked.charging and not parked.incident
+    return parked, ready, policy
+
+
+def test_adapter_wait_ignores_stale_and_duplicate_receipts():
+    task, ready, policy = adapter_parked()
+    for change in (dict(owner="stale"), dict(attempt_id="old"), dict(data={"action":"condition","id":"old"})):
+        assert advance(task, ready.model_copy(update=change), policy) is None
+    resumed = advance(task, ready, policy).after
+    assert resumed.phase == Phase.READY and not resumed.intermediate
+    assert advance(resumed, ready, policy) is None
+    blocked = advance(task, ready.model_copy(update={"data":dict(ready.data, error="status unavailable")}), policy).after
+    assert blocked.phase == Phase.WAITING_INPUT and blocked.question["kind"] == "blocked"
+
+
+def test_changed_agreement_invalidates_wait_and_paused_work_stays_paused():
+    task, ready, policy = adapter_parked()
+    other = task.observation.model_copy(update={"agreement": agreement("B")})
+    changed = advance(task, observation_event(task.ref, other, task.observation, "change"), policy).after
+    assert not changed.intermediate and advance(changed, ready, policy) is None
+    paused = task.model_copy(update={"phase": Phase.WAITING_INPUT})
+    assert advance(paused, ready, policy) is None
+
+
+@pytest.mark.asyncio
+async def test_adapter_wakes_only_parked_work_after_restart(tmp_path):
+    from symphony.runtime import Runtime
+    task, _, _ = adapter_parked()
+    journal = Journal(tmp_path / "journal.sqlite3")
+    with journal.transaction() as db:
+        journal.save_snapshot(db, task, "seed", 1)
+    runtime = Runtime(Journal(journal.path))
+    runtime.health["example"] = {}
+    runtime.internal = Mock()
+    runtime.condition_reader = AsyncMock(return_value={"w1": ""})
+    runtime.draining = True
+    await runtime._check_conditions()
+    runtime.condition_reader.assert_not_called()
+    runtime.draining = False
+    await runtime._check_conditions()
+    runtime.internal.assert_called_once()
+    assert runtime.internal.call_args.args[0].data["id"] == "w1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ready", "unavailable", "invalid"])
+async def test_park_stop_receipt_restart_and_wake_through_journal(tmp_path, outcome):
+    from symphony.platform import now_ms
+    from symphony.runtime import Runtime
+
+    task, policy = running_task()
+    task.clock_at = now_ms()
+    journal = Journal(tmp_path / "host.sqlite3")
+    with journal.transaction() as db:
+        journal.save_snapshot(db, task, "seed", task.clock_at)
+
+    def restart():
+        runtime = Runtime(Journal(journal.path))
+        platform = SimpleNamespace(platform_id="example", native_scope=("example",), policy=policy,
+                                   check_scope=Mock(), required_callbacks=lambda: [], state_callbacks=lambda: {},
+                                   read_tasks=AsyncMock(return_value=[(task.ref, task.observation)]))
+        worker = WorkerExecution(runtime, platform, {}, "", tmp_path, {}, SimpleNamespace())
+        runtime.register_platform(platform, 1, worker)
+        return runtime, worker
+
+    runtime, worker = restart()
+    assert await worker._tool(task, "adapter_admit", {}) == {"contract": "A"}
+    waiting = await worker._tool(task, "adapter_wait", {"ticket": "experiment-1"})
+    current = journal.get(task.ref)
+    assert current.intermediate["id"] == waiting["waiting"] and not current.stopped
+    assert journal.next_call(now_ms())[0].name == "stop"
+    with pytest.raises(ValueError, match="no longer owns"):
+        await worker._tool(task, "adapter_admit", {})
+    worker.event(task, EventKind.STOPPED, {"scheduled_stop": True}, evidence="native-stop")
+    assert not journal.get(task.ref).charging
+    runtime, _ = restart()
+    reader = AsyncMock(return_value={waiting["waiting"]: ""})
+    if outcome == "unavailable":
+        reader.side_effect = OSError("offline")
+    elif outcome == "invalid":
+        reader.return_value = None
+    runtime.condition_reader = reader
+    await runtime._check_conditions()
+    runtime.reduce()
+    after = journal.get(task.ref)
+    assert after.stopped and not after.intermediate
+    if outcome == "ready":
+        assert [t.ref for t in journal.ready_tasks("example")] == [task.ref]
+    else:
+        assert after.phase == Phase.WAITING_INPUT and "experiment-1" in after.question["message"]
+    await runtime._check_conditions()
+    reader.assert_awaited_once()

@@ -744,7 +744,7 @@ class RepositoryPlatform(TaskPlatform):
         options = dict(
             question=previous.question if previous else None,
             signed_pins=previous.observation.source_data.get("signed") if previous and previous.observation else None,
-            intermediate_url=previous.intermediate["url"] if previous and previous.intermediate else None,
+            intermediate_url=previous.intermediate.get("url") if previous and previous.intermediate else None,
             retained_agreement=previous.agreement.ref if previous and previous.agreement else "",
         )
         obs = await self.read(ref, **options)

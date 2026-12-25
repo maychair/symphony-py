@@ -39,7 +39,8 @@ def build_info():
             "executable_sha256": hashlib.sha256(Path(sys.argv[0]).read_bytes()).hexdigest() if Path(sys.argv[0]).is_file() else None,
             "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
-                             "delegated_authority": 1, "coordination": 1, "issue_checkout": 1}}
+                             "delegated_authority": 1, "coordination": 1, "issue_checkout": 1,
+                             "adapter_wait": 1}}
 
 
 def expand(value, env):
@@ -291,6 +292,7 @@ class Service:
         if not self.binding:
             raise ValueError("Execution configuration required for a scheduler")
         runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, channels=self.channels)
+        runtime.condition_reader = getattr(self.binding.adapter, "ready_conditions", None)
         for repo in self.repositories:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)

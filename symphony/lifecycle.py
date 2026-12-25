@@ -197,6 +197,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         if new and new != task.agreement:
             previous = task.agreement
             if previous is None or previous.authorizer == new.authorizer:
+                if (task.intermediate or {}).get("continue_after") == "adapter":
+                    task.intermediate = None
                 task.agreement = new
                 task.deadline_ms = new.deadline
                 task.last_reply = None
@@ -455,7 +457,20 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             message=f"{failure.action}: {failure.reason}", failure=failure,
         )
     elif event.kind == EventKind.RECEIPT:
-        if data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
+        if data.get("action") == "condition":
+            wait = task.intermediate
+            if (not wait or wait.get("continue_after") != "adapter" or wait["id"] != data.get("id")
+                    or not task.stopped or task.phase != Phase.WAITING_CONDITION or task.restrictions
+                    or task.question or task.cancelled_ref or task.ref.kind != TaskKind.WORK
+                    or not attempt or attempt.id != event.attempt_id or attempt.owner != event.owner
+                    or not task.agreement or wait["contract"] != task.agreement.ref
+                    or not old or not attempt.owns_agreement(task.agreement, old.agreement)):
+                return None
+            task.intermediate = None
+            if data.get("error"):
+                task.question = dict(id=wait["id"], kind="blocked", message=data["error"], at=at * 1000)
+                _hold(task, "question", "decision", wait["id"], at * 1000, data["error"])
+        elif data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
@@ -485,6 +500,12 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             if "tokens" in data:
                 attempt.attempt_token_counts = data.get("attempt_token_counts", attempt.attempt_token_counts)
                 attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}
+        elif event.kind == EventKind.HANDOFF and data.get("kind") == "adapter":
+            if (task.phase != Phase.RUNNING or task.ref.kind != TaskKind.WORK or not task.agreement
+                    or task.agreement.ref != data.get("contract") or task.question or task.manifest):
+                return None
+            task.intermediate = dict(continue_after="adapter", id=data["id"], ticket=data["ticket"],
+                                     contract=data["contract"], since=at)
         elif event.kind == EventKind.HANDOFF:
             task.question = {**details(data), "id": data["id"], "kind": data["kind"], "message": data["message"], "at": at * 1000}
             _hold(task, "question", "decision", data["id"], at * 1000, data["message"])

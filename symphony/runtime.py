@@ -55,6 +55,7 @@ class Runtime:
         self.state_slots: dict[str, dict[str, int]] = {}
         self.executors: dict[str, Execution] = {}
         self.health: dict[str, dict] = {}
+        self.condition_reader = None
         self.shadow = shadow
         self.draining = False
         self.admissions: dict[str, asyncio.Task] = {}
@@ -297,6 +298,43 @@ class Runtime:
             else:
                 await asyncio.sleep(0.15)
 
+    async def _check_conditions(self):
+        if self.draining or self.shadow or not self.condition_reader:
+            return
+        waiting = [t for t in self.journal.list_tasks()
+                   if t.stopped and t.attempt and t.agreement and t.observation
+                   and t.phase == Phase.WAITING_CONDITION and t.ref.kind == TaskKind.WORK
+                   and (t.intermediate or {}).get("continue_after") == "adapter"
+                   and t.attempt.owns_agreement(t.agreement, t.observation.agreement)
+                   and not t.question and not t.cancelled_ref and not t.restrictions
+                   and not self.health[t.ref.source.platform_id].get("identity")]
+        if not waiting:
+            return
+        try:
+            ready = await self.condition_reader(waiting)
+            if not isinstance(ready, dict) or not all(isinstance(v, str) for v in ready.values()):
+                raise ValueError("Invalid condition result")
+        except Exception:
+            log.exception("execution.condition_failed")
+            ready = {t.intermediate["id"]: "External status check failed. Verify the original request "
+                     + t.intermediate["ticket"] + " before resuming." for t in waiting}
+        for task in waiting:
+            if self.draining or self.stop.is_set():
+                return
+            ident = task.intermediate["id"]
+            if ident in ready:
+                self.internal(TaskEvent(task=task.ref, kind=EventKind.RECEIPT, id=f"condition:{ident}:{task.version}",
+                                        at=now_ms(), attempt_id=task.attempt.id, owner=task.attempt.owner,
+                                        data={"action": "condition", "id": ident, "error": ready[ident]}))
+
+    async def _conditions(self):
+        while not self.stop.is_set():
+            await self._check_conditions()
+            try:
+                await asyncio.wait_for(self.stop.wait(), 15)
+            except TimeoutError:
+                pass
+
     async def serve(self) -> None:
         with ExitStack() as ownership:
             ownership.enter_context(own_journal(self.journal.path))
@@ -317,6 +355,8 @@ class Runtime:
                     for task in self.journal.list_tasks():
                         if not task.ref.kind.retired and not task.stopped:
                             await self.executors[task.ref.source.platform_id].recover(task)
+                    if self.condition_reader:
+                        jobs.append(group.create_task(self._conditions()))
                     jobs.extend(group.create_task(self.notifications.serve(name, self.stop))
                                 for name in self.notifications.routes)
                     jobs.extend(group.create_task(self._effects()) for _ in range(max(1, len(self.registry.platforms))))

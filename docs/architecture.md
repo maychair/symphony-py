@@ -39,6 +39,17 @@ flowchart LR
 
 任务的 `Phase` 由事件更新后的事实计算。待启动、可领取和执行中分别对应 `PENDING`、`READY`、`RUNNING`。等待负责人、外部条件或验收分别对应 `WAITING_INPUT`、`WAITING_CONDITION`、`AWAITING_ACCEPTANCE`。收尾使用 `FINALIZING`，完成、失败和取消分别使用 `COMPLETED`、`FAILED`、`CANCELLED`。这些阶段没有固定的遍历顺序。排查任务为何没有再次派工时，还要查看当前执行的停止凭证。[阶段定义](../symphony/domain.py) · [事件处理](../symphony/lifecycle.py)
 
+### 外部条件与 Work 名额
+
+[执行适配器](../symphony/execution_adapter.py) 可以在有版本约定的 Work 中调用宿主内部的 `adapter_admit` 核对当次提交授权，或用 `adapter_wait` 交还执行名额。两个入口都回读平台并检查当次所有者。等待凭证只保存稳定标识，不能包含密钥或可执行内容。
+
+1. [执行器](../symphony/execution.py) 发出 `HANDOFF`。状态机将等待标识、约定、登记时间和凭证写入 `intermediate`，进入 `WAITING_CONDITION`。既有停止流程取得凭证后才释放执行名额并停止计费。工作区由本单保留。
+2. [Runtime](../symphony/runtime.py) 每 15 秒检查具有停止凭证、仍获授权且无限制的等待项。不在影子实例或停派期间查询。没有适用的任务时不访问外部服务。关停会取消检查。
+3. 适配器的 `ready_conditions` 按等待标识返回结果。缺席表示条件尚未满足，空字符串表示已满足，非空字符串表示阻塞原因。读取失败时由适配器进行有限次重试，异常或无效响应转为阻塞，不能启动执行或自动重发提交。
+4. [状态机](../symphony/lifecycle.py) 只应用仍匹配原执行、所有者和当前约定的回执。重复或过期回执不产生第二次派工。成功时移除等待并重新计算阶段，下一次领取沿用正常的平台回读和容量检查。失败时保留原凭证线索，以 `blocked` 等待显式处理。交付物和验收结论不受外部完成回执影响。
+
+部署预检通过 `build.capabilities.adapter_wait` 声明此能力。状态查询的 `waiting` 字段出自任务快照。部署自行负责外部台账与恢复，切换到旧版本前检查是否仍有此类等待。[架构依据](../ADRs.md#adr-006)
+
 ## GitHub 和 GitLab 的调度、审查与收尾
 
 [调度命令](../symphony/coordination.py) 从工作流和 Journal 读取状态，向原生 Issue 或 PR/MR 写入已授权的决定并回读。预览指纹用于识别过期输入。调度会话只需读取平台记录和任务快照。授权和验收依据 [ADR-003](../ADRs.md#adr-003) 绑定原生身份、约定与交付版本。

@@ -526,7 +526,7 @@ class WorkerExecution:
     async def _tool(self, task, name, args):
         current = self.runtime.journal.get(task.ref)
         observed = None
-        if name in {"task_handoff", "publish_evidence", "workflow_submit", "review_finish",
+        if name in {"adapter_wait", "adapter_admit", "task_handoff", "publish_evidence", "workflow_submit", "review_finish",
                     "task_candidate", "task_verification"}:
             current, observed = await self._observe(task, current.observation, "submit:" + uuid4().hex, submitting=True)
             if observed.closed_at or observed.native_state in {"closed", "merged"}:
@@ -538,6 +538,16 @@ class WorkerExecution:
                 or current.observation.closed_at or current.observation.native_state in {"closed", "merged"}):
             raise ValueError("The execution no longer owns a running task")
         review = task.ref.kind == TaskKind.REVIEW
+        if name in {"adapter_wait", "adapter_admit"} and not review and current.agreement:
+            if name == "adapter_admit":
+                return {"contract": current.agreement.ref}
+            ticket = args.get("ticket")
+            if not isinstance(ticket, str) or not ticket or len(ticket) > 256:
+                raise ValueError("Missing or invalid wait ticket")
+            ident = digest([current.attempt.id, ticket])
+            self.event(task, EventKind.HANDOFF, {"id": ident, "kind": "adapter",
+                       "ticket": ticket, "contract": current.agreement.ref})
+            return {"waiting": ident}
         if name == "review_context" and review:
             context = await self.platform.review_context(current)
             validator = self.raw["tracker"]["provider"]["review_lane"].get("result_command")
