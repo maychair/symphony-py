@@ -222,9 +222,17 @@ class RepositoryPlatform(TaskPlatform):
         self.projects = {slug: self}
         capabilities = provider.get("execution_capabilities", [])
         self.required_capabilities = provider.get("required_capabilities", {})
-        if not isinstance(self.required_capabilities, dict) or not all(
+        self.required_checkout_capabilities = provider.get("required_checkout_capabilities", {})
+        self.issue_capabilities = provider.get("issue_execution_capabilities", {})
+        mappings = (self.required_capabilities, self.required_checkout_capabilities, self.issue_capabilities)
+        if not all(isinstance(mapping, dict) for mapping in mappings) or not all(
+            isinstance(key, str) and re.fullmatch(r"[1-9][0-9]*", key) for key in self.issue_capabilities
+        ):
+            raise ValueError("Expected capability mappings with decimal string keys for issue_execution_capabilities")
+        if not all(
             isinstance(items, list) and all(isinstance(i, str) and i.strip() for i in items)
-            for items in (capabilities, *self.required_capabilities.values())
+            for items in (capabilities, *self.required_capabilities.values(), *self.required_checkout_capabilities.values(),
+                          *self.issue_capabilities.values())
         ):
             raise ValueError("Expected execution_capabilities list and required_capabilities label-to-list mapping")
         self.execution_capabilities = set(capabilities)
@@ -323,6 +331,12 @@ class RepositoryPlatform(TaskPlatform):
         return state == ("closed" if target.kind == "issue" else "merged")
 
     async def check_start(self, ref, draft, labels):
+        checkout = {item for label in ["*", *labels] for item in self.required_checkout_capabilities.get(label, [])}
+        available = self.execution_capabilities.union(self.issue_capabilities.get(ref.key, []))
+        if draft.get("type") == "research":
+            available.clear()
+        if missing := checkout - available:
+            raise ValueError(f"{self.slug}#{ref.key} missing checkout execution capabilities: {', '.join(sorted(missing))}")
         required = {item for label in ["*", *labels] for item in self.required_capabilities.get(label, [])}
         projects = {d.get("project", self.slug) for d in draft["deliverables"]}
         for slug in sorted(projects):

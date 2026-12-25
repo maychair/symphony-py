@@ -137,6 +137,8 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 
 工作流的 `tracker.provider.execution_capabilities` 是当前项目可用的能力名称列表。`tracker.provider.required_capabilities` 按工单标签指定各交付仓库必须具备的能力，`*` 匹配所有工单。例如 `{"compute": ["accelerator"]}` 表示带 compute 标签的工单要求每个交付项目都声明 accelerator。未配置时不增加能力要求。
 
+由工单所在仓库提供、依赖开发检出的能力使用 `required_checkout_capabilities`，同样按标签映射。即使交付物全部在其他仓库，也只检查来源仓库的 `execution_capabilities` 及其 `issue_execution_capabilities` 中该工单的补充能力，例如 `{"12": ["accelerator"]}`。纯调研没有开发检出。单张工单的补充能力不授予其他工单，也不替代各交付仓库的能力检查。
+
 新交接在工具参数顶层填写下列字段。历史问题沿用原有消息和回复标识。
 
 - `decision` 需要 `decision_point`、`why_escalated`、2 至 3 个 `options`（每项包含 `label`、`impact`、布尔值 `recommended`，恰好推荐一项）和 `acceptance_impact`（布尔值 `changes_acceptance` 与字符串 `detail`）。涉及验收变更须明确说明并等待批准，禁止推荐降低标准。

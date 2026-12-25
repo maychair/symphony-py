@@ -209,3 +209,26 @@ async def test_delivery_project_capabilities_and_dependency_state(tmp_path, monk
         await main.check_start(issue, draft, [])
     finally:
         await app.close()
+
+
+@pytest.mark.asyncio
+async def test_checkout_capability_is_bound_to_source_issue_and_requires_checkout(tmp_path, monkeypatch):
+    app = await service(tmp_path, monkeypatch, [("a/main", "lab"), ("b/sub", "lab")], {
+        "a/main": {"required_checkout_capabilities": {"compute": ["accelerator"]},
+                   "issue_execution_capabilities": {"4": ["accelerator"]}},
+        "b/sub": {"execution_capabilities": ["accelerator"]},
+    })
+    try:
+        main = app.repositories[0].platform
+        issue = main.source("issue", 4)
+        draft = {"deliverables": [{"project": "b/sub"}]}
+        await main.check_start(issue, draft, ["compute"])
+        with pytest.raises(ValueError, match="a/main#5.*accelerator"):
+            await main.check_start(main.source("issue", 5), draft, ["compute"])
+        with pytest.raises(ValueError, match="a/main#4.*accelerator"):
+            await main.check_start(issue, {**draft, "type": "research"}, ["compute"])
+        main.required_capabilities = {"compute": ["accelerator"]}
+        with pytest.raises(ValueError, match="a/main missing execution capabilities"):
+            await main.check_start(issue, {"deliverables": [{}]}, ["compute"])
+    finally:
+        await app.close()
