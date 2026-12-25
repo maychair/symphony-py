@@ -93,15 +93,16 @@ async def test_relocated_validator_recovers_only_published_history(tmp_path, rel
     options = dict(command=command, publisher_id=21, previous_result_command=pin)
     platform, _, _ = await configured_platform(tmp_path, "new", **options)
     changed, _, _ = await configured_platform(tmp_path, "new", **options, rules="New policy")
-    assert old.instructions != current.instructions == platform.instructions
+    assert old.instructions == current.instructions == platform.instructions
+    legacy = digest([["Fixed review instructions"], pin["command"]])
     mr = platform.source("mr", 7)
     url = platform.url(mr)
     body = status + "\n\n" + platform.review_marker(platform.review_work(mr))
     finding = dict(required=True, location="x:1", evidence="trace", impact="broken")
-    verdict = dict(protocol=3, status=status, head=HEAD, base=BASE, policy_sha=old.instructions,
+    verdict = dict(protocol=3, status=status, head=HEAD, base=BASE, policy_sha=legacy,
                    body=body, url=url + "#note_3", findings=[finding] if status == "changes_requested" else [])
     attempt = Attempt(id="a", owner="o", generation=1, role="review", host="local", backend="old",
-                      input_version=digest([FIXED, old.instructions]), review_inputs=FIXED, stopped=True,
+                      input_version=digest([FIXED, legacy]), review_inputs=FIXED, stopped=True,
                       stop_evidence="confirmed stop", submitted=verdict)
     submitted = {**verdict, "policy_sha": current.instructions}
     existing = attempt.model_copy(update={"input_version": digest([FIXED, current.instructions]),
@@ -134,10 +135,10 @@ async def test_relocated_validator_recovers_only_published_history(tmp_path, rel
         review.attempt = attempt.model_copy(update={"submitted": {**verdict, "findings": []}})
         assert await platform.change_evidence(mr, change) == empty
         review.attempt = attempt
-    assert await old.change_evidence(mr, change) == expected
+    assert await old.change_evidence(mr, change) == empty
     assert await platform.change_evidence(mr, change) == expected
     assert await platform.change_evidence(platform.source("mr", 8), change) == empty
-    assert attempt.submitted == verdict and attempt.input_version == digest([FIXED, old.instructions])
+    assert attempt.submitted == verdict and attempt.input_version == digest([FIXED, legacy])
     assert await platform.change_evidence(mr, {**change, "target": "other"}) == empty
     for invalid in ({"input_version": digest([FIXED, current.instructions])}, {"stop_evidence": ""}, {"stopped": False},
                     {"submitted": {**verdict, "status": "completed"}}, {"submitted": {**verdict, "head": change["head"]}}):
@@ -363,3 +364,58 @@ async def test_retired_or_malformed_plan_cannot_become_an_issue_task(description
     monkeypatch.setattr(platform, "read", read)
     (_, observation), = await platform.read_tasks(ref)
     assert not observation.routed and not observation.board_member and observation.agreement is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
+async def test_script_policy_binds_content_interpreter_and_arguments(tmp_path, relocated_helper):
+    current, pin = relocated_helper
+
+    async def policy(command):
+        platform, _, _ = await configured_platform(tmp_path, "backend", command=command)
+        return platform.instructions
+
+    command = ["python3", "-I", current[1], "--strict"]
+    expected = await policy(command)
+    assert await policy(["python3", "-I", pin["command"][1], "--strict"]) == expected
+    for other in (["python", *command[1:]], [*current, "--strict"], [*command, "extra"]):
+        assert await policy(other) != expected
+    for other in (["python3", "-m", "module"], ["python3", "-c", "pass"], ["other", current[1]]):
+        assert await policy(other) == digest([["Fixed review instructions"], other])
+    (tmp_path / "new/review.py").write_text("changed")
+    assert await policy(command) != expected
+    (tmp_path / "new/review.py").unlink()
+    with pytest.raises(ValueError, match="sha256"):
+        await policy(command)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
+async def test_multiple_legacy_commands_require_every_pin_and_never_approve_current_head(tmp_path, relocated_helper):
+    command, first = relocated_helper
+    other = tmp_path / "other.py"
+    shutil.copyfile(command[1], other)
+    second = {**first, "command": ["python3", str(other)]}
+
+    async def load(pins):
+        platform, _, _ = await configured_platform(tmp_path, "new", command=command, publisher_id=21,
+                                                   previous_result_commands=pins)
+        return platform
+
+    platform = await load([first, second])
+    for pin in (first, second):
+        sha = digest([["Fixed review instructions"], pin["command"]])
+        verdict = dict(protocol=3, status="passed", head=HEAD, base=BASE, policy_sha=sha)
+        attempt = Attempt(id="a", owner="o", generation=1, role="review", host="local", backend="old",
+                          input_version=digest([FIXED, sha]), review_inputs=FIXED, stopped=True,
+                          stop_evidence="confirmed stop", submitted=verdict)
+        assert platform.stopped_review_result(attempt, FIXED, current_head=HEAD) is None
+        assert platform.stopped_review_result(attempt, FIXED, current_head="c" * 40) == verdict
+        attempt.submitted["status"] = "changes_requested"
+        assert platform.stopped_review_result(attempt, FIXED, status="changes_requested")
+    for malformed in (first, None, [first, None], [first, {**second, "sha256": "0" * 64}]):
+        with pytest.raises(ValueError, match="previous_result_command"):
+            await load(malformed)
+    other.write_text("changed")
+    with pytest.raises(ValueError, match="sha256"):
+        await load([first, second])

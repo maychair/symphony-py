@@ -55,16 +55,18 @@ workspace:
 
 示例启用了托管交付。把项目地址和账号 ID 换成实际值。`tracker.assignee` 指定负责人，`review_lane.reviewer_id` 指定手动指派审查时选择的账号。`delivery_publisher` 和 `review_lane.publisher_id` 填同一个实际发布账号的数字 ID。负责人可以使用同一账号。将 `SYMPHONY_WEBHOOK_SECRET` 设为服务环境变量，并在平台的 webhook 设置中填入同一个密钥。
 
-发布新版本时，若只移动了审查校验脚本，可在 `tracker.provider.review_lane` 中登记旧命令，回读已发布的审查意见和作者回复。保留原 `publisher_id` 和审查指令，按实际路径和独立核实的 64 位小写 SHA-256 填写以下字段。
+Python 审查命令使用绝对脚本路径时，策略摘要绑定脚本内容的 SHA-256、解释器命令、选项、脚本参数和审查指令。移动相同内容的脚本无需更改策略。脚本须在加载时可读，运行期间保持不变。其他命令沿用完整命令摘要。
+
+迁移旧版按路径计算的回执时，可在 `tracker.provider.review_lane` 中登记旧命令，回读已发布的审查意见和作者回复。保留原 `publisher_id` 和审查指令，按实际路径和独立核实的 64 位小写 SHA-256 填写以下字段。
 
 ```yaml
 result_command: [python3, /opt/new/helpers/review.py]
-previous_result_command:
-  command: [python3, /opt/old/helpers/review.py]
-  sha256: "<已核实的脚本 SHA-256>"
+previous_result_commands:
+  - command: [python3, /opt/old/helpers/review.py]
+    sha256: "<已核实的脚本 SHA-256>"
 ```
 
-加载配置时，两个 Python 命令只能在脚本绝对路径上有差异，两个文件都必须与固定摘要一致。服务用当前审查指令和完整旧命令核对原策略及输入版本，仍核对停止凭证、目标分支、发布者、评论原文和必改证据。旧命令不会执行。所有依赖旧反馈的交付收尾后，先移除 `previous_result_command`，再移除旧脚本。
+仍支持单个对象 previous_result_command。加载配置时，所有旧命令与当前命令只能在脚本绝对路径上有差异，每份脚本都必须与固定摘要一致。服务用当前审查指令和完整旧命令核对原策略及输入版本，仍核对停止凭证、目标分支、发布者、评论原文和必改证据。旧命令不会执行。所有依赖旧反馈的交付收尾后，先移除对应的旧命令配置，再移除旧脚本。
 
 只有目标分支相同且 `head` 提交已变化，旧命令对应的通过意见才会作为历史链接写入 `prior_review`。仅 `base` 变化不算。兼容回读不会把旧意见计入当前版本的 `review`，当前提交仍按原规则核对检查和验收。
 

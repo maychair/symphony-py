@@ -68,25 +68,58 @@ def gitlab_publisher(host, slug):
     return str(ids[0])
 
 
-def previous_feedback_policy(review: dict, instructions: list[str]) -> str | None:
-    if "previous_result_command" not in review:
+def python_script(command) -> int | None:
+    if (not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command)
+            or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command[0]).name)):
         return None
-    pin = review["previous_result_command"]
-    if (not isinstance(pin, dict) or set(pin) != {"command", "sha256"}
-            or not re.fullmatch(r"[1-9][0-9]*", str(review.get("publisher_id")))):
-        raise ValueError("previous_result_command requires command, sha256 and a Review publisher")
-    current, previous = review.get("result_command"), pin["command"]
-    for command in (current, previous):
-        if (not isinstance(command, list) or len(command) < 2 or not all(isinstance(arg, str) for arg in command)
-                or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command[0]).name)):
-            raise ValueError("previous_result_command requires a Python script command")
-    if current[0] != previous[0] or current[2:] != previous[2:] or current[1] == previous[1]:
-        raise ValueError("previous_result_command may only change the script path")
-    for script in (Path(current[1]), Path(previous[1])):
-        if (not script.is_absolute() or not script.is_file()
-                or hashlib.sha256(script.read_bytes()).hexdigest() != pin["sha256"]):
+    index = 1
+    while index < len(command):
+        arg = command[index]
+        if arg == "--":
+            return index + 1 if index + 1 < len(command) else None
+        if not arg.startswith("-"):
+            return index
+        if arg in {"-X", "-W", "--check-hash-based-pycs"}:
+            index += 2
+        elif re.fullmatch(r"-[BbEdiIOPqRsSuvx]+|-[XW].+", arg):
+            index += 1
+        else:
+            return None
+    return None
+
+
+def review_policy_inputs(review: dict, instructions: list[str]) -> tuple[list, set[str]]:
+    command = review.get("result_command")
+    pins = review.get("previous_result_commands", [])
+    if not isinstance(pins, list):
+        raise ValueError("previous_result_commands must be a list")
+    if "previous_result_command" in review:
+        pins = [*pins, review["previous_result_command"]]
+    index = python_script(command)
+    if index is None or not Path(command[index]).is_absolute():
+        if pins:
+            raise ValueError("previous_result_command requires an absolute Python script command")
+        return [instructions, command], set()
+    script = Path(command[index])
+    if not script.is_file():
+        raise ValueError("Review result_command script missing, cannot verify sha256")
+    sha = hashlib.sha256(script.read_bytes()).hexdigest()
+    identity = [*command[:index], {"script_sha256": sha}, *command[index + 1:]]
+    history = set()
+    for pin in pins:
+        if (not isinstance(pin, dict) or set(pin) != {"command", "sha256"}
+                or not re.fullmatch(r"[1-9][0-9]*", str(review.get("publisher_id")))):
+            raise ValueError("previous_result_command requires command, sha256 and a Review publisher")
+        previous = pin["command"]
+        if (python_script(previous) != index or previous[:index] != command[:index]
+                or previous[index + 1:] != command[index + 1:] or previous[index] == command[index]):
+            raise ValueError("previous_result_command may only change the script path")
+        old = Path(previous[index])
+        if (pin["sha256"] != sha or not old.is_absolute() or not old.is_file()
+                or hashlib.sha256(old.read_bytes()).hexdigest() != sha):
             raise ValueError("previous_result_command requires both absolute script paths to match sha256")
-    return digest([instructions, previous])
+        history.add(digest([instructions, previous]))
+    return [instructions, identity], history
 
 
 @dataclass
@@ -236,9 +269,9 @@ class Service:
             raise ValueError(f"{name}: webhook secret is missing")
         provider["webhook_secret"] = provider.get("webhook_secret") or review.get("webhook_secret")
         inputs = [Path(f).expanduser().read_text() for f in review.get("instruction_files", [])]
-        policy_inputs = [inputs, review.get("result_command")]
+        policy_inputs, history = review_policy_inputs(review, inputs)
         provider["review_policy_inputs"] = policy_inputs
-        provider["previous_feedback_policy"] = previous_feedback_policy(review, inputs)
+        provider["previous_feedback_policies"] = history
         provider["previous_review_policy"] = digest([*policy_inputs, review.get("model_settings")])
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform

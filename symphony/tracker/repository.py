@@ -210,7 +210,7 @@ class RepositoryPlatform(TaskPlatform):
         self.instructions = instructions
         self._review_policy_inputs = provider.get("review_policy_inputs")
         self._previous_review_policy = provider.get("previous_review_policy")
-        self._previous_feedback_policy = provider.get("previous_feedback_policy")
+        self._previous_feedback_policies = provider.get("previous_feedback_policies", set())
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
@@ -422,12 +422,12 @@ class RepositoryPlatform(TaskPlatform):
             policies.add(self._previous_review_policy)
         if self._review_policy_inputs is not None:
             policies.add(digest([*self._review_policy_inputs, attempt.backend]))
-        if self._previous_feedback_policy:
+        if self._previous_feedback_policies:
             prior_pass = (status == "passed" and fixed.get("target") and fixed["head"] != current_head
                           and all(isinstance(head, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head)
                                   for head in (current_head, fixed["head"])))
             if status == "changes_requested" or prior_pass:
-                policies.add(self._previous_feedback_policy)
+                policies.update(self._previous_feedback_policies)
         if policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
             return result
         return None
