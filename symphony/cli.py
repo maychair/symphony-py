@@ -40,9 +40,10 @@ def parse_args(argv=None):
     mode.add_argument("--shadow", action="store_true", help="Observe into a separate shadow journal")
     mode.add_argument("--status", nargs="?", const="", metavar="URL",
                       help="Read active task snapshots, or one Issue, PR or MR including completed tasks")
-    mode.add_argument("--decide", choices=("start", "pause", "resume", "reply", "rework", "accept", "cancel", "rereview"),
+    mode.add_argument("--decide", choices=("start", "pause", "resume", "budget", "reply", "rework", "accept", "cancel", "rereview"),
                       help='Preview a repository decision. JSON stdin: {} for start, pause, accept, rereview; '
-                           'resume {"restrictions":["..."]}, reply {"body":"..."}, '
+                           'resume {"restrictions":["..."]}, budget {"add_ms":3600000} (positive integer), '
+                           'reply {"body":"..."}, '
                            'rework {"criteria":["..."],"reason":"..."}, cancel {"reason":"..."}')
     parser.add_argument("--apply", metavar="FINGERPRINT", help="Publish a previewed, explicitly authorized decision")
     parser.add_argument("--drain-file", type=Path, help="While this file exists, accept input and suspend new claims")

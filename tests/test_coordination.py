@@ -125,6 +125,44 @@ async def test_session_decision_uses_live_owner_and_contract_and_never_merges(pr
 
 
 @pytest.mark.asyncio
+async def test_budget_addition_requires_a_current_owner_preview_and_applies_once(project):
+    p, issue, _, notes = project
+    service = SimpleNamespace(repositories=[SimpleNamespace(platform=p)])
+    url = p.url(issue)
+    start = await decide(service, [], url, "start", {}, None)
+    await decide(service, [], url, "start", {}, start["fingerprint"])
+    ref = TaskRef(source=issue)
+    initial = Task(ref=ref, started=True, used_ms=p.policy.budget_ms)
+    task = advance(initial, observation_event(ref, await p.read(issue), None, "read"), p.policy).after
+    assert "budget" in task.restrictions
+
+    args = parse_args(["--issue", url, "--decide", "budget"])
+    request = service, [task], args.issue, args.decide
+    for invalid in [{}, {"add_ms": 10, "deadline": 20}, *({"add_ms": x} for x in [0, -1, True, 1.5, "1", None])]:
+        with pytest.raises(ValueError, match="add_ms"):
+            await decide(*request, invalid, None)
+    data = {"add_ms": 3_600_000}
+    preview = await decide(*request, data, None)
+    assert preview["contract"] == task.agreement.ref and preview["data"] == data
+    with pytest.raises(ValueError, match="Stale"):
+        await decide(*request, {"add_ms": 1}, preview["fingerprint"])
+    p.api.current_user = AsyncMock(return_value="23")
+    with pytest.raises(ValueError, match="owner"):
+        await decide(*request, data, preview["fingerprint"])
+    p.api.current_user.return_value = "42"
+    assert len(notes) == 1
+    result = await decide(*request, data, preview["fingerprint"])
+    observed = await p.read(issue)
+    updated = advance(task, observation_event(ref, observed, task.observation, "budget"), p.policy).after
+    assert result["recorded"] in updated.consumed
+    assert updated.budget_ms == task.budget_ms + data["add_ms"]
+    assert "budget" not in updated.restrictions and updated.phase == Phase.READY
+    with pytest.raises(ValueError, match="Stale"):
+        await decide(*request, data, preview["fingerprint"])
+    assert len(notes) == 2
+
+
+@pytest.mark.asyncio
 async def test_cutover_does_not_publish_proposals_for_old_labels(project):
     p, issue, obj, notes = project
     obj["labels"] = ["symphony:todo"]

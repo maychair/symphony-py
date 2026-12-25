@@ -29,6 +29,9 @@ class CodexNative(CommandSession):
     def __init__(self, config, cwd, env, *, model, effort):
         super().__init__(config["command"], cwd, env, model=model, effort=effort)
         self.timeout = config.get("read_timeout_ms", 30000) / 1000
+        self.interrupt_retries = config.get("interrupt_retries", 2)
+        if type(self.interrupt_retries) is not int or self.interrupt_retries < 0:
+            raise ValueError("interrupt_retries must be a nonnegative integer")
         self.config = config
         self.reader = None
         self.pending = {}
@@ -172,14 +175,27 @@ class CodexNative(CommandSession):
             goal = (await self.rpc("thread/goal/get", {"threadId": self.thread})).get("goal")
             if goal and goal["status"] == "active":
                 await self.rpc("thread/goal/set", {"threadId": self.thread, "status": "paused", "origin": "automatic"})
+        retries = self.interrupt_retries
+        interrupted = None
         async with asyncio.timeout(20):
             while True:
                 thread = await self.inspect()
-                active = [t for t in thread.get("turns", []) if t["status"] == "inProgress"]
-                if not active and await self.idle():
+                # Earlier turns can still look in progress after a goal starts another turn.
+                turns = thread.get("turns", [])
+                turn = turns[-1]["id"] if turns and turns[-1]["status"] == "inProgress" else None
+                if not turn and await self.idle():
                     break
-                for turn in active:
-                    await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": turn["id"]})
+                if turn and turn != interrupted and (thread.get("status") or {}).get("type") == "active":
+                    try:
+                        await self.rpc("turn/interrupt", {"threadId": self.thread, "turnId": turn})
+                    except ProtocolError as exc:
+                        message = str(exc)
+                        if not (retries and message.startswith("turn/interrupt: expected active turn id ")
+                                and "but found" in message):
+                            raise
+                        retries -= 1
+                    else:
+                        interrupted = turn
                 await asyncio.sleep(0.15)
         # Until the App Server exits, it can still hold the session's writer even
         # when thread/read reports idle.

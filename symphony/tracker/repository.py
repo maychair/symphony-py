@@ -209,6 +209,7 @@ class RepositoryPlatform(TaskPlatform):
         self.instructions = instructions
         self._review_policy_inputs = provider.get("review_policy_inputs")
         self._previous_review_policy = provider.get("previous_review_policy")
+        self._previous_feedback_policy = provider.get("previous_feedback_policy")
         self.secret = provider.get("webhook_secret") or ""
         self.refresh = asyncio.Event()
         self.issue_labels = provider.get("routing_labels", ["symphony:ready"])
@@ -372,7 +373,7 @@ class RepositoryPlatform(TaskPlatform):
         return self.included(ref) and (self.policy.issue_enabled if ref.kind == "issue"
                                       else self.policy.review_enabled)
 
-    def stopped_review_result(self, attempt, fixed, *, status="passed"):
+    def stopped_review_result(self, attempt, fixed, *, status="passed", current_head=None):
         if not (attempt and attempt.stopped and attempt.role == "review" and attempt.stop_evidence
                 and attempt.review_inputs == fixed and attempt.submitted):
             return None
@@ -388,6 +389,12 @@ class RepositoryPlatform(TaskPlatform):
             policies.add(self._previous_review_policy)
         if self._review_policy_inputs is not None:
             policies.add(digest([*self._review_policy_inputs, attempt.backend]))
+        if self._previous_feedback_policy:
+            prior_pass = (status == "passed" and fixed.get("target") and fixed["head"] != current_head
+                          and all(isinstance(head, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", head)
+                                  for head in (current_head, fixed["head"])))
+            if status == "changes_requested" or prior_pass:
+                policies.add(self._previous_feedback_policy)
         if policy_sha in policies and attempt.input_version == digest([fixed, policy_sha]):
             return result
         return None
@@ -403,7 +410,7 @@ class RepositoryPlatform(TaskPlatform):
         if not attempt or not attempt.review_inputs or attempt.review_inputs.get("target") != fixed["target"]:
             return proof
         prior = attempt.review_inputs
-        passed = self.stopped_review_result(attempt, prior)
+        passed = self.stopped_review_result(attempt, prior, current_head=fixed["head"])
         if not archived and not self.policy.publish_results:
             if passed and prior == fixed:
                 proof["review"] = [attempt.stop_evidence]

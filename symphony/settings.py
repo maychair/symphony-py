@@ -68,6 +68,27 @@ def gitlab_publisher(host, slug):
     return str(ids[0])
 
 
+def previous_feedback_policy(review: dict, instructions: list[str]) -> str | None:
+    if "previous_result_command" not in review:
+        return None
+    pin = review["previous_result_command"]
+    if (not isinstance(pin, dict) or set(pin) != {"command", "sha256"}
+            or not re.fullmatch(r"[1-9][0-9]*", str(review.get("publisher_id")))):
+        raise ValueError("previous_result_command requires command, sha256 and a Review publisher")
+    current, previous = review.get("result_command"), pin["command"]
+    for command in (current, previous):
+        if (not isinstance(command, list) or len(command) < 2 or not all(isinstance(arg, str) for arg in command)
+                or not re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command[0]).name)):
+            raise ValueError("previous_result_command requires a Python script command")
+    if current[0] != previous[0] or current[2:] != previous[2:] or current[1] == previous[1]:
+        raise ValueError("previous_result_command may only change the script path")
+    for script in (Path(current[1]), Path(previous[1])):
+        if (not script.is_absolute() or not script.is_file()
+                or hashlib.sha256(script.read_bytes()).hexdigest() != pin["sha256"]):
+            raise ValueError("previous_result_command requires both absolute script paths to match sha256")
+    return digest([instructions, previous])
+
+
 @dataclass
 class Repository:
     name: str
@@ -217,6 +238,7 @@ class Service:
         inputs = [Path(f).expanduser().read_text() for f in review.get("instruction_files", [])]
         policy_inputs = [inputs, review.get("result_command")]
         provider["review_policy_inputs"] = policy_inputs
+        provider["previous_feedback_policy"] = previous_feedback_policy(review, inputs)
         provider["previous_review_policy"] = digest([*policy_inputs, review.get("model_settings")])
         instructions = "\n\n".join(inputs)
         cls = GitLabPlatform if lab else GitHubPlatform

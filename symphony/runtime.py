@@ -137,9 +137,11 @@ class Runtime:
             if not task.observation or self.health[task.ref.source.platform_id].get("identity"):
                 continue
             if task.charging or task.deadline_ms or (task.agreement and task.agreement.deadline):
-                self.internal(TaskEvent(task=task.ref, at=at, kind=EventKind.CLOCK, id=f"clock:{at}"))
-                self.reduce()
-                task = self.journal.get(task.ref)
+                tick = TaskEvent(task=task.ref, at=at, kind=EventKind.CLOCK, id=f"clock:{at}")
+                if not self.journal.checkpoint_clock(task, tick, self._reduce, self._callbacks):
+                    self.internal(tick)
+                    self.reduce()
+                    task = self.journal.get(task.ref)
             scope = task.ref.source.platform_id
             if (task.phase == Phase.READY and task.stopped and not self.shadow and not self.draining
                     and self.capacity[scope] > 0 and scope not in self.admissions

@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import shutil
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -29,13 +31,13 @@ def isolated_gitlab_cli(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(test_home))
 
 
-async def configured_platform(tmp_path, backend, *, command=None, publish=True, rules="Fixed review instructions"):
+async def configured_platform(tmp_path, backend, *, command=None, publish=True, rules="Fixed review instructions", **options):
     rules_file = tmp_path / "review-rules"
     rules_file.write_text(rules)
     service = object.__new__(Service)
     service.binding = SimpleNamespace(identity=backend, adapter=SimpleNamespace(validate=lambda *_: None))
     lane = {"enabled": True, "reviewer_id": 21, "publish_results": publish, "instruction_files": [str(rules_file)],
-            "result_command": command, "model_settings": {"effort": "low"}}
+            "result_command": command, "model_settings": {"effort": "low"}, **options}
     raw = {"tracker": {"kind": "gitlab", "assignee": 22, "provider": {
         "project_path": "team/project", "repository_id": 1, "api_url": "https://gitlab.test",
         "delivery_publisher": 22, "task_workflow": True, "review_lane": lane, "delivery_checks": {"tests": 25},
@@ -68,6 +70,110 @@ async def test_review_policy_is_independent_of_execution_and_reads_verifiable_ol
         assert platform.stopped_review_result(attempt.model_copy(update={"stop_evidence": ""}), FIXED) is None
         bad = {"status": "failed", "result": verdict}
         assert platform.stopped_review_result(attempt.model_copy(update={"submitted": bad}), FIXED) is None
+
+
+@pytest.fixture
+def relocated_helper(tmp_path):
+    source = b"print('review')\n"
+    for name in ("old", "new"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "review.py").write_bytes(source)
+    old = ["python3", str(tmp_path / "old/review.py")]
+    current = ["python3", str(tmp_path / "new/review.py")]
+    return current, {"command": old, "sha256": hashlib.sha256(source).hexdigest()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
+@pytest.mark.parametrize("status", ["changes_requested", "passed"])
+async def test_relocated_validator_recovers_only_published_history(tmp_path, relocated_helper, status):
+    command, pin = relocated_helper
+    old, _, _ = await configured_platform(tmp_path, "old", command=pin["command"])
+    current, _, _ = await configured_platform(tmp_path, "new", command=command)
+    options = dict(command=command, publisher_id=21, previous_result_command=pin)
+    platform, _, _ = await configured_platform(tmp_path, "new", **options)
+    changed, _, _ = await configured_platform(tmp_path, "new", **options, rules="New policy")
+    assert old.instructions != current.instructions == platform.instructions
+    mr = platform.source("mr", 7)
+    url = platform.url(mr)
+    body = status + "\n\n" + platform.review_marker(platform.review_work(mr))
+    finding = dict(required=True, location="x:1", evidence="trace", impact="broken")
+    verdict = dict(protocol=3, status=status, head=HEAD, base=BASE, policy_sha=old.instructions,
+                   body=body, url=url + "#note_3", findings=[finding] if status == "changes_requested" else [])
+    attempt = Attempt(id="a", owner="o", generation=1, role="review", host="local", backend="old",
+                      input_version=digest([FIXED, old.instructions]), review_inputs=FIXED, stopped=True,
+                      stop_evidence="confirmed stop", submitted=verdict)
+    submitted = {**verdict, "policy_sha": current.instructions}
+    existing = attempt.model_copy(update={"input_version": digest([FIXED, current.instructions]),
+                                          "submitted": submitted})
+    assert platform.stopped_review_result(existing, FIXED, status=status) == submitted
+    notes = [
+        dict(id=3, author={"id": 21}, body=body, created_at=TIME + "01Z", url=verdict["url"]),
+        dict(id=4, author={"id": 22}, body="Other", created_at=TIME + "02Z", url=url + "#note_4"),
+        dict(id=5, author={"id": 20}, body="Fixed", created_at=TIME + "03Z", url=url + "#note_5"),
+    ]
+    review = SimpleNamespace(attempt=attempt)
+    for repo in (old, current, changed, platform):
+        repo.native_checks = AsyncMock(return_value=([], []))
+        repo.notes = AsyncMock(return_value=notes)
+        repo.previous = lambda ref: review
+    change = {**FIXED, "head": "c" * 40, "author": "20"}
+    empty = dict(head=change["head"], checks=[], review=[])
+    assert await current.change_evidence(mr, change) == empty
+    assert await changed.change_evidence(mr, change) == empty
+    if status == "passed":
+        expected = {**empty, "prior_review": verdict["url"]}
+        assert platform.stopped_review_result(attempt, FIXED) is None
+        for revision in (FIXED, {**FIXED, "base": "d" * 40}, {**FIXED, "head": ""}, {**FIXED, "head": "unknown"}):
+            assert await platform.change_evidence(mr, revision) == {**empty, "head": revision["head"]}
+        review.attempt = existing
+        assert await platform.change_evidence(mr, FIXED) == {**empty, "head": HEAD, "review": [verdict["url"]]}
+        review.attempt = attempt
+    else:
+        expected = {**empty, "feedback": {"head": HEAD, "url": verdict["url"]}, "responses": [url + "#note_5"]}
+        review.attempt = attempt.model_copy(update={"submitted": {**verdict, "findings": []}})
+        assert await platform.change_evidence(mr, change) == empty
+        review.attempt = attempt
+    assert await old.change_evidence(mr, change) == expected
+    assert await platform.change_evidence(mr, change) == expected
+    assert await platform.change_evidence(platform.source("mr", 8), change) == empty
+    assert attempt.submitted == verdict and attempt.input_version == digest([FIXED, old.instructions])
+    assert await platform.change_evidence(mr, {**change, "target": "other"}) == empty
+    for invalid in ({"input_version": digest([FIXED, current.instructions])}, {"stop_evidence": ""}, {"stopped": False},
+                    {"submitted": {**verdict, "status": "completed"}}, {"submitted": {**verdict, "head": change["head"]}}):
+        review.attempt = attempt.model_copy(update=invalid)
+        assert await platform.change_evidence(mr, change) == empty
+    review.attempt = attempt
+    for invalid in ({"author": {"id": 22}}, {"body": "edited\n\n" + platform.review_marker(platform.review_work(mr))},
+                    {"url": url + "#note_6"}):
+        platform.notes.return_value = [{**notes[0], **invalid}, *notes[1:]]
+        assert await platform.change_evidence(mr, change) == empty
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
+@pytest.mark.parametrize("modified", ["old", "new", "both"])
+async def test_relocated_validator_checks_both_files_against_the_pin(tmp_path, relocated_helper, modified):
+    current, pin = relocated_helper
+    for name in ("old", "new"):
+        if modified in (name, "both"):
+            (tmp_path / name / "review.py").write_bytes(b"print('modified')\n")
+    with pytest.raises(ValueError, match="sha256"):
+        await configured_platform(tmp_path, "new", command=current, publisher_id=21, previous_result_command=pin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("isolated_gitlab_cli")
+async def test_relocated_validator_rejects_other_command_changes(tmp_path, relocated_helper):
+    current, pin = relocated_helper
+    old = pin["command"]
+    for command in (["python", old[1]], [*old, "--other"], ["python3", "old/review.py"],
+                    ["python3", str(tmp_path / "missing.py")], current, "python3", []):
+        with pytest.raises(ValueError, match="previous_result_command"):
+            await configured_platform(tmp_path, "new", command=current, publisher_id=21,
+                                      previous_result_command={**pin, "command": command})
+    with pytest.raises(ValueError, match="publisher"):
+        await configured_platform(tmp_path, "new", command=current, previous_result_command=pin)
 
 
 @pytest.mark.asyncio

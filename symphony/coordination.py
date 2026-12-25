@@ -96,6 +96,9 @@ def _decision(action, data, platform, obs, task, *, retry_release=False):
             allowed.add("incident")
         if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k in allowed for k in keys):
             raise ValueError("Name the current restrictions to release")
+    elif action == "budget":
+        if set(data) != {"add_ms"} or type(data["add_ms"]) is not int or data["add_ms"] <= 0:
+            raise ValueError("Budget requires only add_ms as a positive integer")
     elif action == "rework" and set(data) == {"criteria", "reason"}:
         criteria = data["criteria"]
         if (contract.acceptor != obs.assignees[0] or not isinstance(criteria, list) or not criteria

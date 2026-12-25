@@ -204,7 +204,8 @@ async def test_codex_reconnect_does_not_duplicate_desktop_turn(tmp_path, monkeyp
     client = SimpleNamespace(rpc=AsyncMock())
     old = dict(id="turn", status="interrupted", items=[dict(type="userMessage",clientId="symphony:x")])
     done = dict(old, status="completed", items=old["items"]+[dict(type="agentMessage", text="delivered")])
-    client.rpc.side_effect = [{"thread":{"id":"t","cwd":str(tmp_path)}},{"data":[]},{"data":[old]},{"data":[done]}]
+    identity = {"thread":{"id":"t","cwd":str(tmp_path)}}
+    client.rpc.side_effect = [identity, {"data":[]}, {"data":[old]}, identity, {"data":[]}, {"data":[done]}]
     monkeypatch.setattr(asyncio,"sleep",AsyncMock())
     assert await deliver(client, "t", [{"id":"x"}],tmp_path,"notify") == {"x":"turn"}
     assert all(c.args[0] != "thread/queue/add" for c in client.rpc.call_args_list)

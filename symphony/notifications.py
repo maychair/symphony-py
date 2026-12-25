@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, StrictInt, StrictStr
@@ -17,29 +19,47 @@ from symphony.process import child_deadline
 log = get_logger(__name__)
 
 
+class ChannelBusy(Exception):
+    """The destination is occupied. Only unsubmitted events need another attempt."""
+
+    def __init__(self, receipts: dict[str, str] | None = None):
+        self.receipts = receipts or {}
+        super().__init__("Notification destination is busy")
+
+
 class Channel(Record):
     command: list[StrictStr] = Field(min_length=1)
     work: list[Literal["decision", "blocked", "failure", "acceptance", "completed"]] = []
     review: list[Literal["evidence", "failure", "completed"]] = []
     service: list[Literal["failure"]] = []
     retries: StrictInt = Field(default=3, ge=0)
+    busy_retries: StrictInt = Field(default=180, ge=0)
     timeout_seconds: StrictInt = Field(default=230, gt=0)
 
     def accepts(self, item: dict) -> bool:
         return item["event"] in {"work": self.work, "review": self.review, "service": self.service}[item["kind"]]
 
-    async def send(self, items: list[dict]) -> dict[str, str]:
+    async def send(self, items: list[dict], *, state_dir: Path | None = None, channel: str = "") -> dict[str, str]:
+        env = None if state_dir is None else dict(
+            os.environ, SYMPHONY_NOTIFICATION_STATE_DIR=str(state_dir), SYMPHONY_NOTIFICATION_CHANNEL=channel)
         child = await asyncio.create_subprocess_exec(
-            *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            *self.command, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
         async with child_deadline(child, self.timeout_seconds):
             stdout, _ = await child.communicate(json.dumps(items, ensure_ascii=False).encode())
         if child.returncode:
             raise RuntimeError(f"Channel exited with status {child.returncode}")
         result = json.loads(stdout)
-        if not isinstance(result, dict) or any(not isinstance(result.get(e["id"]), str)
-                                               or not result[e["id"]].strip() for e in items):
+        busy = state_dir is not None and isinstance(result, dict) and result.get("busy") is True
+        if busy:
+            result = result.get("receipts", {})
+        if not isinstance(result, dict):
+            raise ValueError("Invalid notification receipts")
+        receipts = {key: value for key, value in result.items() if isinstance(value, str) and value.strip()}
+        if busy:
+            raise ChannelBusy(receipts)
+        if any(e.get("kind") == "service" and e["id"] not in receipts for e in items):
             raise ValueError("Missing notification receipt")
-        return result
+        return receipts
 
 
 def channels(raw: dict) -> dict[str, Channel]:
@@ -168,29 +188,59 @@ class Notifications:
         if call.handler == "@notification":
             self.ready[call.name.removeprefix("notify/")].set()
 
+    def current_or_skip(self, channel: Channel, call: Invocation) -> dict | None:
+        task = self.journal.get(call.transition.after.ref)
+        item = self.resolve(task) if task else None
+        if item and item["id"] == call.target and channel.accepts(item):
+            return item
+        self.journal.skip_call(call, "Notification superseded or disabled")
+        return None
+
     async def dispatch(self, name: str, calls: list[Invocation]) -> None:
         channel = self.routes[name]
-        live = []
+        retries = channel.retries
+        for wait in range(channel.busy_retries + 1):
+            live = [(call, item) for call in calls if (item := self.current_or_skip(channel, call))]
+            if not live:
+                return
+            reason = "Missing notification receipt"
+            try:
+                receipts = await channel.send([item for _, item in live], state_dir=self.journal.path.parent,
+                                              channel=name)
+            except ChannelBusy as busy:
+                receipts = busy.receipts
+                if wait < channel.busy_retries:
+                    confirmed = [call for call, _ in live if call.target in receipts]
+                    if confirmed:
+                        self.record_receipts(name, confirmed, receipts, reason, retries)
+                    calls = [call for call, _ in live if call.target not in receipts]
+                    if not calls:
+                        return
+                    await asyncio.sleep(5)
+                    continue
+                retries, reason = 0, "Notification destination remained busy"
+            except Exception as error:
+                reason, receipts = str(error), {}
+            self.record_receipts(name, [call for call, _ in live], receipts, reason, retries)
+            return
+
+    def record_receipts(self, name: str, calls: list[Invocation], receipts: dict[str, str],
+                        reason: str, retries: int) -> None:
+        delivered = failed = 0
         for call in calls:
-            current = self.journal.get(call.transition.after.ref)
-            item = self.resolve(current) if current else None
-            if not item or item["id"] != call.target or not channel.accepts(item):
-                self.journal.skip_call(call, "Notification superseded or disabled")
-            else:
-                live.append((call, item))
-        if not live:
-            return
-        try:
-            receipts = await channel.send([item for _, item in live])
-        except Exception as error:
-            log.error("notification.failed", channel=name, count=len(live), error=str(error))
-            for call, _ in live:
-                self.journal.defer_call(call, str(error), now_ms() + 30000, uncertain=True,
-                                        retries=channel.retries)
-            return
-        for call, _ in live:
-            self.journal.finish_call(call, Receipt(native_ref=receipts[call.target], version=call.target))
-        log.info("notification.delivered", channel=name, count=len(live))
+            ref = receipts.get(call.target)
+            if ref:
+                self.journal.finish_call(call, Receipt(native_ref=ref, version=call.target))
+                delivered += 1
+            elif self.current_or_skip(self.routes[name], call):
+                # A missing receipt only counts as a failure if this alert is still actionable.
+                self.journal.defer_call(call, reason, now_ms() + 30000, uncertain=True,
+                                        retries=retries)
+                failed += 1
+        if failed:
+            log.error("notification.failed", channel=name, count=failed, error=reason)
+        if delivered:
+            log.info("notification.delivered", channel=name, count=delivered)
 
     async def serve(self, name: str, stop: asyncio.Event) -> None:
         ready = self.ready[name]

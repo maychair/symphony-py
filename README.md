@@ -55,6 +55,19 @@ workspace:
 
 示例启用了托管交付。把项目地址和账号 ID 换成实际值。`tracker.assignee` 指定负责人，`review_lane.reviewer_id` 指定手动指派审查时选择的账号。`delivery_publisher` 和 `review_lane.publisher_id` 填同一个实际发布账号的数字 ID。负责人可以使用同一账号。将 `SYMPHONY_WEBHOOK_SECRET` 设为服务环境变量，并在平台的 webhook 设置中填入同一个密钥。
 
+发布新版本时，若只移动了审查校验脚本，可在 `tracker.provider.review_lane` 中登记旧命令，回读已发布的审查意见和作者回复。保留原 `publisher_id` 和审查指令，按实际路径和独立核实的 64 位小写 SHA-256 填写以下字段。
+
+```yaml
+result_command: [python3, /opt/new/helpers/review.py]
+previous_result_command:
+  command: [python3, /opt/old/helpers/review.py]
+  sha256: "<已核实的脚本 SHA-256>"
+```
+
+加载配置时，两个 Python 命令只能在脚本绝对路径上有差异，两个文件都必须与固定摘要一致。服务用当前审查指令和完整旧命令核对原策略及输入版本，仍核对停止凭证、目标分支、发布者、评论原文和必改证据。旧命令不会执行。所有依赖旧反馈的交付收尾后，先移除 `previous_result_command`，再移除旧脚本。
+
+只有目标分支相同且 `head` 提交已变化，旧命令对应的通过意见才会作为历史链接写入 `prior_review`。仅 `base` 变化不算。兼容回读不会把旧意见计入当前版本的 `review`，当前提交仍按原规则核对检查和验收。
+
 GitHub 核对 PR 当前提交的 check runs 和每个 context 的最新 commit status。至少有一项成功，其他检查须成功、中立或跳过，所有 commit status 都须成功。GitLab 默认核对 MR 固定提交上的原生流水线。使用 GitLab 受保护入口时，未单独配置 `delivery_publisher` 的版本化 Issue 使用本机仓库绑定的发布账号。
 
 GitLab 有独立检查发布流程的仓库，可在 `tracker.provider.delivery_checks` 中按状态名称配置发布者数字 ID。服务按配置的发布者读回固定提交上每项检查的最新状态。
@@ -105,6 +118,7 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 | `start`、`pause`、`accept` | `{}`，分别授权开工、暂停、确认当前清单 |
 | `reply` | `{"body":"已确认的答复"}`，绑定待答问题 |
 | `resume` | `{"restrictions":["限制标识"]}`，外部条件恢复时可释放 `question`。待决策问题用 `reply` |
+| `budget` | `{"add_ms":3600000}`，给当前约定追加一小时执行预算。只接受正整数毫秒数，截止时间不变 |
 | `rework` | `{"criteria":["原验收项"],"reason":"证据与预期"}` |
 | `cancel` | `{"reason":"取消原因"}` |
 | `rereview` | `{}`，对已发布结论的开放 PR/MR 追加一次审查 |
@@ -141,6 +155,7 @@ notifications:
     review: [evidence, failure, completed]
     service: [failure]
     retries: 3
+    busy_retries: 180
     timeout_seconds: 230
 ```
 
@@ -152,7 +167,11 @@ notifications:
 
 `symphony SERVICE.md --test-notification team` 会向选定渠道发送一条测试消息。若由 systemd 管理，可把 `symphony SERVICE.md --notify-service-failure` 配置成使用绝对路径的 `ExecStopPost`。它只在 `SERVICE_RESULT` 指示失败时向订阅服务异常的渠道尝试发送一次，不依赖任务库。主机断电或配置无法加载时无法保证送达。
 
-其他渠道可使用任意可执行命令，参数数组直接启动进程。标准输入是一组 JSON 事件，每批最多八条。事件包含 `id`、`kind`、`event`、`title`、`phase` 及适用的链接、问题或交付证据。命令应按事件 ID 去重，重试时回读原结果，成功后向标准输出写入事件 ID 到非空回执字符串的 JSON 对象。退出失败、超时和缺少回执都会触发有限重试。只向获准接收任务数据的程序派发。Codex 渠道通过原生消息队列向固定会话提交状态，使用最近 32 个回合核实最终正文。
+其他渠道可使用任意可执行命令，参数数组直接启动进程。标准输入是一组 JSON 事件，每批最多八条。事件包含 `id`、`kind`、`event`、`title`、`phase` 及适用的链接、问题或交付证据。命令按事件 ID 去重，重试时回读原结果。标准输出是事件 ID 到非空回执字符串的 JSON 对象。服务分别确认每一项，漏回执时先复核任务，撤下过期项。仍有效但没有回执的项按 `retries` 重试。只向获准接收任务数据的程序派发。
+
+Codex 通知中心正忙时，待决策、阻塞和故障消息在 Symphony 等待。会话空闲后，渠道按当前事件 ID 复核，任务恢复后的旧消息不再提交。已开始的回合由 Codex 处理，渠道从最近 32 个回合核实真实回执。服务异常和测试消息不依赖任务库。
+
+服务为任务通知传入 `SYMPHONY_NOTIFICATION_STATE_DIR` 和 `SYMPHONY_NOTIFICATION_CHANNEL`。独立运行 `symphony-notify-codex` 时可用 `--state-dir` 指定同一状态目录。若渠道确认余下的消息均未提交且接收方正忙，可以返回 `{"busy":true,"receipts":{}}`，在 `receipts` 中保留已送达项。每次忙碌回报后，服务等待 5 秒，重新检查尚未提交的项。忙碌重试由 `busy_retries` 单独限制，默认 180 次，设为 0 时只尝试一次。耗尽后未送达项标为 `blocked`。
 
 ## 配置执行适配器
 

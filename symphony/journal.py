@@ -121,6 +121,25 @@ class Journal:
             return [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
 
     @classmethod
+    def notification_tasks(cls, path: Path, urls: set[str]) -> list[Task]:
+        """Read the current tasks for one in-flight batch, without opening a writer."""
+        with cls._snapshot(path) as db:
+            rows = db.execute(
+                "SELECT body FROM tasks WHERE json_extract(body,'$.observation.url') "
+                "IN (SELECT value FROM json_each(?))", (json.dumps(sorted(urls)),))
+            return [Task.model_validate_json(body) for body, in rows]
+
+    @classmethod
+    def obsolete_notifications(cls, path: Path, channel: str, targets: set[str]) -> set[str]:
+        """Recognize withdrawn siblings of a batch left in a receiver's queue."""
+        prefix = f"notify:{channel}:"
+        with cls._snapshot(path) as db:
+            rows = db.execute(
+                "SELECT id FROM outbox WHERE status='obsolete' AND id IN (SELECT value FROM json_each(?))",
+                (json.dumps([prefix + key for key in targets]),))
+            return {key.removeprefix(prefix) for key, in rows}
+
+    @classmethod
     def status_snapshot(cls, path: Path) -> tuple[list[Task], dict[str, list[dict[str, str]]]]:
         with cls._snapshot(path) as db:
             tasks = [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
@@ -152,6 +171,27 @@ class Journal:
         db.execute("INSERT OR REPLACE INTO tasks(key,platform,phase,active,version,body) VALUES(?,?,?,?,?,?)",
                    (task.ref.key, task.ref.source.platform_id, task.phase, int(not task.stopped), task.version, body))
         db.execute("INSERT INTO history VALUES(?,?,?,?,?)", (task.ref.key, task.version, event_id, at, body))
+
+    def checkpoint_clock(
+        self, before: Task, tick: TaskEvent, decide: Callable[[Task, TaskEvent], Transition | None],
+        match_callbacks: Callable[[Transition], Sequence[Invocation]],
+    ) -> bool:
+        """Keep elapsed time durable between transitions without advancing the task version."""
+        with self.transaction() as db:
+            current = db.execute(
+                "SELECT 1 FROM tasks WHERE key=? AND version=? AND json_extract(body,'$.clock_at')=? "
+                "AND NOT EXISTS (SELECT 1 FROM inbox WHERE consumed=0)",
+                (before.ref.key, before.version, before.clock_at)).fetchone()
+            if not current:
+                return False
+            change = decide(before, tick)
+            if change is None:
+                return True
+            if change.changed != ["used_ms"] or change.review_updates() or match_callbacks(change):
+                return False
+            db.execute("UPDATE tasks SET body=json_set(body,'$.clock_at',?,'$.used_ms',?) WHERE key=?",
+                       (change.after.clock_at, change.after.used_ms, before.ref.key))
+            return True
 
     def callback_for_target(self, ref: TaskRef, target: str, name: str | None = None) -> sqlite3.Row | None:
         rows = self.lookup("SELECT id,status,receipt FROM outbox WHERE task=? AND json_extract(body,'$.target')=? "
