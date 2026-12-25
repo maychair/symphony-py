@@ -108,6 +108,8 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
         return not deferred
     elif d.action == "budget" and type(data.get("add_ms")) is int and data["add_ms"] > 0:
         task.budget_ms += data["add_ms"]
+        if task.used_ms < task.budget_ms:
+            _release(task, "budget")
     elif d.action == "deadline":
         deadline = data.get("deadline")
         if type(deadline) is int and deadline > max(task.deadline_ms or c.deadline or 0, d.at // 1000):
@@ -194,13 +196,26 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
         _clear_incident(task)
     if policy.versioned:
         new = obs.agreement
+        grant = obs.authorization
         if new and new != task.agreement:
             previous = task.agreement
             if previous is None or previous.authorizer == new.authorizer:
-                if (task.intermediate or {}).get("continue_after") == "adapter":
-                    task.intermediate = None
+                amendment = previous and grant and grant.contract == previous.ref
+                if amendment:
+                    for d in sorted(obs.decisions, key=lambda x: (x.at, x.ref)):
+                        if (d.contract == previous.ref and d.actor == previous.authorizer and d.at <= grant.at
+                                and d.execution_control
+                                and d.ref not in task.consumed and _decision(task, d, obs)):
+                            task.consumed.append(d.ref)
+                wait = task.intermediate
+                if wait and wait.get("continue_after") == "adapter":
+                    if amendment and task.owns_adapter_wait():
+                        wait["resume_contract"] = new.ref
+                    else:
+                        task.intermediate = None
                 task.agreement = new
-                task.deadline_ms = new.deadline
+                if previous is None or previous.deadline != new.deadline:
+                    task.deadline_ms = new.deadline
                 task.last_reply = None
                 if previous is None and not task.started and new.budget_ms:
                     task.budget_ms = new.budget_ms
@@ -224,6 +239,9 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                 _hold(task, "external_routing", "decision", f"observed:{at}", at * 1000,
                       "Release external_routing under the current agreement")
         if new and new == task.agreement:
+            routing = task.restrictions.get("external_routing")
+            if task.started and routing and obs.routed and grant and grant.at > routing.at:
+                _release(task, "external_routing")
             known = set(task.consumed)
             for d in sorted(obs.decisions, key=lambda x: (x.at, x.ref)):
                 if d.ref in known:
@@ -292,8 +310,8 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
         return Phase.FINALIZING
     owner_ok = policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))
     _hold(task, "owner", "decision", obs.source.key, at * 1000, when=task.started and not owner_ok)
-    _hold(task, "budget", "budget", "budget", at * 1000, "Execution budget exhausted",
-          when=task.started and task.used_ms >= task.budget_ms)
+    if task.started and task.used_ms >= task.budget_ms and "budget" not in task.restrictions:
+        _hold(task, "budget", "budget", "budget", at * 1000, "Execution budget exhausted")
     deadline = task.deadline_ms or (contract.deadline if contract else None)
     if deadline and at >= deadline:
         _hold(task, "deadline", "decision", contract.ref, deadline * 1000)
@@ -463,8 +481,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                     or not task.stopped or task.phase != Phase.WAITING_CONDITION or task.restrictions
                     or task.question or task.cancelled_ref or task.ref.kind != TaskKind.WORK
                     or not attempt or attempt.id != event.attempt_id or attempt.owner != event.owner
-                    or not task.agreement or wait["contract"] != task.agreement.ref
-                    or not old or not attempt.owns_agreement(task.agreement, old.agreement)):
+                    or not task.agreement or data.get("contract", wait["contract"]) != task.agreement.ref
+                    or not old or old.agreement != task.agreement or not task.owns_adapter_wait()):
                 return None
             task.intermediate = None
             if data.get("error"):

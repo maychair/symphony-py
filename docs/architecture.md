@@ -54,6 +54,8 @@ flowchart LR
 
 [调度命令](../symphony/coordination.py) 从工作流和 Journal 读取状态，向原生 Issue 或 PR/MR 写入已授权的决定并回读。预览指纹用于识别过期输入。调度会话只需读取平台记录和任务快照。授权和验收依据 [ADR-003](../ADRs.md#adr-003) 绑定原生身份、约定与交付版本。
 
+`amend` 用原负责人的 `authorize` 评论绑定新正文和上一份约定。指纹同时覆盖远端当前正文与拟签版本。标准路由沿用 `symphony:todo`，撤回之后只接受时间严格晚于撤回的授权。状态标签由原有回调维护。新约定使旧执行失去提交权，取得停止凭证后才可重新领取。显式续签的适配器等待保留原票据和所属约定，另记续办约定。适配器按原 ID 对账，状态机只接受在新约定下重新取得的回执。无前约绑定的换约沿用失效规则。
+
 [服务配置](../symphony/settings.py) 按平台、站点和仓库路径登记交付目标，将 `finalize_issue` 解析为共用的托管交付策略。[平台实现](../symphony/tracker/forges.py) 读取原生对象、提交、检查、批准和评论，并执行原生操作。[仓库工作流](../symphony/tracker/repository.py) 将这些事实与 Review 停止凭证、发布者和审查版本关联。[状态机](../symphony/lifecycle.py) 决定何时返工、等待验收和收尾。
 
 Work 停止且当前清单等待验证时，[任务快照](../symphony/domain.py) 给出需要审查的 PR/MR 及提交。Journal 在同一事务内提交快照并通知已有的定向读取队列。目标仓库重新读取原生版本，按清单请求或 reviewer 指派激活同一个 Review。审查停止后，队列通知关注它的 Issue 回读。重启后仍能从清单和 Journal 识别待审版本。

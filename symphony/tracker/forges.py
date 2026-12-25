@@ -136,8 +136,7 @@ class GitLabPlatform(RepositoryPlatform):
         return max(created, edited + 1) if created else 0
 
     async def add_note(self, ref, body, discussion):
-        if re.search(r"(?m)^[ \t]*/[A-Za-z]\w*(?:\s|$)", body):
-            raise ValueError("Comment contains a GitLab quick action")
+        self.validate_issue_text(body)
         await self.api.request(self.route(ref) + ("/discussions" if discussion else "/notes"), "POST", {"body": body})
 
     async def set_labels(self, ref, add, remove):

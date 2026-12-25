@@ -304,8 +304,7 @@ class Runtime:
         waiting = [t for t in self.journal.list_tasks()
                    if t.stopped and t.attempt and t.agreement and t.observation
                    and t.phase == Phase.WAITING_CONDITION and t.ref.kind == TaskKind.WORK
-                   and (t.intermediate or {}).get("continue_after") == "adapter"
-                   and t.attempt.owns_agreement(t.agreement, t.observation.agreement)
+                   and t.owns_adapter_wait() and t.agreement == t.observation.agreement
                    and not t.question and not t.cancelled_ref and not t.restrictions
                    and not self.health[t.ref.source.platform_id].get("identity")]
         if not waiting:
@@ -325,7 +324,8 @@ class Runtime:
             if ident in ready:
                 self.internal(TaskEvent(task=task.ref, kind=EventKind.RECEIPT, id=f"condition:{ident}:{task.version}",
                                         at=now_ms(), attempt_id=task.attempt.id, owner=task.attempt.owner,
-                                        data={"action": "condition", "id": ident, "error": ready[ident]}))
+                                        data={"action": "condition", "id": ident, "contract": task.agreement.ref,
+                                              "error": ready[ident]}))
 
     async def _conditions(self):
         while not self.stop.is_set():

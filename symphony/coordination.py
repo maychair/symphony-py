@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import re
 
-from symphony.domain import Phase, Task, TaskKind, TaskRef, digest
+from symphony.domain import Agreement, Phase, Task, TaskKind, TaskRef, digest
 from symphony.settings import Service
 from symphony.tracker.decisions import draft_contract, trailer
-from symphony.tracker.repository import RepositoryPlatform
+from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
 def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, list[dict[str, str]]] | None = None) -> dict:
@@ -58,19 +59,98 @@ def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, 
     return {"configured": routes, "tasks": rows}
 
 
+def _previous_contract(task, obs):
+    prior = obs.source_data.get("previous_contract")
+    return (task and task.agreement) or obs.agreement or (Agreement.model_validate(prior) if prior else None)
+
+
+def _authorization(action, data, platform, obs, task):
+    previous = _previous_contract(task, obs)
+    holds = task.restrictions if task else {}
+    # A never-authorized pending Issue also gets an automatic agreement hold.
+    prior = (previous or obs.routing_removal or task and (
+        task.started or task.last_removal or "external_routing" in holds
+        or "agreement" in holds and task.phase != Phase.PENDING))
+    if action == "start":
+        if data or prior:
+            raise ValueError("Expected {} for a first start. Check prior authorization or use amend")
+        if platform.issue_labels != ["symphony:ready"]:
+            raise ValueError("The standard ready route is required to start")
+    else:
+        if set(data) - {"description", "reason"} or any(
+                not isinstance(value, str) or not value.strip() or "<!--" in value or "\0" in value
+                for value in data.values()):
+            raise ValueError("Amend accepts only a nonempty description and optional plain-text reason")
+        for value in data.values():
+            platform.validate_issue_text(value)
+        if not prior:
+            raise ValueError("Use start for a new Issue")
+        if not platform.policy.versioned or not platform.policy.assignee:
+            raise ValueError("Amend requires a versioned Issue with a configured owner")
+        if previous and previous.authorizer != obs.assignees[0]:
+            raise ValueError("Only the original authorizer can amend the agreement")
+        pending = [holds[k] for k in ("agreement", "external_routing") if k in holds]
+        grant = obs.authorization
+        if (obs.agreement and obs.routed and data.get("description", obs.description) == obs.description
+                and (not pending or grant and all(grant.at > r.at for r in pending))):
+            raise ValueError("The current agreement is already authorized and routed")
+    target_body = data.get("description", obs.description)
+    draft = draft_contract(target_body, obs.source_data["labels"], obs.assignees[0],
+                           finalize=platform.policy.managed_delivery)
+    if not draft:
+        raise ValueError("A valid Issue contract is required")
+    if missing := platform.unavailable_projects(draft["deliverables"], draft.get("dependencies", [])):
+        raise ValueError("Unregistered projects or missing managed Review: " + ", ".join(missing))
+    decision = {"action": "authorize", "data": draft}
+    if previous:
+        decision["contract"] = previous.ref
+    return decision
+
+
+async def _amend_write(request):
+    # Transport failures can lose a successful reply. The caller reads the
+    # source after each write and never retries an ambiguous mutation.
+    try:
+        await request
+    except NativeRequestError as error:
+        if error.identity_failure or error.status is not None and error.status < 500:
+            raise
+    except TimeoutError:
+        pass
+
+
+async def _prepare_amendment(platform, obs, target_body, add_labels):
+    ref = obs.source
+    labels = set(obs.source_data["labels"])
+
+    async def verify(body, expected):
+        current = await platform.object(ref)
+        if (current["description"] != body or current["assignees"] != obs.assignees
+                or not platform.policy.allows_assignee(current["assignees"], current.get("owner_login"))
+                or current["state"] != platform.open_state or set(current["labels"]) != expected):
+            raise ValueError("Issue update not confirmed; inspect the source before retrying")
+
+    # Recheck after potentially slow prerequisite reads. Never roll back by
+    # overwriting a competing edit or retry a write with an unknown outcome.
+    await verify(obs.description, labels)
+    if target_body != obs.description:
+        await _amend_write(platform.update_issue_description(ref, target_body))
+        await verify(target_body, labels)
+    if add_labels:
+        await _amend_write(platform.set_labels(ref, add_labels, set()))
+        await verify(target_body, labels | add_labels)
+    if platform.provider == "github":
+        # Native comments must be newer than the second-resolution edit or
+        # removal, including changes made just before an in-place amendment.
+        await asyncio.sleep(1)
+        await verify(target_body, labels | add_labels)
+
+
 def _decision(action, data, platform, obs, task, *, retry_release=False):
     if not isinstance(data, dict):
         raise ValueError("Decision input must be a JSON object")
-    if action == "start" and not data:
-        if obs.agreement or obs.routing_removal and not obs.routed:
-            raise ValueError("Already authorized or routing withdrawn; check the current Issue")
-        draft = draft_contract(obs.description, obs.source_data["labels"], obs.assignees[0],
-                               finalize=platform.policy.managed_delivery)
-        if not draft or platform.issue_labels != ["symphony:ready"]:
-            raise ValueError("A valid Issue contract and the standard ready route are required")
-        if missing := platform.unavailable_projects(draft["deliverables"], draft.get("dependencies", [])):
-            raise ValueError("Unregistered projects or missing managed Review: " + ", ".join(missing))
-        return {"action": "authorize", "data": draft}
+    if action in {"start", "amend"}:
+        return _authorization(action, data, platform, obs, task)
     contract = obs.agreement
     if not contract or not task or task.agreement != contract or not (obs.routed or retry_release):
         raise ValueError("No current routed agreement in Symphony")
@@ -157,12 +237,27 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
             raise ValueError("An open Issue assigned to the configured owner is required")
         owner = obs.assignees[0]
         decision = _decision(action, data, platform, obs, task, retry_release=retry_release)
-    if action == "start":
+    if action in {"start", "amend"}:
         await platform.check_start(ref, decision["data"], obs.source_data["labels"])
     if await platform.api.current_user() != owner:
         raise ValueError("This command must run as the assigned owner")
     preview = {"issue": url, "owner": owner, "action": action, "data": decision["data"],
                "contract": decision.get("contract"), "manifest": task.manifest_ref if task else ""}
+    if action == "amend":
+        previous = _previous_contract(task, obs)
+        target_body = data.get("description", obs.description)
+        labels = set(obs.source_data["labels"])
+        # Unlike adding ready, adding todo cannot implicitly authorize an Issue
+        # before the owner posts the reviewed contract.
+        routes = set(platform.issue_labels)
+        if routes == {"symphony:ready"} and not routes <= labels:
+            routes = {"symphony:todo"}
+        if routes - labels:
+            await platform.check_start(ref, decision["data"], sorted(labels | routes))
+        preview.update(previous_contract=previous.model_dump() if previous else None,
+                       description_changed=target_body != obs.description,
+                       description_version=digest(obs.description), reason=data.get("reason"),
+                       labels=sorted(labels), add_labels=sorted(routes - labels))
     fingerprint = digest([preview, [d.ref for d in obs.decisions], task.question if task else None,
                           task.incident if task else None, obs.versions, obs.marked_comments, obs.routing_removal.ref if obs.routing_removal else "",
                           {k: r.source for k, r in task.restrictions.items()} if task else {}])
@@ -170,17 +265,26 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
         return {**preview, "fingerprint": fingerprint}
     if apply != fingerprint:
         raise ValueError("Stale decision preview; read the source and preview again")
-    if action == "start" and not obs.routed and not obs.board_member:
-        await platform.set_labels(ref, {"symphony:todo"}, set())
     reason = data.get("reason") or data.get("body") or ""
     message = f"Symphony · {action}" + (f"\n\n{reason}" if reason else "")
     if "<!--" in message:
         raise ValueError("Decision text must be plain Markdown")
-    await platform.add_note(ref, message + "\n\n" + trailer("workflow", decision), False)
+    note = message + "\n\n" + trailer("workflow", decision)
+    if action == "amend":
+        await _prepare_amendment(platform, obs, target_body, set(preview["add_labels"]))
+        await _amend_write(platform.add_note(ref, note, False))
+    else:
+        if action == "start" and not obs.routed and not obs.board_member:
+            await platform.set_labels(ref, {"symphony:todo"}, set())
+        await platform.add_note(ref, note, False)
     current = (await platform.read_tasks(ref))[0][1]
-    if action == "start":
+    if action in {"start", "amend"}:
         if current.routed and current.agreement and current.agreement.authorizer == owner and (
-                current.agreement.source_version == digest([decision["data"], None])):
+                current.agreement.source_version == digest([decision["data"], None])
+                and current.native_state == platform.open_state and current.assignees == [owner]
+                and current.description == data.get("description", obs.description)
+                and current.authorization and current.authorization.contract == (preview["contract"] or "")
+                and current.authorization not in obs.decisions):
             return {**preview, "recorded": current.agreement.ref}
     elif current.agreement == obs.agreement:
         for row in current.decisions:

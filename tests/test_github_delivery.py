@@ -50,7 +50,11 @@ async def github(tmp_path):
                              html_url=f"{url}#issuecomment-{ident}"))
         elif route == "/issues/8":
             if method == "PATCH":
-                obj.update(**data, closed_by=owner, closed_at="2026-12-01T00:05:00Z")
+                obj.update(data)
+                if data.get("state") == "closed":
+                    obj.update(closed_by=owner, closed_at="2026-12-01T00:05:00Z")
+                else:
+                    assert set(data) == {"body"}
             return obj
         else:
             assert route == "/pulls/9" and method == "GET"
@@ -76,6 +80,27 @@ async def github(tmp_path):
     main.api = lib.api = SimpleNamespace(current_user=AsyncMock(return_value="42"), request=request, pages=pages,
                                          github_query=metadata)
     return service, main, lib, issue, pr, obj, change, comments
+
+
+@pytest.mark.asyncio
+async def test_github_amend_updates_only_issue_body_and_renews_the_note_route(github):
+    service, main, _, issue, _, obj, _, comments = github
+    url = main.url(issue)
+    start = await decide(service, [], url, "start", {}, None)
+    await decide(service, [], url, "start", {}, start["fingerprint"])
+    runtime = service.make_runtime()
+    await runtime.accept(main, await main.read_events(issue, "start"), None)
+    runtime.reduce()
+    task = runtime.journal.get(TaskRef(source=issue))
+    obj["labels"] = [{"name": "symphony:blocked"}]
+    data = {"description": obj["body"] + "\n- [ ] Verify"}
+    preview = await decide(service, [task], url, "amend", data, None)
+    assert preview["add_labels"] == ["symphony:todo"] and len(comments["/issues/8/comments"]) == 1
+    result = await decide(service, [task], url, "amend", data, preview["fingerprint"])
+    current = await main.read(issue)
+    assert current.routed and current.agreement.ref == result["recorded"] != task.agreement.ref
+    assert current.agreement.criteria == ["Build", "Verify"] and current.description == data["description"]
+    assert obj["state"] == "open" and not current.closed_at and len(comments["/issues/8/comments"]) == 2
 
 
 @pytest.mark.asyncio

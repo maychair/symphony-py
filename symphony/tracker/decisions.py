@@ -222,13 +222,27 @@ def _current_authorization(data, issue_version, types, baseline, owner, ref, bin
         return None
 
 
+def _prior_contract(decisions, owner, since):
+    # A body can change before the scheduler's first observation. A verified
+    # earlier owner note proves history, never consent to the current body.
+    for d in sorted(decisions, key=lambda d: (d.at, d.ref), reverse=True):
+        if d.action != "authorize" or d.actor != owner or d.at < since or not d.ref.startswith("note:"):
+            continue
+        version, kind = d.data.get("issue_version"), d.data.get("type")
+        if not isinstance(version, str) or not re.fullmatch("[0-9a-f]{64}", version) or not isinstance(kind, str):
+            continue
+        if previous := _current_authorization(d.data, version, {kind}, None, owner, d.ref):
+            return previous
+    return None
+
+
 def issue_decisions(body: str, labels: list[str], history: list[dict], notes: list[dict],
                     owner: str, delegation: dict, repo: str, number: int, question: dict | None = None,
                     pins: dict | None = None, owner_login: str | None = None,
                     retained_agreement: str = "", publisher: str = "", *, ready_body_since: int = 0,
                     implicit_ready_since: int | None = 0, finalize: bool = False,
                     closed_at: int = 0, historical_agreement: Agreement | None = None,
-                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None]:
+                    ) -> tuple[Agreement | None, list[Decision], Decision | None, dict, dict | None, Agreement | None]:
     baseline = checked_contract(body)
     draft = baseline or draft_contract(body, labels, owner, finalize=finalize)
     types = {s[5:] for s in TYPE_LABELS.intersection(labels)}
@@ -355,6 +369,7 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                 decisions.append(Decision(action="authorize", actor=owner, ref=ref, at=at,
                                           data={**draft, "_binding": "issue-body"}))
     agreement = None
+    grant = None
     authorized_at = 0
     for d in sorted(decisions, key=lambda d: (d.at, d.ref)):
         if d.actor != owner or d.action != "authorize":
@@ -371,11 +386,18 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
         candidate = _current_authorization(data, issue_version, types, baseline, owner, d.ref, d.data.get("_binding"))
         if candidate is None or (closed_at and historical_agreement and candidate != historical_agreement) or (
                 agreement and agreement.source_version == candidate.source_version
-                                 and d.ref != retained_agreement):
+                and d.ref != retained_agreement and d.contract != agreement.ref):
             continue
         agreement = candidate
+        grant = d
         authorized_at = d.at
-    relevant = [d for d in decisions if d.action != "authorize" and d.at >= authorized_at]
+    # Keep the actual grant, including its native timestamp and predecessor. A
+    # later observation of an old grant is not a new authorization.
+    # The owner may have paused or extended the task between two polls. Keep
+    # these decisions bound to their original contract for the handover.
+    predecessor = grant.contract if grant else ""
+    relevant = [d for d in decisions if d is grant or (d.action != "authorize" and d.at >= authorized_at)
+                or (predecessor and d.contract == predecessor and d.actor == owner and d.execution_control)]
     if closed_at:
         relevant = [d for d in relevant if d.action not in {"accept", "manifest", "rework", "cancel"} or d.at <= closed_at]
     if agreement:
@@ -392,18 +414,23 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     candidate, payload = bound
                     relevant.append(label.model_copy(update={"contract": agreement.ref,
                                         "data": {**payload["data"], "_binding": note_ref(candidate)}}))
+        previous_at = next((d.at for d in decisions if d.ref == predecessor and d.action == "authorize"
+                            and d.actor == owner), 0)
         for note in prose:
             actor = verified_actor(note, {}, {}, repo, number, owner)
             at = timestamp_us(note.get("created_at"))
-            if actor != owner or at < authorized_at or not at or note.get("created_at") != note.get("updated_at"):
+            if actor != owner or not at or note.get("created_at") != note.get("updated_at"):
                 continue
+            if at < authorized_at and (not previous_at or at < previous_at):
+                continue
+            binding = predecessor if at < authorized_at else agreement.ref
             text, ref = note["body"].strip(), note_ref(note)
             if PAUSE.fullmatch(text):
-                relevant.append(Decision(ref=ref, action="pause", actor=actor, at=at, contract=agreement.ref))
+                relevant.append(Decision(ref=ref, action="pause", actor=actor, at=at, contract=binding))
             elif RESUME.fullmatch(text):
-                relevant.append(Decision(ref=ref, action="resume", actor=actor, at=at, contract=agreement.ref,
+                relevant.append(Decision(ref=ref, action="resume", actor=actor, at=at, contract=binding,
                                          data={"release_earlier_pauses": True}))
-            else:
+            elif at >= authorized_at:
                 follows = (question and question.get("notice_ref")
                            and (at, note["id"]) > (question["at"], question.get("native_id", 0)))
                 if follows:
@@ -422,4 +449,6 @@ def issue_decisions(body: str, labels: list[str], history: list[dict], notes: li
                     proposal["scope_since"] = scope_since
                 if latest:
                     proposal["replaces"] = [note_ref(note) for note, _ in latest]
-    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed, proposal
+    prior = None if agreement or retained_agreement or closed_at else _prior_contract(
+        decisions, owner, (implicit_ready_since or 0) if finalize else 0)
+    return agreement, sorted(relevant, key=lambda d: (d.at, d.ref)), removal, signed, proposal, prior

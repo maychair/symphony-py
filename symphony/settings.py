@@ -40,7 +40,7 @@ def build_info():
             "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
                              "delegated_authority": 1, "coordination": 1, "issue_checkout": 1,
-                             "adapter_wait": 1}}
+                             "adapter_wait": 1, "contract_amend": 1}}
 
 
 def expand(value, env):

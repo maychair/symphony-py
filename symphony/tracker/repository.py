@@ -295,6 +295,17 @@ class RepositoryPlatform(TaskPlatform):
     @abstractmethod
     async def set_labels(self, ref: SourceRef, add: set[str], remove: set[str]) -> None: ...
 
+    def validate_issue_text(self, body: str) -> None:
+        if self.provider == "gitlab" and any(
+                re.match(r"/[A-Za-z]\w*(?:\s|$)", line.lstrip()) for line in body.splitlines()):
+            raise ValueError("Issue text contains a GitLab quick action")
+
+    async def update_issue_description(self, ref: SourceRef, body: str) -> None:
+        if ref.kind != "issue":
+            raise ValueError("Only an Issue description may be updated")
+        self.validate_issue_text(body)
+        await self.api.request(self.route(ref), self.issue_update_method, {self.issue_body_field: body})
+
     def route(self, ref: SourceRef, *, issue=False) -> str:
         self.check_scope(ref)
         self.source(ref.kind, ref.key)
@@ -642,7 +653,7 @@ class RepositoryPlatform(TaskPlatform):
                            for label in history):
             ready_body_since = await self.issue_body_since(ref, obj, notes)
         owner_matches = self.policy.allows_assignee(obj["assignees"], obj.get("owner_login"))
-        agreement, decisions, removal, signed, proposal = issue_decisions(
+        agreement, decisions, removal, signed, proposal, prior = issue_decisions(
             common["description"], labels, history, notes, owner, self.delegation,
             self.host + "/" + self.slug, int(ref.key), question, signed_pins, obj.get("owner_login"),
             historical_agreement.ref if historical_agreement else retained_agreement,
@@ -651,6 +662,8 @@ class RepositoryPlatform(TaskPlatform):
             closed_at=timestamp_us(obj.get("closed_at")), historical_agreement=historical_agreement)
         facts = {"labels": sorted(labels), "signed": signed, "watches": [], "publisher": publisher,
                  "owner_login": obj.get("owner_login")}
+        if prior:
+            facts["previous_contract"] = prior.model_dump()
         if agreement:
             progress = [d for d in decisions if d.action == "progress" and d.contract == agreement.ref
                         and d.actor in {owner, self.delivery_publisher} and isinstance(d.data.get("message"), str)]
@@ -692,7 +705,8 @@ class RepositoryPlatform(TaskPlatform):
             facts["unregistered_projects"] = unknown
         session_start = (self.issue_labels == ["symphony:ready"]
                          and "symphony:todo" in labels and agreement and agreement.ref.startswith("note:")
-                         and not removal and agreement.source_version == digest([contract, None]))
+                         and agreement.source_version == digest([contract, None])
+                         and (not removal or any(d.ref == agreement.ref and d.at > removal.at for d in decisions)))
         route = not unknown and (bool(session_start) or all(s in labels for s in self.issue_labels))
         declared = {d["id"]: d.get("project", self.slug) for d in outputs if d["kind"] == "mr"}
         items = latest.data["items"] if latest else []

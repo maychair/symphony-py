@@ -8,11 +8,13 @@ from symphony.cli import parse_args, run
 from symphony.coordination import decide, status
 from symphony.settings import Service
 from symphony.domain import Attempt, EventKind, Observation, Phase, Policy, Restriction, Task, TaskEvent, TaskKind, TaskRef, digest
+from symphony.execution import WorkspacePool
 from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.platform import observation_event
 from symphony.tracker.decisions import draft_contract, trailer
 from symphony.tracker.forges import GitLabPlatform
+from symphony.tracker.repository import NativeRequestError
 
 
 @pytest.fixture
@@ -38,7 +40,11 @@ def project():
             return
         assert path == "/issues/7"
         if method == "PUT":
-            obj["labels"].append(data["add_labels"])
+            if "description" in data:
+                assert set(data) == {"description"}
+                obj["description"] = data["description"]
+            else:
+                obj["labels"].extend(data["add_labels"].split(","))
         return obj
 
     async def pages(path):
@@ -353,3 +359,384 @@ async def test_start_capabilities_and_live_prerequisite(project):
 @pytest.mark.parametrize("block", ["", "- bad", "- `org/a#0`", "- `org/a#8`\n- `org/a#8`"])
 def test_invalid_prerequisites(block):
     assert draft_contract("Build\n## 前置工单\n" + block, [], "42") is None
+
+
+async def started_issue(project):
+    platform, ref, _, _ = project
+    service = SimpleNamespace(repositories=[SimpleNamespace(platform=platform)])
+    url = platform.url(ref)
+    preview = await decide(service, [], url, "start", {}, None)
+    await decide(service, [], url, "start", {}, preview["fingerprint"])
+    tr = TaskRef(source=ref)
+    event = observation_event(tr, await platform.read(ref), None, "start")
+    task = advance(Task(ref=tr), event, platform.policy).after
+    task.started = True
+    task.used_ms = 2345
+    task.budget_ms += 1000
+    task.attempt = Attempt(id="session", owner="lease-holder", generation=1, role="work", host="local",
+                           backend="test", input_version="first", agreement_version=digest(task.agreement),
+                           workspace="/checkout", stopped=True, stop_evidence="confirmed")
+    platform.previous = lambda key: task if key == tr else None
+    return service, task, url
+
+
+async def reread(platform, before):
+    ref, obs = (await platform.read_tasks(before.ref.source))[0]
+    return advance(before, observation_event(ref, obs, before.observation, "read"), platform.policy).after
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_body", [True, False])
+async def test_amend_restores_withdrawn_route_and_preserves_independent_holds_and_lease(project, tmp_path, edit_body):
+    p, issue, obj, notes = project
+    service, task, url = await started_issue(project)
+    args = parse_args(["--issue", url, "--decide", "amend"])
+    pool = WorkspacePool(tmp_path, 1)
+    pool.acquire(task, {}, external=True)
+    pool.set_prepared(task, True, checkout={"path": "/checkout", "members": {"org/a": {"instance": "slot"}}})
+    lease = pool.lease_path(task).read_bytes()
+    task.used_ms = task.budget_ms + 1
+    pause = await decide(service, [task], url, "pause", {}, None)
+    recorded = await decide(service, [task], url, "pause", {}, pause["fingerprint"])
+    paused = await reread(p, task)
+    obj["labels"] = ["symphony:blocked"]
+    if edit_body:
+        obj["description"] += "\n- [ ] validated"
+    history = [dict(id=12, action="remove", label={"name": "symphony:ready"}, user={"id": 3},
+                    created_at="2026-01-02T00:00:02.500Z")]
+    p.api.pages = AsyncMock(side_effect=lambda path: notes if "/notes?" in path else history)
+    held = await reread(p, paused)
+    assert not held.observation.routed and "external_routing" in held.restrictions
+    assert ("agreement" in held.restrictions) == edit_body
+    request = service, [held], args.issue, args.decide, {}
+    preview = await decide(*request, None)
+    assert not preview["description_changed"] and preview["previous_contract"]["ref"] == task.agreement.ref
+    assert preview["data"]["issue_version"] == digest(obj["description"])
+    assert obj["labels"] == ["symphony:blocked"] and len(notes) == 2
+    result = await decide(*request, preview["fingerprint"])
+    after = await reread(p, held)
+    assert after.observation.routed and after.observation.agreement == after.agreement
+    assert after.agreement.ref == result["recorded"] != task.agreement.ref
+    assert after.started and after.attempt == task.attempt and after.phase == Phase.WAITING_INPUT
+    assert (after.used_ms, after.budget_ms) == (task.used_ms, task.budget_ms)
+    assert set(after.restrictions) == {"budget", recorded["recorded"]}
+    assert after.restrictions == paused.restrictions and pool.lease_path(after).read_bytes() == lease
+    assert len(notes) == 3
+    with pytest.raises(ValueError, match="already authorized"):
+        await decide(service, [after], url, "amend", {}, None)
+    history.append({**history[0], "id": 13, "created_at": "2026-01-02T00:00:04Z"})
+    withdrawn = await reread(p, after)
+    assert not withdrawn.observation.routed and "external_routing" in withdrawn.restrictions
+    obj["labels"].append("symphony:ready")
+    rerouted = await reread(p, withdrawn)
+    assert rerouted.observation.routed and "external_routing" in rerouted.restrictions
+
+
+@pytest.mark.asyncio
+async def test_amend_body_checks_owner_payload_and_live_revision_before_any_mutation(project):
+    p, ref, obj, notes = project
+    service, task, url = await started_issue(project)
+    request = service, [task], url, "amend"
+    original = obj["description"]
+    data = {"description": "Revised\n- [ ] portable", "reason": "Owner approved"}
+    for invalid in (None, [], {"description": " "}, {"description": False}, {"reason": []},
+                    {"reason": "<!-- marker -->"}, {"description": "x<!-- y -->"}, {"title": "New"},
+                    {"description": "test\n/close"}, {"description": "text\r/close"},
+                    {"description": "text\0more"}, {**data, "reason": "/unassign"}):
+        with pytest.raises(ValueError):
+            await decide(*request, invalid, None)
+    with pytest.raises(ValueError, match="already authorized"):
+        await decide(*request, {"description": original}, None)
+    preview = await decide(*request, data, None)
+    assert preview["description_changed"] and preview["data"]["criteria"] == ["portable"]
+    assert preview["previous_contract"]["criteria"] == ["runs"] and obj["description"] == original
+    with pytest.raises(ValueError, match="Stale"):
+        await decide(*request, {**data, "reason": "Other reason"}, preview["fingerprint"])
+    obj["state"] = "closed"
+    with pytest.raises(ValueError, match="open Issue"):
+        await decide(*request, data, preview["fingerprint"])
+    obj["state"] = "opened"
+    p.api.current_user = AsyncMock(return_value="23")
+    with pytest.raises(ValueError, match="owner"):
+        await decide(*request, data, preview["fingerprint"])
+    p.api.current_user.return_value = "42"
+    obj["description"] = "concurrent edit A"
+    pending = await decide(*request, data, None)
+    obj["description"] = "concurrent edit B"
+    with pytest.raises(ValueError, match="Stale"):
+        await decide(*request, data, pending["fingerprint"])
+    assert obj["description"] == "concurrent edit B" and len(notes) == 1
+    preview = await decide(*request, data, None)
+    result = await decide(*request, data, preview["fingerprint"])
+    assert obj["description"] == data["description"] and "Owner approved" in notes[-1]["body"]
+    assert len(notes) == 2 and result["recorded"] == (await p.read(ref)).agreement.ref
+    updated = await reread(p, task)
+    assert updated.phase == Phase.READY and updated.agreement.criteria == ["portable"]
+    assert updated.attempt == task.attempt and updated.started and updated.used_ms == task.used_ms
+    assert updated.budget_ms == task.budget_ms
+    assert advance(updated, observation_event(updated.ref, updated.observation, updated.observation, "dup"), p.policy) is None
+
+
+@pytest.mark.asyncio
+async def test_amend_requires_prior_work_and_full_start_preflight(project):
+    p, ref, obj, notes = project
+    service = SimpleNamespace(repositories=[SimpleNamespace(platform=p)])
+    first = await reread(p, Task(ref=TaskRef(source=ref)))
+    assert "agreement" in first.restrictions
+    for tasks in ([], [first]):
+        with pytest.raises(ValueError, match="Use start"):
+            await decide(service, tasks, p.url(ref), "amend", {}, None)
+    service, task, url = await started_issue(project)
+    request = service, [task], url, "amend"
+    original = obj["description"]
+    with pytest.raises(ValueError, match="Unregistered"):
+        await decide(*request, {"description": "## 交付仓库\n- `org/unknown`"}, None)
+    obj["labels"].append("compute")
+    data = {"description": "Check\n## 前置工单\n- `org/a#8`"}
+    p.required_checkout_capabilities = {"compute": ["remote"]}
+    with pytest.raises(ValueError, match="checkout execution capabilities"):
+        await decide(*request, data, None)
+    p.issue_capabilities = {"7": ["remote"]}
+    p.required_capabilities = {"compute": ["builder"]}
+    with pytest.raises(ValueError, match="execution capabilities: builder"):
+        await decide(*request, data, None)
+    p.execution_capabilities.add("builder")
+    p.dependency_met = AsyncMock(side_effect=[False, True, False])
+    with pytest.raises(ValueError, match="Unmet prerequisite"):
+        await decide(*request, data, None)
+    preview = await decide(*request, data, None)
+    with pytest.raises(ValueError, match="Unmet prerequisite"):
+        await decide(*request, data, preview["fingerprint"])
+    assert p.dependency_met.await_count == 3 and len(notes) == 1 and obj["description"] == original
+
+
+@pytest.mark.asyncio
+async def test_amend_verifies_each_remote_write(project):
+    p, _, obj, notes = project
+    service, task, url = await started_issue(project)
+    request = service, [task], url, "amend", {"description": "Another task"}
+    obj["labels"] = ["symphony:blocked"]
+    preview = await decide(*request, None)
+    native = p.update_issue_description
+    p.update_issue_description = AsyncMock()
+    with pytest.raises(ValueError, match="update not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    assert obj["labels"] == ["symphony:blocked"] and len(notes) == 1
+    p.update_issue_description = native
+    p.set_labels = AsyncMock()
+    with pytest.raises(ValueError, match="not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    assert not (await p.read(task.ref.source)).routed and len(notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_amend_never_posts_after_explicit_rejection_or_preflight_race(project):
+    p, _, obj, notes = project
+    service, task, url = await started_issue(project)
+    request = service, [task], url, "amend", {"description": "One-step update"}
+    preview = await decide(*request, None)
+    denied = NativeRequestError("/issues/7", "PUT", 403, False)
+    p.update_issue_description = AsyncMock(side_effect=denied)
+    with pytest.raises(NativeRequestError, match="403"):
+        await decide(*request, preview["fingerprint"])
+    p.update_issue_description.assert_awaited_once()
+    p.update_issue_description.reset_mock()
+
+    async def concurrent_edit(*args):
+        obj["description"] = "Another editor changed the Issue during prerequisite checks"
+
+    p.check_start = concurrent_edit
+    with pytest.raises(ValueError, match="not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    p.update_issue_description.assert_not_awaited()
+    assert len(notes) == 1 and obj["description"].startswith("Another editor")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["body", "route", "owner", "close"])
+async def test_amend_requires_live_body_route_and_owner_after_comment(project, change):
+    p, _, obj, notes = project
+    service, task, url = await started_issue(project)
+    obj["description"] = "Edited in the browser"
+    request = service, [task], url, "amend", {}
+    preview = await decide(*request, None)
+    native = p.add_note
+
+    async def race(*args):
+        await native(*args)
+        if change == "route":
+            obj["labels"] = ["symphony:blocked"]
+        elif change == "body":
+            obj["description"] += " again"
+        elif change == "owner":
+            obj["assignees"][0]["id"] = 7
+        else:
+            obj.update(state="closed", closed_at="2026-01-02T00:00:04Z")
+
+    p.add_note = race
+    with pytest.raises(ValueError, match="not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    assert len(notes) == 2
+
+
+@pytest.mark.asyncio
+async def test_amend_lost_replies_are_read_back_without_duplicate_writes(project):
+    p, _, obj, notes = project
+    service, task, url = await started_issue(project)
+    obj["labels"] = ["symphony:blocked"]
+    request = service, [task], url, "amend", {"description": "New scope"}
+    preview = await decide(*request, None)
+    native = p.api.request
+    writes = []
+
+    async def lose_response(path, method="GET", data=None):
+        result = await native(path, method, data)
+        if method != "GET":
+            writes.append((method, list(data)))
+            raise TimeoutError
+        return result
+
+    p.api.request = lose_response
+    result = await decide(*request, preview["fingerprint"])
+    assert writes == [("PUT", ["description"]), ("PUT", ["add_labels"]), ("POST", ["body"])]
+    assert result["recorded"] == (await p.read(task.ref.source)).agreement.ref and len(notes) == 2
+
+
+@pytest.mark.asyncio
+async def test_amend_does_not_confirm_a_missing_or_foreign_note(project):
+    p, _, obj, notes = project
+    service, task, url = await started_issue(project)
+    obj["description"] = "Changed"
+    request = service, [task], url, "amend", {}
+    preview = await decide(*request, None)
+    native = p.add_note
+    p.add_note = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(ValueError, match="not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    assert len(notes) == 1
+
+    async def foreign(*args):
+        await native(*args)
+        notes[-1]["author"]["id"] = 33
+
+    p.add_note = foreign
+    with pytest.raises(ValueError, match="not confirmed"):
+        await decide(*request, preview["fingerprint"])
+    assert not (await p.read(task.ref.source)).agreement
+
+
+@pytest.mark.asyncio
+async def test_amend_custom_required_labels_and_stale_owner(project):
+    p, _, obj, _ = project
+    service, task, url = await started_issue(project)
+    p.issue_labels = ["team:queue", "enabled"]
+    obj["labels"] = ["team:queue", "symphony:blocked"]
+    request = service, [task], url, "amend", {}
+    preview = await decide(*request, None)
+    assert preview["add_labels"] == ["enabled"]
+    obj["assignees"][0]["id"] = 11
+    with pytest.raises(ValueError, match="owner"):
+        await decide(*request, preview["fingerprint"])
+    obj["assignees"][0]["id"] = 42
+    p.required_checkout_capabilities = {"enabled": ["runner"]}
+    with pytest.raises(ValueError, match="runner"):
+        await decide(*request, preview["fingerprint"])
+    p.execution_capabilities.add("runner")
+    await decide(*request, preview["fingerprint"])
+    assert (await reread(p, task)).phase == Phase.READY
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plain", [False, True])
+async def test_amend_keeps_owner_controls_between_scheduler_polls(project, plain):
+    p, ref, _, notes = project
+    service, task, url = await started_issue(project)
+
+    async def apply(action, data):
+        preview = await decide(service, [task], url, action, data, None)
+        return await decide(service, [task], url, action, data, preview["fingerprint"])
+
+    await apply("budget", {"add_ms": 6000})
+    if plain:
+        await p.add_note(ref, "暂停任务", False)
+    else:
+        await apply("pause", {})
+    await apply("amend", {"description": "New scope"})
+    # A late command for the old contract must not be applied under the new one.
+    await p.add_note(ref, trailer("workflow", {"contract": task.agreement.ref, "action": "budget",
+                                              "data": {"add_ms": 100000}}), False)
+    assert len(notes) == 5
+    renewed = await reread(p, task)
+    assert renewed.budget_ms == task.budget_ms + 6000
+    assert [r.kind for r in renewed.restrictions.values()] == ["pause"]
+    assert renewed.phase == Phase.WAITING_INPUT
+    assert advance(renewed, observation_event(renewed.ref, renewed.observation, renewed.observation, "again"),
+                   p.policy) is None
+
+
+@pytest.mark.asyncio
+async def test_amend_recognizes_only_verified_history_before_first_snapshot(project):
+    p, issue, obj, notes = project
+    service = SimpleNamespace(repositories=[SimpleNamespace(platform=p)])
+    url = p.url(issue)
+    start = await decide(service, [], url, "start", {}, None)
+    first = await decide(service, [], url, "start", {}, start["fingerprint"])
+    obj["description"] = "Edited before the scheduler's first read"
+    original = notes[0]["body"]
+    notes[0]["author"]["id"] = 8
+    with pytest.raises(ValueError, match="Use start"):
+        await decide(service, [], url, "amend", {}, None)
+    notes[0]["author"]["id"] = 42
+    notes[0]["body"] = original.replace("runs", "unverified")
+    with pytest.raises(ValueError, match="Use start"):
+        await decide(service, [], url, "amend", {}, None)
+    notes[0]["body"] = original
+    obs = await p.read(issue)
+    assert obs.agreement is None and not obs.routed
+    with pytest.raises(ValueError, match="amend"):
+        await decide(service, [], url, "start", {}, None)
+    preview = await decide(service, [], url, "amend", {}, None)
+    assert preview["previous_contract"]["ref"] == first["recorded"]
+    result = await decide(service, [], url, "amend", {}, preview["fingerprint"])
+    renewed = await p.read(issue)
+    assert result["recorded"] == renewed.agreement.ref and renewed.routed
+    assert renewed.authorization.contract == first["recorded"]
+    assert "previous_contract" not in renewed.source_data
+
+
+@pytest.mark.asyncio
+async def test_amend_preserves_adapter_ticket_but_only_a_fresh_receipt_can_resume(project, tmp_path, monkeypatch):
+    from symphony.runtime import Runtime
+    from symphony.tracker.decisions import timestamp_us
+    # Observe withdrawal between the first and second native notes.
+    monkeypatch.setattr("symphony.platform.now_ms", lambda: timestamp_us("2026-01-02T00:00:01.500Z") // 1000)
+    p, _, obj, _ = project
+    service, task, url = await started_issue(project)
+    task.intermediate = dict(id="wait", ticket="remote-id", contract=task.agreement.ref, since=10, continue_after="adapter")
+    task.phase = Phase.WAITING_CONDITION
+    obj["description"] = "Revised contract"
+    held = await reread(p, task)
+    request = service, [held], url, "amend", {}
+    preview = await decide(*request, None)
+    await decide(*request, preview["fingerprint"])
+    # The native grant has landed, but the journal still contains both old holds.
+    with pytest.raises(ValueError, match="already authorized"):
+        await decide(*request, None)
+    changed = await reread(p, held)
+    assert changed.phase == Phase.WAITING_CONDITION and not changed.charging
+    assert changed.intermediate == {**task.intermediate, "resume_contract": changed.agreement.ref}
+    assert changed.attempt == task.attempt and not changed.attempt.bound_to(changed.agreement)
+    stale = TaskEvent(task=task.ref, kind=EventKind.RECEIPT, at=changed.clock_at, id="old",
+                      attempt_id=task.attempt.id, owner=task.attempt.owner, data=dict(action="condition", id="wait"))
+    assert advance(changed, stale, p.policy) is None
+    journal = Journal(tmp_path / "tasks.sqlite3")
+    with journal.transaction() as db:
+        journal.save_snapshot(db, changed, "seed", changed.clock_at)
+    runtime = Runtime(Journal(journal.path))
+    runtime.register_platform(p, 1, SimpleNamespace(actions=lambda _: []))
+    runtime.condition_reader = AsyncMock(return_value={"wait": ""})
+    await runtime._check_conditions()
+    runtime.condition_reader.assert_awaited_once()
+    runtime.reduce()
+    resumed = journal.get(task.ref)
+    assert resumed.phase == Phase.READY and not resumed.intermediate and resumed.used_ms == task.used_ms

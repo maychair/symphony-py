@@ -97,6 +97,10 @@ class Decision(Record):
     contract: str = ""
     data: dict = Field(default_factory=dict)
 
+    @property
+    def execution_control(self) -> bool:
+        return self.action in {"pause", "resume", "release", "budget", "deadline"}
+
 
 class Delivery(Record):
     id: str
@@ -214,6 +218,14 @@ class Observation(Record):
     review_revision: str = ""
     review_inputs: dict = Field(default_factory=dict)
     source_data: dict = Field(default_factory=dict)
+
+    @property
+    def authorization(self) -> Decision | None:
+        agreement = self.agreement
+        if agreement is None:
+            return None
+        return next((d for d in self.decisions if d.action == "authorize" and d.ref == agreement.ref
+                     and d.actor == agreement.authorizer), None)
 
 class EventKind(StrEnum):
     OBSERVED = "observed"
@@ -394,6 +406,15 @@ class Task(Record):
                 if 0 < at <= data["clock_at"]:
                     restrictions[name] = {**row, "at": at * 1000}
         return {**data, "restrictions": restrictions}
+
+    def owns_adapter_wait(self) -> bool:
+        wait = self.intermediate
+        if not wait or wait.get("continue_after") != "adapter" or not self.attempt or not self.agreement:
+            return False
+        # An amendment may carry a wait forward, never the old worker's authority.
+        if "resume_contract" in wait:
+            return wait["resume_contract"] == self.agreement.ref
+        return wait["contract"] == self.agreement.ref and self.attempt.bound_to(self.agreement)
 
     def review_targets(self) -> dict[SourceRef, str]:
         obs = self.observation
