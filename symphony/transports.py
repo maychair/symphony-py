@@ -5,14 +5,13 @@ import asyncio
 import json
 import os
 
+from symphony.handoff import tool_schema
 from symphony.domain import TaskKind, canonical
 from symphony.execution_adapter import CommandAdapter, CommandSession, ProtocolError
 
 SPECS = [
     {"name": "task_handoff", "description": "Publish progress without stopping, or hand off a blocking decision, external dependency or intermediate PR/MR.",
-     "inputSchema": {"type": "object", "required": ["kind"], "properties": {
-         "kind": {"enum": ["progress", "decision", "review", "blocked"]}, "message": {"type": "string"}, "reason": {"type": "string"},
-         "continue_after": {"enum": ["merged"]}, "url": {"type": "string"}, "version": {"type": "string"}}}},
+     "inputSchema": tool_schema()},
     {"name": "workflow_submit", "description": "Submit the task's fixed delivery and evidence.",
      "inputSchema": {"type": "object", "properties": {
          "result": {"type": "object", "description": "The complete workflow result, including status and evidence."},

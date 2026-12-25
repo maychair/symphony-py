@@ -16,6 +16,7 @@ import jinja2
 
 from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
+from symphony.handoff import card
 from symphony.domain import required_changes, FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms, observation_event, owns_review
@@ -388,7 +389,10 @@ class WorkerExecution:
                            "progress": obs.source_data.get("progress"), "review_requests": task.rework_requests}) +
                 "\nUse task_handoff(kind=progress) for material milestones without stopping. "
                 "Use decision for a blocking owner choice or blocked for a missing external prerequisite "
-                "after finishing independent work. Use publish_evidence for a report "
+                "after finishing independent work. Decisions require decision_point, why_escalated, 2-3 options "
+                "(label, impact, recommended; recommend exactly one), and acceptance_impact "
+                "(changes_acceptance, detail). Never recommend weakening acceptance. Blockers require "
+                "missing_condition, verified_so_far and resume_trigger. Use publish_evidence for a report "
                 "and workflow_submit with items and a self-contained summary for the complete delivery. "
                 "For each review request fix it or explain contrary evidence on the PR or MR. Include the exact reply "
                 "URL on its own line in the new summary. Human control decisions belong to the assignee.")
@@ -549,9 +553,13 @@ class WorkerExecution:
                     raise ValueError("A plain milestone is required")
                 update = {"action": "progress", "contract": current.agreement.ref, "data": {"message": message}}
                 return await self._artifact(task, "progress", message + "\n\n" + trailer("workflow", update))
-            if kind not in {"decision", "review", "blocked"} or not isinstance(message, str) or not message.strip():
+            if kind in ("decision", "blocked"):
+                data = card(args)
+                data["id"] = digest([task.attempt.id, data])
+            elif kind == "review" and isinstance(message, str) and message.strip():
+                data = {"id": digest([task.attempt.id, kind, message]), "kind": kind, "message": message}
+            else:
                 raise ValueError("A concrete handoff kind and question are required")
-            data = {"id": digest([task.attempt.id, kind, message]), "kind": kind, "message": message}
             if args.get("continue_after") == "merged":
                 url, sha = args.get("url", ""), args.get("version", "")
                 resolved = self.platform.resolve_change(url) if hasattr(self.platform, "resolve_change") else None

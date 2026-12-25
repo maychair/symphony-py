@@ -10,6 +10,7 @@ from itertools import count
 from urllib.parse import urlencode, urlsplit
 
 from symphony.process import child_deadline
+from symphony.handoff import markdown
 from symphony.domain import (
     Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
     canonical, digest, required_changes,
@@ -219,6 +220,14 @@ class RepositoryPlatform(TaskPlatform):
         self.delivery_publisher = str(self.delegation.get("publisher") or provider.get("delivery_publisher") or "")
         self.only = provider.get("include", {})
         self.projects = {slug: self}
+        capabilities = provider.get("execution_capabilities", [])
+        self.required_capabilities = provider.get("required_capabilities", {})
+        if not isinstance(self.required_capabilities, dict) or not all(
+            isinstance(items, list) and all(isinstance(i, str) and i.strip() for i in items)
+            for items in (capabilities, *self.required_capabilities.values())
+        ):
+            raise ValueError("Expected execution_capabilities list and required_capabilities label-to-list mapping")
+        self.execution_capabilities = set(capabilities)
 
     @property
     def native_scope(self):
@@ -303,6 +312,30 @@ class RepositoryPlatform(TaskPlatform):
                                  and repo.policy.publish_results and repo.review_publisher):
                     missing.add(repo.slug)
         return sorted(missing)
+
+    async def dependency_met(self, target):
+        try:
+            state = (await self.object(target))["state"]
+        except NativeRequestError as error:
+            if error.identity_failure or error.status != 404:
+                raise
+            return False
+        return state == ("closed" if target.kind == "issue" else "merged")
+
+    async def check_start(self, ref, draft, labels):
+        required = {item for label in ["*", *labels] for item in self.required_capabilities.get(label, [])}
+        projects = {d.get("project", self.slug) for d in draft["deliverables"]}
+        for slug in sorted(projects):
+            missing = required - self.projects[slug].execution_capabilities
+            if missing:
+                raise ValueError(f"{slug} missing execution capabilities: {', '.join(sorted(missing))}")
+        for dep in draft.get("dependencies", []):
+            repo = self.projects[dep.get("project", self.slug)]
+            if dep.get("kind") not in {"issue", "mr"} or type(dep.get("number")) is not int:
+                raise ValueError("Invalid prerequisite")
+            target = repo.source("issue" if dep["kind"] == "issue" else repo.change_kind, dep["number"])
+            if target == ref or not repo.included(target) or not await repo.dependency_met(target):
+                raise ValueError(f"Unmet prerequisite: {repo.url(target)}")
 
     def resolve_change(self, url: str, project: str | None = None) -> tuple[RepositoryPlatform, SourceRef] | None:
         for repo in self.projects.values():
@@ -684,13 +717,7 @@ class RepositoryPlatform(TaskPlatform):
                 route = False
                 continue
             facts["watches"].append(target.model_dump())
-            try:
-                state = (await repo.object(target))["state"]
-            except NativeRequestError as error:
-                if error.identity_failure or error.status != 404:
-                    raise
-                continue
-            if state == ("merged" if target.kind != "issue" else "closed"):
+            if await repo.dependency_met(target):
                 deps.append(dep["id"])
         return Observation(**common, routed=route, board_member="symphony:todo" in labels, agreement=agreement,
                            decisions=decisions, routing_removal=removal,
@@ -773,7 +800,7 @@ class RepositoryPlatform(TaskPlatform):
             return (f"{mention}Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
                     "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
-        message = q["message"]
+        message = markdown(q)
         return message + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
 
     async def readback(self, call: Invocation) -> Readback:

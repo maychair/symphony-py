@@ -157,6 +157,8 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
             raise ValueError("An open Issue assigned to the configured owner is required")
         owner = obs.assignees[0]
         decision = _decision(action, data, platform, obs, task, retry_release=retry_release)
+    if action == "start":
+        await platform.check_start(ref, decision["data"], obs.source_data["labels"])
     if await platform.api.current_user() != owner:
         raise ValueError("This command must run as the assigned owner")
     preview = {"issue": url, "owner": owner, "action": action, "data": decision["data"],

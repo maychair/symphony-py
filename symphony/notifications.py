@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import Field, StrictInt, StrictStr
 
+from symphony.handoff import details as question_details
 from symphony.domain import Invocation, Phase, Receipt, Record, Task, TaskKind, Transition, digest
 from symphony.journal import Journal
 from symphony.logging_ import get_logger
@@ -110,6 +111,7 @@ def notice(task: Task, managed: bool = False) -> dict | None:
             name = "decision" if q["kind"] == "decision" else "blocked"
             key = q["id"]
             details["question"] = q.get("message")
+            details.update(question_details(q))
         else:
             holds = {k: r for k, r in task.restrictions.items() if r.kind not in ("pause", "dependency")}
             if not holds and not task.last_error:

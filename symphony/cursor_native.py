@@ -53,7 +53,7 @@ class CursorNative(CommandSession):
             '\nReturn only JSON: {"tool":"workflow_submit","arguments":{"items":[...]}}. '
             "Give every item its declared ID, kind and criteria. For an MR give the verified URL and fixed revision. "
             "For a report give its body for Symphony to publish. "
-            'For a blocker or review request use {"tool":"task_handoff","arguments":{"kind":"blocked","message":"..."}}. '
+            'For a blocker use {"tool":"task_handoff","arguments":{"kind":"blocked","missing_condition":"...","verified_so_far":"...","resume_trigger":"..."}}. '
             "If Goal mode is enabled, confirm completion after preparing the final submission. Do not publish Symphony evidence directly.")
 
     async def launch(self, prompt, goal):

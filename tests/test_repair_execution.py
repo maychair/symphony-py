@@ -229,3 +229,82 @@ async def test_unconfirmed_remote_record_never_recovers_locally(tmp_path):
     assert worker.event.call_args.args[1] == EventKind.UNCERTAIN
     assert "remote execution" in worker.event.call_args.args[2]["reason"]
     assert worker._running == {}
+
+
+CHOICES = [dict(label="Keep", impact="Wait", recommended=True),
+           dict(label="Replace", impact="Migrate", recommended=False)]
+DECISION = dict(kind="decision", decision_point="Which route?", why_escalated="Architecture boundary",
+                options=CHOICES, acceptance_impact=dict(changes_acceptance=True, detail="New target"))
+BLOCKED = dict(kind="blocked", missing_condition="Missing access", verified_so_far="Local tests",
+               resume_trigger="Permission granted")
+
+
+@pytest.mark.parametrize("fields", [DECISION, BLOCKED])
+@pytest.mark.asyncio
+async def test_question_roundtrip(tmp_path, fields):
+    from symphony.notifications import notice
+    from symphony.tracker.repository import RepositoryPlatform
+
+    claimed, policy = running_task()
+    current = claimed
+
+    def accept(event):
+        nonlocal current
+        current = advance(current, event, policy).after
+
+    runtime = SimpleNamespace(journal=SimpleNamespace(get=lambda _: current), internal=accept, reduce=lambda: None)
+    platform = SimpleNamespace(policy=policy, read_tasks=AsyncMock(return_value=[(claimed.ref, claimed.observation)]))
+    worker = WorkerExecution(runtime, platform, {}, "", tmp_path, {}, SimpleNamespace())
+    for key in fields.keys() - {"kind"}:
+        with pytest.raises(ValueError):
+            await worker._tool(claimed, "task_handoff", {k: v for k, v in fields.items() if k != key})
+        assert current.question is None
+    result = await worker._tool(claimed, "task_handoff", fields)
+    worker.event(claimed, EventKind.STOPPED, evidence="stopped")
+    saved = Task.model_validate_json(current.model_dump_json())
+    assert saved.question["id"] == result["handoff"]
+    event = notice(saved)
+    assert event["event"] == fields["kind"]
+    assert event["question"] == (fields.get("decision_point") or fields["missing_condition"])
+    for key in fields.keys() - {"kind"}:
+        assert event[key] == saved.question[key] == fields[key]
+    call = SimpleNamespace(name="request_input", transition=SimpleNamespace(after=saved), id="receipt")
+    body = RepositoryPlatform._text(platform, call)
+    assert "<!-- symphony-question:receipt -->" in body
+    if fields["kind"] == "decision":
+        assert "⚠" in body and "New target" in body and "Migrate" in body and "推荐" in body
+    else:
+        assert all(fields[k] in body for k in ("missing_condition", "verified_so_far", "resume_trigger"))
+    saved.question = dict(kind=fields["kind"], id="old", message="Legacy")
+    assert notice(saved)["question"] == "Legacy"
+    assert RepositoryPlatform._text(platform, call).startswith("Legacy\n")
+
+
+@pytest.mark.parametrize("patch", [
+    dict(decision_point="  "), dict(decision_point="one\ntwo"), dict(why_escalated="<!--hidden-->"),
+    dict(options=[]), dict(options=CHOICES[:1]), dict(options=CHOICES * 2),
+    dict(options=[CHOICES[0]] * 2), dict(options=[CHOICES[1]] * 2),
+    dict(options=[CHOICES[0], dict(CHOICES[1], recommended=0)]),
+    dict(options=[CHOICES[0], dict(CHOICES[1], label="")]),
+    dict(options=[CHOICES[0], dict(CHOICES[1], impact="<!--")]),
+    dict(acceptance_impact=dict(changes_acceptance=True, detail=" ")),
+    dict(acceptance_impact=dict(changes_acceptance="false", detail="unchanged")),
+])
+def test_invalid_decision(patch):
+    from symphony.handoff import card
+    with pytest.raises(ValueError):
+        card({**DECISION, **patch})
+
+
+def test_handoff_schema_and_blocked_validation():
+    from symphony.handoff import card
+    from symphony.transports import SPECS
+    schema = SPECS[0]["inputSchema"]
+    for fields in (DECISION, BLOCKED):
+        rule = next(r for r in schema["allOf"] if r["if"]["properties"]["kind"]["const"] == fields["kind"])
+        assert set(rule["then"]["required"]) == fields.keys() - {"kind"}
+    for key in BLOCKED.keys() - {"kind"}:
+        for bad in (" ", None, "<!--"):
+            with pytest.raises(ValueError):
+                card({**BLOCKED, key: bad})
+    assert card(dict(DECISION, acceptance_impact=dict(changes_acceptance=False, detail="")))["message"]

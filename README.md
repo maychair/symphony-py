@@ -131,6 +131,15 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 - `group/client`
 ```
 
+开工预览和提交都会核对前置条件。正文可使用 `## 前置工单` 小节，每行按 ``- `group/project#12` `` 的列表格式声明一个同站点工单。已有版本化约定沿用 `dependencies`。工单须关闭，PR/MR 须合并。通过注册检查后才会读目标状态。
+
+工作流的 `tracker.provider.execution_capabilities` 是当前项目可用的能力名称列表。`tracker.provider.required_capabilities` 按工单标签指定各交付仓库必须具备的能力，`*` 匹配所有工单。例如 `{"compute": ["accelerator"]}` 表示带 compute 标签的工单要求每个交付项目都声明 accelerator。未配置时不增加能力要求。
+
+新交接在工具参数顶层填写下列字段。历史问题沿用原有消息和回复标识。
+
+- `decision` 需要 `decision_point`、`why_escalated`、2 至 3 个 `options`（每项包含 `label`、`impact`、布尔值 `recommended`，恰好推荐一项）和 `acceptance_impact`（布尔值 `changes_acceptance` 与字符串 `detail`）。涉及验收变更须明确说明并等待批准，禁止推荐降低标准。
+- `blocked` 需要 `missing_condition`、`verified_so_far`、`resume_trigger`。
+
 Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 记录进展、请求决定和报告外部条件。完成后用 `workflow_submit` 提交 `items` 与自包含的 `summary`。报告项可直接提供 `body`。GitHub PR 和 GitLab MR 都沿用清单的 `kind: mr`，提供完整 URL 和提交 ID。
 
 审查给出有位置、证据和影响的必改项时，Symphony 将尚未回应的意见交回 Work 一次。开发者修正或有据拒绝后，在 PR/MR 回复，在新的交付摘要中单独一行附上回复的完整 URL。版本变化后重新核对清单和检查。旧审查只作历史依据，分歧由验收人裁决。

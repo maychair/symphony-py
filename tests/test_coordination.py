@@ -317,3 +317,39 @@ async def test_one_evidenced_return_requires_response_and_current_checks(project
     await decide(service, [changed], p.url(issue), "rework", data, check["fingerprint"])
     reopened = advance(changed, observation_event(task.ref, await p.read(issue), obs, "rework"), p.policy).after
     assert reopened.phase == Phase.READY and reopened.last_reply["answer"] == data["reason"]
+
+
+@pytest.mark.asyncio
+async def test_start_capabilities_and_live_prerequisite(project):
+    p, issue, obj, notes = project
+    service = SimpleNamespace(repositories=[SimpleNamespace(platform=p)])
+    url = p.url(issue)
+    p.required_capabilities = {"compute": ["accelerator"]}
+    obj["labels"].append("compute")
+    with pytest.raises(ValueError, match="org/a missing execution capabilities: accelerator"):
+        await decide(service, [], url, "start", {}, None)
+    p.execution_capabilities.add("accelerator")
+    obj["description"] += "\n## 前置工单\n- `org/a#8`"
+    original = p.object
+    state = "opened"
+
+    async def read(ref):
+        if ref.key == "8":
+            return {"state": state}
+        return await original(ref)
+
+    p.object = read
+    with pytest.raises(ValueError, match="Unmet prerequisite.*8"):
+        await decide(service, [], url, "start", {}, None)
+    state = "closed"
+    preview = await decide(service, [], url, "start", {}, None)
+    assert preview["data"]["dependencies"][0]["number"] == 8
+    state = "opened"
+    with pytest.raises(ValueError, match="Unmet prerequisite"):
+        await decide(service, [], url, "start", {}, preview["fingerprint"])
+    assert not notes and obj["labels"] == ["compute"]
+
+
+@pytest.mark.parametrize("block", ["", "- bad", "- `org/a#0`", "- `org/a#8`\n- `org/a#8`"])
+def test_invalid_prerequisites(block):
+    assert draft_contract("Build\n## 前置工单\n" + block, [], "42") is None

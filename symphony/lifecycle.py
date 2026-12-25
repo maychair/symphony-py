@@ -1,6 +1,7 @@
 """Pure task reducer. Source transports and effect implementations live elsewhere."""
 from __future__ import annotations
 
+from symphony.handoff import details
 from symphony.domain import (
     Attempt, Decision, Delivery, EventKind, FinalizationFailure, FINAL_REVIEW_STATUSES, NATIVE_EVENTS, Observation, Phase,
     Policy, Restriction, Task, TaskEvent, TaskKind, Transition, digest,
@@ -485,7 +486,7 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                 attempt.attempt_token_counts = data.get("attempt_token_counts", attempt.attempt_token_counts)
                 attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}
         elif event.kind == EventKind.HANDOFF:
-            task.question = {"id": data["id"], "kind": data["kind"], "message": data["message"], "at": at * 1000}
+            task.question = {**details(data), "id": data["id"], "kind": data["kind"], "message": data["message"], "at": at * 1000}
             _hold(task, "question", "decision", data["id"], at * 1000, data["message"])
             if data.get("continue_after") == "merged":
                 task.intermediate = {k: data[k] for k in ("url", "version", "continue_after")}

@@ -98,6 +98,25 @@ def draft_contract(body: str, labels: list[str], owner: str, *, finalize: bool =
         outputs.append({"id": "report", "kind": "report"})
     scope = {"type": kind, "criteria": list(dict.fromkeys(criteria)), "acceptor": owner,
              "deliverables": outputs}
+    prerequisites = re.split(r"(?m)^##[ \t]+前置工单[ \t]*\r?$", body)
+    if len(prerequisites) > 1:
+        if len(prerequisites) != 2:
+            return None
+        block = re.split(r"(?m)^#{1,2}[ \t]+", prerequisites[1], maxsplit=1)[0].strip()
+        if not block:
+            return None
+        scope["dependencies"] = []
+        seen = set()
+        for line in block.splitlines():
+            match = re.fullmatch(r"[-*] +`([\w.-]+(?:/[\w.-]+)+)#([1-9][0-9]*)`", line.strip())
+            if not match:
+                return None
+            project, number = match.groups()
+            if (project, number) in seen:
+                return None
+            seen.add((project, number))
+            scope["dependencies"].append(dict(id=f"{project}#{number}", kind="issue",
+                                               project=project, number=int(number)))
     if finalize:
         scope["close_on_conclusion"] = True
         if kind == "development":

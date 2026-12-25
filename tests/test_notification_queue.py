@@ -1,5 +1,6 @@
 """Codex desktop work may outlive the reason for notifying the user."""
 import asyncio
+import json
 
 import pytest
 
@@ -364,3 +365,40 @@ async def test_busy_parent_keeps_prior_receipts(tmp_path, monkeypatch):
     assert batches == [[c.target for c in calls], [calls[1].target]]
     rows = rt.journal.notification_status(rt.journal.path)
     assert {r["receipt"] for r in rows} == {"early", "late"}
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_queue_keeps_cards_and_legacy_questions(tmp_path, monkeypatch):
+    from symphony.handoff import card
+
+    decision = dict(kind="decision", decision_point="Which route?", why_escalated="Scope",
+                    options=[dict(label="Keep", impact="Wait", recommended=True),
+                             dict(label="Replace", impact="Migrate", recommended=False)],
+                    acceptance_impact=dict(changes_acceptance=True, detail="Different target"))
+    blocked = dict(kind="blocked", missing_condition="Access", verified_so_far="Built",
+                   resume_trigger="Permission granted")
+    first, second, legacy = [stopped(str(i), Phase.WAITING_INPUT) for i in range(1, 4)]
+    expired = notice(first)
+    first.question = dict(card(decision), id="new")
+    second.question = dict(card(blocked), id="blocked")
+    rt = scheduler(tmp_path, first, second, legacy)
+    live = [notice(t) for t in (first, second, legacy)]
+    desktop = Desktop(tmp_path)
+    events = [expired, *live]
+    desktop.queue = [dict(id="mixed", clientUserMessageId="symphony:" + ",".join(e["id"] for e in events))]
+
+    async def consume(_):
+        desktop.complete()
+
+    monkeypatch.setattr(asyncio, "sleep", consume)
+    receipts = await deliver(desktop, "center", events, tmp_path, "rules", state_dir=tmp_path)
+    assert desktop.deleted == ["mixed"]
+    assert receipts == {e["id"]: "reply" for e in live}
+    submission, = desktop.added
+    payload = json.loads(submission["input"][0]["text"].split("本批任务数据\n\n", 1)[1])
+    assert payload == [{k: v for k, v in e.items() if k != "id"} for e in live]
+    for item, fields in zip(payload[:2], (decision, blocked), strict=True):
+        assert item["event"] == fields["kind"]
+        for key in fields.keys() - {"kind"}:
+            assert item[key] == fields[key]
+    assert payload[2]["question"] == "which version?" and "options" not in payload[2]

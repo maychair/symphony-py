@@ -10,7 +10,7 @@ from symphony.settings import Service
 from symphony.tracker.decisions import note_ref, trailer
 
 
-async def service(tmp_path, monkeypatch, projects):
+async def service(tmp_path, monkeypatch, projects, capabilities=None):
     monkeypatch.setenv("HOME", str(tmp_path))
     cli = tmp_path / ".local/bin/glab"
     cli.parent.mkdir(parents=True)
@@ -21,6 +21,7 @@ async def service(tmp_path, monkeypatch, projects):
         name = f"repo{number}"
         provider = {"project_path": path, "repository_id": number, "api_url": f"https://{host}",
                     "delivery_publisher": 5, "delivery_checks": {"tests": number}}
+        provider.update((capabilities or {}).get(path, {}))
         config = {"tracker": {"kind": "gitlab", "assignee": 5, "provider": provider}}
         (tmp_path / name).write_text("---\n" + json.dumps(config) + "\n---\nRun {{ issue.title }}.")
         repositories.append({"id": name, "workflow": name})
@@ -185,3 +186,26 @@ async def test_unregistered_scope_prevents_claim_and_wrong_project_cannot_delive
     assert item["url"] in (await main.read(issue)).delivered
     with pytest.raises(ValueError, match="submitted revision"):
         await WorkerExecution._issue_manifest(worker, None, mismatch.agreement, [{**item, "version": "d" * 40}])
+
+
+@pytest.mark.asyncio
+async def test_delivery_project_capabilities_and_dependency_state(tmp_path, monkeypatch):
+    app = await service(tmp_path, monkeypatch, [("a/main", "lab"), ("b/sub", "lab")], {
+        "a/main": {"required_capabilities": {"*": ["build"], "compute": ["accelerator"]}},
+        "b/sub": {"execution_capabilities": ["build"]},
+    })
+    try:
+        main, sub = [r.platform for r in app.repositories]
+        issue = main.source("issue", 4)
+        draft = {"deliverables": [{"project": "b/sub"}],
+                 "dependencies": [{"id": "pre", "project": "b/sub", "kind": "mr", "number": 7}]}
+        sub.object = AsyncMock(return_value={"state": "closed"})
+        with pytest.raises(ValueError, match="b/sub.*accelerator"):
+            await main.check_start(issue, draft, ["compute"])
+        sub.object.assert_not_awaited()
+        with pytest.raises(ValueError, match="Unmet prerequisite"):
+            await main.check_start(issue, draft, [])
+        sub.object.return_value = {"state": "merged"}
+        await main.check_start(issue, draft, [])
+    finally:
+        await app.close()
