@@ -140,7 +140,7 @@ class Journal:
             return {key.removeprefix(prefix) for key, in rows}
 
     @classmethod
-    def status_snapshot(cls, path: Path) -> tuple[list[Task], dict[str, list[dict[str, str]]]]:
+    def status_snapshot(cls, path: Path) -> tuple[list[Task], dict[str, list[dict[str, str]]], set[str]]:
         with cls._snapshot(path) as db:
             tasks = [Task.model_validate_json(row[0]) for row in db.execute("SELECT body FROM tasks ORDER BY key")]
             actions: dict[str, list[dict[str, str]]] = {}
@@ -149,7 +149,9 @@ class Journal:
                 "WHERE status IN ('pending','sending','uncertain') ORDER BY seq"
             ):
                 actions.setdefault(key, []).append({"name": name, "state": state})
-            return tasks, actions
+            notified = {key.rsplit(":", 1)[-1] for key, in db.execute("SELECT id FROM outbox WHERE id GLOB 'notify:*'")}
+            warned = {t.ref.key for t in tasks if t.budget_notice_id in notified}
+            return tasks, actions, warned
 
     def review_requested(self, ref: SourceRef, head: str) -> bool:
         rows = self.lookup("SELECT body FROM tasks WHERE phase=? AND json_array_length(body,'$.manifest') > 0",

@@ -240,7 +240,7 @@ async def test_direct_close_retains_implicit_agreement_after_takeover(issue, tmp
     assert call.name == "sync_status"
     native["labels"].remove("symphony:review")
     runtime.journal.defer_call(call, "status label write response lost", 0, uncertain=True)
-    tasks, actions = Journal.status_snapshot(path)
+    tasks, actions, _ = Journal.status_snapshot(path)
     row, = status(tasks, "", service, actions=actions)["tasks"]
     assert not row["needs_decision"]
     assert row["pending_actions"] == [{"name": "sync_status", "state": "uncertain"}]
@@ -328,7 +328,7 @@ async def test_direct_close_queues_stop_before_release_and_exposes_uncertain_act
     release, _ = runtime.journal.next_call(10**15)
     assert release.name == "release_workspace"
     runtime.journal.defer_call(release, "result unknown", 0, uncertain=True)
-    tasks, actions = Journal.status_snapshot(path)
+    tasks, actions, _ = Journal.status_snapshot(path)
     row, = status(tasks, "", service, actions=actions)["tasks"]
     assert row["release_pending"] and row["pending_actions"] == [{"name": "release_workspace", "state": "uncertain"}]
     pending, uncertain = runtime.journal.next_call(10**15)

@@ -9,7 +9,8 @@ from symphony.tracker.decisions import draft_contract, trailer
 from symphony.tracker.repository import NativeRequestError, RepositoryPlatform
 
 
-def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, list[dict[str, str]]] | None = None) -> dict:
+def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, list[dict[str, str]]] | None = None,
+           warned: set[str] | None = None) -> dict:
     routes = {}
     for name, _, _, _, raw in service.workflows():
         tracker = raw.get("tracker") or {}
@@ -45,7 +46,8 @@ def status(tasks: list[Task], url: str, service: Service, *, actions: dict[str, 
                          enabled=enabled, task_updated_at_ms=task.clock_at, active=not task.stopped,
                          native_state=obs.native_state, closed_at=obs.closed_at, closed_by=obs.source_data.get("closed_by"),
                          agreement=task.agreement.model_dump() if task.agreement else None,
-                         last_reply=task.last_reply,
+                         last_reply=task.last_reply, used_ms=task.used_ms, budget_ms=task.budget_ms,
+                         budget_warned=task.budget_reached or (warned is not None and task.ref.key in warned),
                          progress=obs.source_data.get("progress"), restrictions={
                              k: r.model_dump() for k, r in task.restrictions.items()},
                          waiting=task.intermediate, question=question or None, needs_decision=blocking, error=task.last_error or None,

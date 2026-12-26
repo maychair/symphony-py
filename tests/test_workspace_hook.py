@@ -125,3 +125,26 @@ async def test_stop_interrupts_checkout_before_a_session_exists(managed, tmp_pat
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_work_over_budget_still_obeys_independent_turn_timeout(managed, timeout):
+    worker, task, marker, _ = managed
+    task.used_ms = task.budget_ms + 1
+    session = worker.binding.session.side_effect(SimpleNamespace(cwd=marker.parent))
+    worker.binding.session.side_effect = None
+    worker.binding.session.return_value = session
+    worker.binding.turn_timeout_ms = 50 if timeout else 3000
+
+    async def consume(*args):
+        await asyncio.sleep(10 if timeout else 0.01)
+
+    session.consume.side_effect = consume
+    await worker._work(task, asyncio.Event())
+    record = json.loads(worker._record(task).read_text())
+    if timeout:
+        assert "turn timeout" in record["error"]
+    else:
+        assert not record.get("error")
+    session.consume.assert_awaited_once()

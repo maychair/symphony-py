@@ -138,7 +138,7 @@ class Runtime:
                 raise ValueError("Journal contains an unregistered platform")
             if not task.observation or self.health[task.ref.source.platform_id].get("identity"):
                 continue
-            if task.charging or task.deadline_ms or (task.agreement and task.agreement.deadline):
+            if task.charging or task.deadline_ms or (task.agreement and task.agreement.deadline) or task.legacy_budget_hold:
                 tick = TaskEvent(task=task.ref, at=at, kind=EventKind.CLOCK, id=f"clock:{at}")
                 if not self.journal.checkpoint_clock(task, tick, self._reduce, self._callbacks):
                     self.internal(tick)

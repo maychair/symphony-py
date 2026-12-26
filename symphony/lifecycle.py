@@ -108,8 +108,6 @@ def _decision(task: Task, d: Decision, obs: Observation) -> bool:
         return not deferred
     elif d.action == "budget" and type(data.get("add_ms")) is int and data["add_ms"] > 0:
         task.budget_ms += data["add_ms"]
-        if task.used_ms < task.budget_ms:
-            _release(task, "budget")
     elif d.action == "deadline":
         deadline = data.get("deadline")
         if type(deadline) is int and deadline > max(task.deadline_ms or c.deadline or 0, d.at // 1000):
@@ -314,8 +312,6 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
         return Phase.FINALIZING
     owner_ok = policy.allows_assignee(obs.assignees, obs.source_data.get("owner_login"))
     _hold(task, "owner", "decision", obs.source.key, at * 1000, when=task.started and not owner_ok)
-    if task.started and task.used_ms >= task.budget_ms and "budget" not in task.restrictions:
-        _hold(task, "budget", "budget", "budget", at * 1000, "Execution budget exhausted")
     deadline = task.deadline_ms or (contract.deadline if contract else None)
     if deadline and at >= deadline:
         _hold(task, "deadline", "decision", contract.ref, deadline * 1000)
@@ -335,7 +331,7 @@ def _issue_phase(task: Task, policy: Policy, at: int) -> Phase:
         _hold(task, "conclusion_conflict", "decision", task.cancelled_ref, at * 1000)
         return Phase.WAITING_INPUT
     _release(task, "conclusion_conflict")
-    accepted = accepted and all(r.kind in {"pause", "budget", "review", "acceptance"} for r in task.restrictions.values())
+    accepted = accepted and all(r.kind in {"pause", "review", "acceptance"} for r in task.restrictions.values())
     if valid and (task.cancelled_ref or accepted):
         if closed and task.stopped:
             if contract and contract.close_on_conclusion and obs.source_data.get("finalized") is False:
@@ -597,6 +593,8 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
     if task.ref.kind == TaskKind.REVIEW:
         task.phase = _review_phase(task, old, policy, at)
     else:
+        if task.legacy_budget_hold:
+            _release(task, "budget")
         task.phase = _issue_phase(task, policy, at)
         obs = task.observation
         task.cleanup_due = (obs.closed_at if obs and obs.closed_at and task.stopped and task.attempt

@@ -30,7 +30,7 @@ class ChannelBusy(Exception):
 
 class Channel(Record):
     command: list[StrictStr] = Field(min_length=1)
-    work: list[Literal["decision", "blocked", "failure", "acceptance", "completed"]] = []
+    work: list[Literal["decision", "blocked", "failure", "acceptance", "completed", "budget_warning"]] = []
     review: list[Literal["evidence", "failure", "completed"]] = []
     service: list[Literal["failure"]] = []
     retries: StrictInt = Field(default=3, ge=0)
@@ -116,7 +116,7 @@ def notice(task: Task, managed: bool = False) -> dict | None:
             holds = {k: r for k, r in task.restrictions.items() if r.kind not in ("pause", "dependency")}
             if not holds and not task.last_error:
                 return
-            name = "failure" if task.last_error or {"budget", "finalization"} & holds.keys() else "decision"
+            name = "failure" if task.last_error or "finalization" in holds else "decision"
             key = [[k, r.source, r.at] for k, r in sorted(holds.items())] or task.last_error
             details["restrictions"] = {k: r.message or r.kind for k, r in holds.items()}
             details["reason"] = task.last_error
@@ -157,6 +157,15 @@ def notice(task: Task, managed: bool = False) -> dict | None:
     )
 
 
+def budget_crossing_notice(change: Transition) -> dict | None:
+    task = change.after
+    obs = task.observation
+    if not obs or not task.budget_reached or change.before.budget_reached:
+        return None
+    return dict(id=task.budget_notice_id, kind="work", event="budget_warning",
+                phase=task.phase, url=obs.url, title=obs.title, used_ms=task.used_ms, budget_ms=task.budget_ms)
+
+
 class Notifications:
     def __init__(self, journal: Journal, routes: dict[str, Channel]):
         self.journal = journal
@@ -172,18 +181,19 @@ class Notifications:
     def actions(self, change: Transition) -> list[Invocation]:
         if not self.routes:
             return []
-        item = self.resolve(change.after)
-        if not item:
-            return []
-        before = notice(change.before)
-        if before and before["id"] == item["id"]:
-            return []
+        current = self.resolve(change.after)
+        before = notice(change.before) if current else None
+        if before and current and before["id"] == current["id"]:
+            current = None
         calls = []
-        for name, channel in self.routes.items():
-            if channel.accepts(item):
-                key = item["id"]
-                calls.append(Invocation(id=f"notify:{name}:{key}", handler="@notification",
-                                        name=f"notify/{name}", target=key, transition=change))
+        for item in (budget_crossing_notice(change), current):
+            if not item:
+                continue
+            for name, channel in self.routes.items():
+                if channel.accepts(item):
+                    key = item["id"]
+                    calls.append(Invocation(id=f"notify:{name}:{key}", handler="@notification",
+                                            name=f"notify/{name}", target=key, transition=change))
         return calls
 
     def committed(self, call: Invocation) -> None:
@@ -191,8 +201,10 @@ class Notifications:
             self.ready[call.name.removeprefix("notify/")].set()
 
     def current_or_skip(self, channel: Channel, call: Invocation) -> dict | None:
-        task = self.journal.get(call.transition.after.ref)
-        item = self.resolve(task) if task else None
+        item = budget_crossing_notice(call.transition)
+        if not item or item["id"] != call.target:
+            task = self.journal.get(call.transition.after.ref)
+            item = self.resolve(task) if task else None
         if item and item["id"] == call.target and channel.accepts(item):
             return item
         self.journal.skip_call(call, "Notification superseded or disabled")

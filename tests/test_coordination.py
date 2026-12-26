@@ -140,7 +140,7 @@ async def test_budget_addition_requires_a_current_owner_preview_and_applies_once
     ref = TaskRef(source=issue)
     initial = Task(ref=ref, started=True, used_ms=p.policy.budget_ms)
     task = advance(initial, observation_event(ref, await p.read(issue), None, "read"), p.policy).after
-    assert "budget" in task.restrictions
+    assert task.phase == Phase.READY and "budget" not in task.restrictions
 
     args = parse_args(["--issue", url, "--decide", "budget"])
     request = service, [task], args.issue, args.decide
@@ -419,7 +419,7 @@ async def test_amend_restores_withdrawn_route_and_preserves_independent_holds_an
     assert after.agreement.ref == result["recorded"] != task.agreement.ref
     assert after.started and after.attempt == task.attempt and after.phase == Phase.WAITING_INPUT
     assert (after.used_ms, after.budget_ms) == (task.used_ms, task.budget_ms)
-    assert set(after.restrictions) == {"budget", recorded["recorded"]}
+    assert set(after.restrictions) == {recorded["recorded"]}
     assert after.restrictions == paused.restrictions and pool.lease_path(after).read_bytes() == lease
     assert len(notes) == 3
     with pytest.raises(ValueError, match="already authorized"):
@@ -712,6 +712,7 @@ async def test_amend_preserves_adapter_ticket_but_only_a_fresh_receipt_can_resum
     monkeypatch.setattr("symphony.platform.now_ms", lambda: timestamp_us("2026-01-02T00:00:01.500Z") // 1000)
     p, _, obj, _ = project
     service, task, url = await started_issue(project)
+    task.used_ms = task.budget_ms + 1
     task.intermediate = dict(id="wait", ticket="remote-id", contract=task.agreement.ref, since=10, continue_after="adapter")
     task.phase = Phase.WAITING_CONDITION
     obj["description"] = "Revised contract"
@@ -740,3 +741,14 @@ async def test_amend_preserves_adapter_ticket_but_only_a_fresh_receipt_can_resum
     runtime.reduce()
     resumed = journal.get(task.ref)
     assert resumed.phase == Phase.READY and not resumed.intermediate and resumed.used_ms == task.used_ms
+
+
+@pytest.mark.asyncio
+async def test_budget_named_pause_is_an_owner_decision(project):
+    platform, issue, _, _ = project
+    _, task, _ = await started_issue(project)
+    task.used_ms = task.budget_ms + 1
+    await platform.add_note(issue, trailer("workflow", dict(action="pause", contract=task.agreement.ref,
+                                                           data={"restriction": "budget"})), False)
+    paused = await reread(platform, task)
+    assert paused.phase == Phase.WAITING_INPUT and paused.restrictions["budget"].kind == "pause"

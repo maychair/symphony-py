@@ -421,6 +421,19 @@ class Task(Record):
                     restrictions[name] = {**row, "at": at * 1000}
         return {**data, "restrictions": restrictions}
 
+    @property
+    def legacy_budget_hold(self) -> bool:
+        hold = self.restrictions.get("budget")
+        return self.ref.kind == TaskKind.WORK and hold is not None and hold.kind == "budget"
+
+    @property
+    def budget_notice_id(self) -> str:
+        return digest([self.ref.key, "budget_warning"])
+
+    @property
+    def budget_reached(self) -> bool:
+        return self.ref.kind == TaskKind.WORK and self.started and self.used_ms >= self.budget_ms > 0
+
     def waiting_for_checkout(self) -> bool:
         return bool(self.intermediate and self.intermediate.get("continue_after") == "checkout")
 

@@ -121,14 +121,14 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 | `amend` | `{}` 重签当前正文，或 `{"description":"新的完整正文"}` 更新并重签。两种输入均可加纯文本 `reason` |
 | `reply` | `{"body":"已确认的答复"}`，绑定待答问题 |
 | `resume` | `{"restrictions":["限制标识"]}`，外部条件恢复时可释放 `question`。待决策问题用 `reply` |
-| `budget` | `{"add_ms":3600000}`，给当前约定追加一小时执行预算。只接受正整数毫秒数，截止时间不变 |
+| `budget` | `{"add_ms":3600000}`，把当前约定的累计用时预警阈值提高一小时。只接受正整数毫秒数，截止时间不变 |
 | `rework` | `{"criteria":["原验收项"],"reason":"证据与预期"}` |
 | `cancel` | `{"reason":"取消原因"}` |
 | `rereview` | `{}`，对已发布结论的开放 PR/MR 追加一次审查 |
 
 中途改约先预览 `--decide amend`。核对旧约定 `previous_contract`、新约定 `data`、是否写入正文 `description_changed` 和将补齐的路由标签 `add_labels`。获得授权后用相同输入追加 `--apply <fingerprint>`。两步都会检查交付仓、执行能力和前置工单。已生效且路由正常的约定无需重签。正文或授权发生变化时重新预览。
 
-正文、标签和决定评论是分开的平台请求。结果不明时先回读工单，若目标正文已写入但授权缺失，核实内容后用 `{}` 重新预览。记录成功只证明新约定已生效。检出、用量、暂停、额度限制和在途等待保留。查看 `--status` 确认各项限制与实际续办阶段。
+正文、标签和决定评论是分开的平台请求。结果不明时先回读工单，若目标正文已写入但授权缺失，核实内容后用 `{}` 重新预览。记录成功只证明新约定已生效。检出、用量、暂停、用时阈值和在途等待保留。查看 `--status` 确认各项限制与实际续办阶段。
 
 一张 Issue 可关联同一平台、同一站点下已登记仓库的多个 PR/MR。单个本仓交付可省略仓库列表。跨仓或多个交付时，在正文增加以下段落，每个 PR/MR 各列一行。清单依次使用 `code-1`、`code-2` 等 ID。每项列出实际覆盖的验收条件，合计须覆盖全部条件。
 
@@ -161,7 +161,9 @@ Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 记录进展�
 
 开工和验收由负责人决定，调度会话按明确授权转达。使用同一账号时，平台记录无法区分本人和代操作的会话。所有调度命令均不执行合入。
 
-执行预算包含运行和自动重试退避的时间。执行器确认停止后，等待人工合并和验收期间停表。负责人可以在当前约定下用 `budget` 决定追加 `add_ms`，用 `deadline` 决定单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
+Work 按任务累计运行时间和自动重试退避时间。停止执行后等待仿真、合并和验收时停表。达到 `agent.run_budget_ms`（默认 6 小时）只预警，仍可继续运行、重新领取和续办。已有约定和追加记录沿用原阈值。升级后自动解除旧的 `budget` 限制，其他限制照常生效。单次执行独立受 `turn_timeout_ms` 约束。Review 的超时规则不变。
+
+`--status` 显示累计用时 `used_ms`、当前阈值 `budget_ms` 及是否曾预警或已达到阈值 `budget_warned`。负责人仍可用 `budget` 决定提高阈值，用 `deadline` 单独延长截止时间（`data.deadline` 为 Unix 毫秒）。计划成员发生持久故障时，负责人可在对应的 `task-decision` 中用 `resume` 点名当前的 `restriction` 故障标识。服务会先核对原生停止凭证。
 
 升级前先停止仍在运行的跨仓计划成员。新版保留计划和成员历史供读取，停止派工和发布，并拦截含旧计划约定的 Issue。
 
@@ -173,7 +175,7 @@ Work 用 `task_handoff` 的 `progress`、`decision` 和 `blocked` 记录进展�
 notifications:
   team:
     command: [/opt/symphony/venv/bin/symphony-notify-codex, --thread, THREAD_ID, --cwd, /work/project, --instructions, /etc/symphony/notice.md]
-    work: [decision, blocked, failure, acceptance, completed]
+    work: [decision, blocked, failure, acceptance, completed, budget_warning]
     review: [evidence, failure, completed]
     service: [failure]
     retries: 3
@@ -181,6 +183,7 @@ notifications:
     timeout_seconds: 230
 ```
 
+- `budget_warning` 在 Work 首次达到累计用时阈值时报告工单、用时和阈值。每个订阅渠道按工单去重。改约、提高阈值后再次超额或重启不重复提醒。升级时已超额的任务只显示当前状态。
 - `work` 订阅待决定、外部阻塞、故障、待验收和收尾完成。待验收使用当前清单的检查和审查证据。创建 MR、等待 CI、用户暂停和正常返工不触发通知。
 - `review` 订阅独立审查的补证、故障和已发布结论。清单中的 MR 缺证据时走开发阻塞，审查完成只由所属任务报告交付结果。
 - 应用配置时重启服务。渠道名标识一个收件方。删除渠道会暂停它的待发动作，恢复同名渠道时仍会核对问题和版本。更换接收方请使用新名称。
@@ -224,7 +227,7 @@ Codex 适配器默认以 bypass 模式启动和恢复会话，允许完整文件
 
 适配器显式声明恢复能力，Symphony 先核对已记录的适配器身份、宿主和停止凭证。身份由实现、选项和透传变量名决定。旧记录的身份不匹配时保留现场供核对。
 
-`pass_env` 列出执行进程需要继承的服务环境变量名。将凭据保留在服务环境中。部署配置可以加载 Python 代码，应由服务管理员维护。工作流仍负责工作区钩子、任务预算和并发数。
+`pass_env` 列出执行进程需要继承的服务环境变量名。将凭据保留在服务环境中。部署配置可以加载 Python 代码，应由服务管理员维护。工作流仍负责工作区钩子、累计用时预警阈值和并发数。
 
 ## 运行与开发
 

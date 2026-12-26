@@ -143,8 +143,8 @@ async def run(args):
             print(json.dumps({"channel": name, "receipt": receipt[key]}))
         return
     if args.status is not None:
-        tasks, actions = Journal.status_snapshot(service.state / "tasks.sqlite3")
-        print(json.dumps(status(tasks, args.status, service, actions=actions), ensure_ascii=False))
+        tasks, actions, warned = Journal.status_snapshot(service.state / "tasks.sqlite3")
+        print(json.dumps(status(tasks, args.status, service, actions=actions, warned=warned), ensure_ascii=False))
         return
     await service.load()
     if args.decide:

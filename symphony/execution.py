@@ -818,10 +818,14 @@ class WorkerExecution:
             record({})
             command = asyncio.create_task(native.consume(partial(self._tool, task), record))
             jobs.append(command)
-            seconds = min(task.budget_ms - task.used_ms, self.binding.turn_timeout_ms) / 1000
-            done, _ = await asyncio.wait(jobs, timeout=max(0, seconds), return_when=asyncio.FIRST_COMPLETED)
+            timeout_ms = self.binding.turn_timeout_ms
+            if task.ref.kind == TaskKind.REVIEW:
+                timeout_ms = min(timeout_ms, task.budget_ms - task.used_ms)
+            done, _ = await asyncio.wait(jobs, timeout=max(0, timeout_ms) / 1000, return_when=asyncio.FIRST_COMPLETED)
             if not done:
-                raise TimeoutError("Execution exceeded its remaining budget")
+                if task.ref.kind == TaskKind.REVIEW:
+                    raise TimeoutError("Execution exceeded its remaining budget")
+                raise TimeoutError("Execution exceeded its turn timeout")
             if command in done:
                 await command
         except CheckoutUnavailable as busy:

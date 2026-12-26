@@ -10,6 +10,7 @@ import pytest
 
 from symphony.cli import parse_args, run
 from symphony.codex_notification import deliver
+from symphony.coordination import status
 from symphony.domain import Attempt, Delivery, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskRef
 from symphony.journal import Journal
 from symphony.notifications import Channel, channels, notice
@@ -209,3 +210,56 @@ async def test_codex_reconnect_does_not_duplicate_desktop_turn(tmp_path, monkeyp
     monkeypatch.setattr(asyncio,"sleep",AsyncMock())
     assert await deliver(client, "t", [{"id":"x"}],tmp_path,"notify") == {"x":"turn"}
     assert all(c.args[0] != "thread/queue/add" for c in client.rpc.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_work_warning_crosses_once_while_running_and_survives_restart(tmp_path):
+    t = task()
+    t.clock_at, t.charging, t.budget_ms = 10, True, 100
+    runtime = scheduler(tmp_path, t)
+    runtime.notifications.routes["center"].work.append("budget_warning")
+    runtime.schedule(109)
+    assert not Journal.notification_status(runtime.journal.path)
+    runtime.schedule(110)
+    reopened = scheduler(tmp_path)
+    channel = reopened.notifications.routes["center"]
+    channel.work.append("budget_warning")
+    reopened.schedule(120)
+    current = reopened.journal.get(t.ref)
+    assert current.phase == Phase.RUNNING and current.used_ms == 110 and not current.restrictions
+    calls, _ = reopened.journal.notification_batch("center", 130)
+    call, = calls
+    item = reopened.notifications.current_or_skip(channel, call)
+    assert item["event"] == "budget_warning" and item["url"] == t.observation.url
+    assert (item["used_ms"], item["budget_ms"]) == (100, 100)
+    await reopened.notifications.dispatch("center", calls)
+    reopened.schedule(200)
+    entry, = Journal.notification_status(runtime.journal.path)
+    assert entry["status"] == "done" and entry["tries"] == 1
+    assert reopened.journal.get(t.ref).version == current.version
+    raised = reopened.journal.get(t.ref)
+    raised.budget_ms = 300
+    raised.version += 1
+    with reopened.journal.transaction() as db:
+        reopened.journal.save_snapshot(db, raised, "threshold-raised", raised.clock_at)
+    tasks, actions, warned = Journal.status_snapshot(reopened.journal.path)
+    service = SimpleNamespace(workflows=lambda: [("repo", None, None, None, {})])
+    row, = status(tasks, "", service, actions=actions, warned=warned)["tasks"]
+    assert row["budget_warned"] and row["used_ms"] < row["budget_ms"]
+    reopened.schedule(320)
+    assert Journal.notification_status(runtime.journal.path) == [entry]
+
+
+@pytest.mark.asyncio
+async def test_warning_and_failure_can_share_a_transition(tmp_path):
+    t = task()
+    t.clock_at, t.charging, t.budget_ms = 100, True, 2
+    runtime = scheduler(tmp_path, t)
+    channel = runtime.notifications.routes["center"]
+    channel.work.append("budget_warning")
+    submit(runtime, t, EventKind.ERROR, {"reason": "unrelated failure"})
+    submit(runtime, t, EventKind.STOPPED, seq=2)
+    calls, _ = runtime.journal.notification_batch("center", 130)
+    events = [runtime.notifications.current_or_skip(channel, call)["event"] for call in calls]
+    assert sorted(events) == ["budget_warning", "failure"]
+    assert runtime.journal.get(t.ref).phase == Phase.FAILED

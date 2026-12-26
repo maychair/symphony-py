@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from symphony.coordination import status
-from symphony.domain import Agreement, Attempt, EventKind, Observation, Phase, Policy, SourceRef, Task, TaskEvent, TaskRef, digest
+from symphony.domain import Agreement, Attempt, EventKind, Observation, Phase, Policy, Restriction, SourceRef, Task, TaskEvent, TaskRef, digest
 from symphony.execution import WorkerExecution
 from symphony.journal import Journal
 from symphony.platform import invocation
@@ -46,7 +46,7 @@ def test_elapsed_time_is_durable_without_a_version_per_tick(tmp_path):
     for at in range(2001, 12_002, 1000):
         runtime.schedule(at)
     reopened = scheduler(tmp_path)
-    tasks, actions = Journal.status_snapshot(reopened.journal.path)
+    tasks, actions, _ = Journal.status_snapshot(reopened.journal.path)
     assert not actions and not reopened.journal.lookup("SELECT 1 FROM inbox")
     assert history(reopened, ref) == [initial]
     assert tasks == [initial.model_copy(update={"used_ms": 11_011, "clock_at": 12_001})]
@@ -74,22 +74,21 @@ def test_return_to_an_earlier_checkpoint_requests_stop_without_double_charging(t
     _, rollback = history(runtime, ref)
     assert (rollback.clock_at, rollback.used_ms, rollback.version) == (3000, 2010, 2)
     assert rollback.phase == Phase.WAITING_INPUT and "clock" in rollback.restrictions
-    _, actions = Journal.status_snapshot(runtime.journal.path)
+    _, actions, _ = Journal.status_snapshot(runtime.journal.path)
     assert [a["name"] for a in actions[ref.key]].count("stop") == 1
 
 
-@pytest.mark.parametrize("boundary", ["deadline", "budget"])
-def test_first_tick_at_limit_records_transition_and_stop(tmp_path, boundary):
+def test_first_tick_at_deadline_records_transition_and_stop(tmp_path):
     runtime = scheduler(tmp_path)
-    ref = seed(runtime, budget=1010) if boundary == "budget" else seed(runtime, deadline=2000)
+    ref = seed(runtime, deadline=2000)
     runtime.schedule(1999)
     runtime = scheduler(tmp_path)
     runtime.schedule(2000)
     original, limited = history(runtime, ref)
     assert limited.version == original.version + 1 and limited.used_ms == 1010
-    assert boundary in limited.restrictions
+    assert "deadline" in limited.restrictions
     assert limited.phase == Phase.WAITING_INPUT and limited == runtime.journal.get(ref)
-    _, actions = Journal.status_snapshot(runtime.journal.path)
+    _, actions, _ = Journal.status_snapshot(runtime.journal.path)
     assert {a["name"] for a in actions[ref.key]} == {"stop", "sync_status"}
 
 
@@ -163,3 +162,54 @@ def test_metered_callback_keeps_its_version_and_receipt_target(tmp_path):
     _, tick = history(runtime, ref)
     assert (tick.version, tick.used_ms) == (2, 510)
     assert runtime.journal.callback_for_target(ref, "elapsed", "meter")["status"] == "pending"
+
+@pytest.mark.parametrize("other", ["", "pause", "adapter"])
+def test_restart_releases_only_legacy_budget_hold(tmp_path, other):
+    runtime = scheduler(tmp_path)
+    ref = seed(runtime, phase=Phase.WAITING_INPUT, budget=10)
+    t = runtime.journal.get(ref)
+    t.restrictions["budget"] = Restriction(kind="budget", source="budget", at=1)
+    if other == "pause":
+        t.restrictions["manual"] = Restriction(kind="pause", source="owner", at=1)
+    if other == "adapter":
+        t.intermediate = dict(id="wait", continue_after="adapter", ticket="sim", contract="A")
+    with runtime.journal.transaction() as db:
+        t.version += 1
+        runtime.journal.save_snapshot(db, t, "legacy", t.clock_at)
+    runtime = scheduler(tmp_path)
+    runtime.schedule(2000)
+    current = runtime.journal.get(ref)
+    assert current.phase == {"": Phase.READY, "pause": Phase.WAITING_INPUT, "adapter": Phase.WAITING_CONDITION}[other]
+    assert set(current.restrictions) == ({"manual"} if other == "pause" else set())
+    assert current.used_ms == t.used_ms and current.intermediate == t.intermediate
+    assert current.attempt == t.attempt and current.agreement == t.agreement
+    runtime.schedule(3000)
+    assert runtime.journal.get(ref) == current
+
+
+def test_ready_work_can_be_claimed_after_threshold(tmp_path):
+    runtime = scheduler(tmp_path)
+    ref = seed(runtime, budget=5, phase=Phase.READY)
+    runtime.capacity["repo"] = 1
+    runtime.internal(TaskEvent(task=ref, kind=EventKind.CLAIM, at=2000, id="claim", owner="next",
+                               attempt_id="next", data={"version": 1}))
+    runtime.reduce()
+    current = runtime.journal.get(ref)
+    assert current.phase == Phase.RUNNING and current.attempt.owner == "next"
+    assert current.used_ms == 10 and current.budget_ms == 5
+    service = SimpleNamespace(workflows=lambda: [("repo", None, None, None, {})])
+    row, = status([current], "", service)["tasks"]
+    assert row["budget_warned"] and not row["needs_decision"] and row["active"]
+
+
+def test_overdue_work_keeps_a_manual_pause_named_budget(tmp_path):
+    runtime = scheduler(tmp_path)
+    ref = seed(runtime, phase=Phase.WAITING_INPUT, budget=10)
+    t = runtime.journal.get(ref)
+    t.restrictions["budget"] = Restriction(kind="pause", source="owner", at=1)
+    t.deadline_ms = 5000
+    with runtime.journal.transaction() as db:
+        t.version += 1
+        runtime.journal.save_snapshot(db, t, "manual", t.clock_at)
+    runtime.schedule(2000)
+    assert runtime.journal.get(ref) == t
