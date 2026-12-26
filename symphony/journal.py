@@ -288,6 +288,9 @@ class Journal:
             db.execute("UPDATE outbox SET status='sending',tries=tries+1 WHERE seq=?", (row["seq"],))
             return Invocation.model_validate_json(row["body"]), row["status"] == "uncertain"
 
+    def call_attempts(self, call: Invocation) -> int:
+        return self.lookup("SELECT tries FROM outbox WHERE id=?", (call.id,))[0][0]
+
     def finish_call(self, call: Invocation, receipt: Receipt, event: TaskEvent | None = None) -> None:
         with self.transaction() as db:
             db.execute("UPDATE outbox SET status='done',error='',receipt=? WHERE id=? AND status='sending'",

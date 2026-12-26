@@ -506,6 +506,12 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
                 _hold(task, "question", "decision", wait["id"], at * 1000, data["error"])
         elif data.get("action") == "release_workspace" and data.get("closure") == task.cleanup_due:
             task.cleanup_done = task.cleanup_due
+        elif data.get("action") == "review_notice_failed":
+            if (task.ref.kind != TaskKind.REVIEW or task.phase != Phase.WAITING_INPUT
+                    or not task.question or task.question["id"] != data["question"] or task.question.get("notice_ref")):
+                return None
+            task.question = None
+            task.last_error = data["reason"]
         elif data.get("action") == "request_input" and task.question and data.get("question") == task.question["id"]:
             task.question.update(notice_ref=event.evidence, at=data["posted_at"], native_id=data.get("native_id", 0))
         else:

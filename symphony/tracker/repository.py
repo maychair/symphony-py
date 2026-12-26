@@ -12,10 +12,13 @@ from urllib.parse import urlencode, urlsplit
 from symphony.process import child_deadline
 from symphony.handoff import markdown
 from symphony.domain import (
-    Decision, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
-    canonical, digest, required_changes,
+    Decision, InvalidReviewEvidence, Invocation, Observation, Phase, Policy, Readback, Receipt, SourceRef, Task, TaskKind, TaskRef,
+    canonical, digest, required_changes, validate_review_evidence,
 )
-from symphony.platform import ObservationCursor, StateCallback, TaskPlatform, allows_close, confirm_closure, confirm_issue_publication, needs_notice, now_ms, owns_review
+from symphony.platform import (
+    ObservationCursor, ObsoleteReviewNotice, StateCallback, TaskPlatform, allows_close, confirm_closure,
+    confirm_issue_publication, needs_notice, now_ms, owns_review,
+)
 from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, note_ref, parse_block, timestamp_us, trailer
 
 _ENGINE = {"symphony:running", "symphony:review", "symphony:blocked", "symphony:failed"}
@@ -821,9 +824,7 @@ class RepositoryPlatform(TaskPlatform):
             mention = f"@{login} " if re.fullmatch(r"[A-Za-z0-9_][\w.-]*", login) else ""
             gaps = q.get("missing") or []
             findings = q.get("confirmed") or []
-            if not gaps or any(not isinstance(g, str) or re.search(r"https?://|file://|[/~]home/|/tmp/|[<>@]", g)
-                               for g in (*gaps, *findings)):
-                raise ValueError("Missing public evidence details")
+            validate_review_evidence(gaps, findings)
             marker = digest([task.observation.source_data["work"], task.generation, sorted(g.lower() for g in gaps)])
             return (f"{mention}Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
                     + "\n".join("- " + line for line in (*findings, *gaps)) +
@@ -887,9 +888,11 @@ class RepositoryPlatform(TaskPlatform):
         elif task.ref.kind == TaskKind.REVIEW:
             from symphony.execution import workspace_failure
             fresh = dict(await self.read_tasks(ref))[task.ref]
-            if (not task.stopped or workspace_failure(task.review_result or {}) or fresh.marked_comments
+            if (fresh.native_state not in {"open", "opened"} or fresh.marked_comments
                     or not owns_review(fresh, task.attempt.input_version)):
-                raise ValueError("Review evidence request no longer applies")
+                raise ObsoleteReviewNotice("Review evidence request no longer applies")
+            if not self.policy.publish_results or not task.stopped or workspace_failure(task.review_result or {}):
+                raise InvalidReviewEvidence("Verify review permissions and workspace before requesting evidence.")
         await self.add_note(ref, self._text(call), call.name != "publish_artifact" and task.ref.kind == TaskKind.REVIEW)
 
     async def _write(self, call: Invocation) -> Receipt:

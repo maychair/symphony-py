@@ -21,6 +21,10 @@ log = get_logger(__name__)
 EventSink = Callable[[Sequence[TaskEvent], dict | None], Awaitable[None]]
 
 
+class ObsoleteReviewNotice(ValueError):
+    pass
+
+
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 

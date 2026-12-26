@@ -17,6 +17,19 @@ def required_changes(verdict: dict) -> bool:
                and f.get("location") and f.get("impact") for f in verdict.get("findings", []))
 
 
+class InvalidReviewEvidence(ValueError):
+    pass
+
+
+def validate_review_evidence(gaps: list, findings: list) -> None:
+    if (not isinstance(gaps, list) or not gaps or not isinstance(findings, list)
+            or any(not isinstance(line, str) or not line.strip()
+                   or re.search(r"https?://|file://|[/~]home/|/tmp/|[<>@]", line, re.I)
+                   for line in (*gaps, *findings))):
+        raise InvalidReviewEvidence("Provide public evidence gaps and findings as plain text "
+                                    "without links, local paths, angle brackets or mentions.")
+
+
 def canonical(value: object) -> str:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
@@ -342,6 +355,7 @@ class Policy(Record):
     host_slots: int | None = Field(default=None, gt=0)
     issue_cleanup: bool = False
     finalization_retries: int = Field(default=1, ge=0)
+    review_notice_retries: int = Field(default=3, ge=0)
     retry_backoff_ms: int = Field(default=1000, ge=0)
 
     def allows_assignee(self, assignees: list[str], login: str | None) -> bool:
@@ -469,3 +483,7 @@ class Invocation(Record):
     name: str
     target: str
     transition: Transition
+
+    @property
+    def review_notice(self) -> bool:
+        return self.name == "request_input" and self.transition.after.ref.kind == TaskKind.REVIEW

@@ -217,7 +217,8 @@ class Service:
                         budget_ms=agent.get("run_budget_ms") or 21600000, backend=self.binding.identity,
                         host_slots=worker.get("max_concurrent_agents_per_host"),
                         issue_cleanup=bool(ws.get("issue_cleanup_command") or ws.get("release_on_close")),
-                        finalization_retries=agent.get("finalization_retries", 1))
+                        finalization_retries=agent.get("finalization_retries", 1),
+                        review_notice_retries=agent.get("review_notice_retries", 3))
         if "backend" in agent:
             raise ValueError("Move agent.backend to the deployment execution configuration")
         self.binding.adapter.validate(["local"], bool(agent.get("goal_mode")), raw.get("hooks") or {})

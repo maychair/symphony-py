@@ -12,14 +12,14 @@ from tempfile import gettempdir
 from typing import Protocol
 
 from symphony.domain import (
-    EventKind, Invocation, Phase, Readback, Receipt,
+    EventKind, InvalidReviewEvidence, Invocation, Phase, Readback, Receipt,
     SourceRef, Task, TaskEvent, TaskKind, TaskRef, Transition, digest,
 )
 from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.logging_ import get_logger
 from symphony.notifications import Channel, Notifications
-from symphony.platform import Registry, TaskPlatform, now_ms
+from symphony.platform import ObsoleteReviewNotice, Registry, TaskPlatform, now_ms
 
 log = get_logger(__name__)
 
@@ -270,7 +270,8 @@ class Runtime:
         if call.name == "request_input":
             return (not current.question or not old.question or current.question["id"] != old.question["id"]
                     or current.question.get("notice_ref")
-                    or current.observation and current.observation.native_state == "closed")
+                    or call.review_notice and current.phase != Phase.WAITING_INPUT
+                    or current.observation and current.observation.native_state in {"closed", "merged"})
         if call.name == "publish_candidate":
             return current.observation and current.observation.native_state == "closed"
         if call.name == "close":
@@ -280,15 +281,22 @@ class Runtime:
             return not current.stopped or not old.cleanup_due or current.cleanup_due != old.cleanup_due
         return False
 
-    def _defer(self, call: Invocation, reason: str, due: int, uncertain: bool) -> None:
+    def _defer(self, call: Invocation, reason: str, due: int, uncertain: bool, *, invalid_evidence: bool = False) -> None:
         task = call.transition.after
-        if call.name not in {"close", "release_workspace"}:
+        if call.review_notice:
+            retries = 0 if invalid_evidence else self.registry.for_task(task.ref).policy.review_notice_retries
+            message = reason if invalid_evidence else (
+                "Review evidence notice unconfirmed. Check native comments and access before reassigning the review.")
+            exhausted = TaskEvent(task=task.ref, kind=EventKind.RECEIPT, id="blocked:" + call.id, at=now_ms(),
+                                  data={"action": "review_notice_failed", "question": call.target, "reason": message})
+        elif call.name in {"close", "release_workspace"}:
+            retries = self.registry.for_task(task.ref).policy.finalization_retries
+            exhausted = TaskEvent(task=task.ref, kind=EventKind.FINALIZATION_FAILED, id="blocked:" + call.id,
+                                  at=now_ms(), data={"action": call.name, "target": call.target,
+                                                    "manifest": task.manifest_ref, "reason": reason})
+        else:
             self.journal.defer_call(call, reason, due, uncertain=uncertain)
             return
-        exhausted = TaskEvent(task=task.ref, kind=EventKind.FINALIZATION_FAILED, id="blocked:" + call.id,
-                              at=now_ms(), data={"action": call.name, "target": call.target,
-                                                "manifest": task.manifest_ref, "reason": reason})
-        retries = self.registry.for_task(task.ref).policy.finalization_retries
         self.journal.defer_call(call, reason, due, uncertain=uncertain, exhausted=exhausted, retries=retries)
         self.wake.set()
 
@@ -301,6 +309,11 @@ class Runtime:
         handler = self.executors[task.ref.source.platform_id] if executor else self.registry.for_task(task.ref)
         sending = uncertain
         try:
+            if call.review_notice:
+                current = self.journal.get(task.ref)
+                if current and self._obsolete(call, current):
+                    self.journal.skip_call(call, "superseded by a confirmed task version")
+                    return
             read = await handler.readback(call)
             current = self.journal.get(task.ref)
             if current is None:
@@ -315,6 +328,9 @@ class Runtime:
                     call.name in {"request_input", "publish_artifact"} and task.ref.kind == TaskKind.REVIEW):
                 self._defer(call, "awaiting native readback", now_ms() + 5000, uncertain=True)
                 return
+            elif call.review_notice and self.journal.call_attempts(call) > handler.policy.review_notice_retries + 1:
+                self._defer(call, "Review notice retry limit exhausted", 0, uncertain=False)
+                return
             else:
                 sending = True
                 execute = handler.run if executor else self.registry.callback(call).run
@@ -326,11 +342,15 @@ class Runtime:
             if not executor and call.name in {"close", "publish_artifact", "request_input", "publish_candidate", "sync_status"}:
                 self.notify(task.ref.source.platform_id, [task.ref.source])
             self.wake.set()
+        except ObsoleteReviewNotice as error:
+            self.journal.skip_call(call, str(error))
+            self.notify(task.ref.source.platform_id, [task.ref.source])
         except Exception as error:
             log.error("callback.failed", repository=task.ref.source.platform_id, key=task.ref.source.key,
                       operation=call.id, callback=call.name, error=str(error))
             retry_at = max(getattr(error, "retry_at", 0), now_ms() + 3000)
-            self._defer(call, str(error), retry_at, uncertain=sending)
+            self._defer(call, str(error), retry_at, uncertain=sending,
+                        invalid_evidence=isinstance(error, InvalidReviewEvidence))
 
     async def _effects(self) -> None:
         while not self.stop.is_set():

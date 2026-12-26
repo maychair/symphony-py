@@ -17,7 +17,10 @@ import jinja2
 from symphony.process import child_deadline, signal_group, wait_group
 from symphony.execution_adapter import ExecutionBinding, SessionRequest, ProtocolError
 from symphony.handoff import card
-from symphony.domain import required_changes, FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind, canonical, digest
+from symphony.domain import (
+    FINAL_REVIEW_STATUSES, EventKind, Invocation, Phase, Readback, Receipt, Task, TaskEvent, TaskKind,
+    canonical, digest, required_changes, validate_review_evidence,
+)
 from symphony.logging_ import get_logger
 from symphony.platform import invocation, now_ms, observation_event, owns_review
 from symphony.tracker.decisions import trailer
@@ -409,9 +412,11 @@ class WorkerExecution:
                     canonical(dict(issue=issue, revision=obs.review_inputs, marker=obs.review_marker,
                                    publish_results=self.platform.policy.publish_results,
                                    result_command=self.raw["tracker"]["provider"]["review_lane"].get("result_command"))) +
-                    "\nRead review_context for the pinned files and diff. Use review_finish once. "
+                    "\nRead review_context for the pinned files and diff. Submit one review with review_finish. "
                     "With a validator supply only axes. Otherwise supply status (passed, changes_requested, "
                     "needs_input or failed), plain body, findings and any evidence gaps in axes. "
+                    "For needs_input use plain evidence gaps and findings without links, local paths, "
+                    "angle brackets or mentions. Correct rejected evidence before resubmitting. "
                     "Required findings need location, evidence and impact. The host binds the revision, "
                     "publishes the result and submits it. Do not modify the change or post directly.")
         rendered = render_work_prompt(self.prompt, task)
@@ -649,12 +654,18 @@ class WorkerExecution:
                 self._error(task, reason or str(args.get("reason") or "Review failed"))
                 args = None
             elif status == "needs_input":
-                axes = args.get("axes") or {}
-                missing = [g for axis in axes.values() if isinstance(axis, dict) for g in axis.get("gaps", [])
-                           if isinstance(g, str) and g.strip()]
+                axes, findings = args.get("axes"), args.get("findings", [])
+                if not isinstance(axes, dict) or not isinstance(findings, list):
+                    raise ValueError("Review evidence requires axes and a list of findings")
+                groups = [axis.get("gaps", []) for axis in axes.values() if isinstance(axis, dict)]
+                if any(not isinstance(group, list) for group in groups):
+                    raise ValueError("Review evidence gaps must be lists")
+                missing = [g for group in groups for g in group if isinstance(g, str) and g.strip()]
                 if not missing:
                     raise ValueError("needs_input requires specific project evidence gaps")
-                confirmed = [f if isinstance(f, str) else str(f.get("criterion", "")) for f in args.get("findings", [])]
+                confirmed = [f.get("criterion") if isinstance(f, dict) else f for f in findings]
+                if self.platform.policy.publish_results:
+                    validate_review_evidence(missing, confirmed)
                 args = {**args, "missing": sorted(set(missing)), "confirmed": confirmed}
             elif status in FINAL_REVIEW_STATUSES:
                 if self.platform.policy.publish_results:

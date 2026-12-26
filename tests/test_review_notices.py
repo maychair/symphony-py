@@ -103,7 +103,8 @@ async def test_bad_evidence_is_correctable_in_same_review_and_sent_once(reviews)
     task = reviews.start()
     worker = reviews.worker
     good = {"status": "needs_input", "axes": {"proof": {"gaps": ["Provide the baseline"]}}}
-    for bad in ({"findings": ["See /tmp/private"]}, {"axes": {"proof": {"gaps": ["Ask @author"]}}}):
+    for bad in ({"findings": ["See /tmp/private"]}, {"axes": {"proof": {"gaps": ["Ask @author"]}}},
+                {"axes": {"proof": {"gaps": "https://example.test/private"}}}, {"findings": "file://private"}):
         with pytest.raises(ValueError, match="evidence"):
             await worker._tool(task, "review_finish", {**good, **bad})
         assert not reviews.runtime.journal.get(task.ref).attempt.submitted
@@ -144,4 +145,43 @@ async def test_lost_write_receipt_recovers_by_readback_without_reposting(reviews
     saved = await dispatch(reviews.restart())
     assert saved.question["notice_ref"] == reviews.notes[0]["url"]
     assert len(reviews.notes) == 1
+    assert reviews.restart().journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["pending", "sending", "uncertain"])
+async def test_legacy_exhausted_notice_never_posts_again(reviews, status):
+    session = reviews.runtime
+    reviews.waiting("Provide a trace")
+    with session.journal.transaction() as db:
+        db.execute("UPDATE outbox SET tries=25000, status=?", (status,))
+    saved = await dispatch(reviews.restart())
+    assert saved.phase == Phase.FAILED
+    assert reviews.restart().journal.next_call(10**15) is None
+    assert not reviews.notes
+
+
+@pytest.mark.asyncio
+async def test_merge_during_delivery_retires_notice_and_refreshes_source(reviews):
+    task = reviews.waiting("Provide a trace")
+    merged = task.observation.model_copy(update={"native_state": "merged"})
+    reviews.platform.read_tasks.return_value = [(task.ref, merged)]
+    journal = reviews.runtime.journal
+    hint, = journal.pending_hints("repo", 10**15)
+    journal.consume_hint(hint["key"], hint["generation"], [])
+    await dispatch(reviews.runtime)
+    assert journal.pending_hints("repo", 10**15)
+    row = reviews.runtime.journal.callback_for_target(task.ref, task.question["id"])
+    assert row["status"] == "obsolete" and not reviews.notes
+    assert reviews.restart().journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_write_only_reads_back_until_the_limit(reviews):
+    reviews.waiting("Provide the test result")
+    reviews.platform.add_note.side_effect = OSError("ambiguous response")
+    for _ in range(reviews.platform.policy.review_notice_retries + 1):
+        saved = await dispatch(reviews.restart())
+    assert saved.phase == Phase.FAILED
+    assert reviews.platform.add_note.await_count == 1
     assert reviews.restart().journal.next_call(10**15) is None
