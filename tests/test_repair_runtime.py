@@ -492,3 +492,61 @@ async def test_invalid_checkout_probe_is_not_a_capacity_wait(tmp_path):
     task = runtime.journal.get(ref)
     assert task.phase == Phase.FAILED and "capacity" in task.last_error
     assert not task.intermediate and not task.attempt
+
+
+@pytest.mark.asyncio
+async def test_checkout_wait_ignores_pause_and_outdated_receipts_during_probe(tmp_path):
+    from symphony.domain import Decision
+    from symphony.platform import observation_event
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    ref = request_checkout(runtime, platform)
+    (tmp_path / "capacity.json").write_text('{"wait_for_capacity":"pool full"}')
+    await runtime._admit("repo")
+    waiting = runtime.journal.get(ref)
+    obs = platform.records["1"]
+
+    async def pause_during_probe(task, operation):
+        obs.decisions = [Decision(action="pause", ref="stop", actor="owner", at=10, contract="A")]
+        runtime.internal(observation_event(ref, obs, task.observation, operation))
+        return ""
+
+    runtime.checkout_probes["repo"] = pause_during_probe
+    await runtime._check_checkouts()
+    paused = runtime.journal.get(ref)
+    assert "stop" in paused.restrictions and paused.intermediate == waiting.intermediate
+    assert paused.phase == Phase.PENDING and paused.attempt is None
+    obs.decisions.append(Decision(action="resume", ref="go", actor="owner", at=20, contract="A",
+                                  data={"restrictions": ["stop"]}))
+    runtime.internal(observation_event(ref, obs, paused.observation, "resume"))
+    runtime.reduce()
+    resumed = runtime.journal.get(ref)
+    assert resumed.phase == Phase.WAITING_CONDITION
+    for version, contract in [(waiting.version, "A"), (resumed.version, "earlier")]:
+        runtime.internal(TaskEvent(task=ref, kind=EventKind.RECEIPT, id=f"stale:{version}", at=now_ms(),
+                                   data={"action": "checkout_capacity", "version": version, "contract": contract}))
+    runtime.reduce()
+    assert runtime.journal.get(ref).version == resumed.version
+    obs.agreement = obs.agreement.model_copy(update={"ref": "B"})
+    runtime.internal(observation_event(ref, obs, resumed.observation, "amend"))
+    runtime.reduce()
+    amended = runtime.journal.get(ref)
+    assert amended.phase == Phase.READY and not amended.intermediate and amended.agreement.ref == "B"
+
+
+@pytest.mark.asyncio
+async def test_broken_lease_blocks_only_its_own_checkout(tmp_path):
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    first = request_checkout(runtime, platform)
+    worker = runtime.executors["repo"]
+    path = worker.pool.lease_path(runtime.journal.get(first))
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"task": first.key, "acquisition": "a"}))
+    (tmp_path / "capacity.json").write_text('{"available":true}')
+    await runtime._admit("repo")
+    blocked = runtime.journal.get(first)
+    assert blocked.phase == Phase.FAILED and "checkout" in blocked.last_error
+    second = request_checkout(runtime, platform, "2")
+    await runtime._admit("repo")
+    assert runtime.journal.get(second).phase == Phase.RUNNING

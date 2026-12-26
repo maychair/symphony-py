@@ -41,6 +41,8 @@ flowchart LR
 
 ### 外部条件与 Work 名额
 
+启用外部检出预检时，[Runtime](../symphony/runtime.py) 在平台回读后、领取 Work 前调用只读的 `issue_capacity_command`。资源不足时，状态机按任务版本和当前约定确认回执，写入 `intermediate.continue_after=checkout`，尚未领取的任务不启动执行。实际领取时如有竞争，执行器在创建会话前交还名额并保留租约。资源再次可用时移除检出等待，恢复正常领取检查。停派期间停止复查，改约时废弃原检出预检结果。旧程序不识别此等待，部署切换前检查 `build.capabilities.checkout_wait`。
+
 [执行适配器](../symphony/execution_adapter.py) 可以在有版本约定的 Work 中调用宿主内部的 `adapter_admit` 核对当次提交授权，或用 `adapter_wait` 交还执行名额。两个入口都回读平台并检查当次所有者。等待凭证只保存稳定标识，不能包含密钥或可执行内容。
 
 1. [执行器](../symphony/execution.py) 发出 `HANDOFF`。状态机将等待标识、约定、登记时间和凭证写入 `intermediate`，进入 `WAITING_CONDITION`。既有停止流程取得凭证后才释放执行名额并停止计费。工作区由本单保留。

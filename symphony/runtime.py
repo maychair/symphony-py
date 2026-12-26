@@ -5,7 +5,7 @@ import asyncio
 import fcntl
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import gettempdir
@@ -56,6 +56,7 @@ class Runtime:
         self.executors: dict[str, Execution] = {}
         self.health: dict[str, dict] = {}
         self.condition_reader = None
+        self.checkout_probes: dict[str, Callable[[Task, str], Awaitable[str]]] = {}
         self.shadow = shadow
         self.draining = False
         self.admissions: dict[str, asyncio.Task] = {}
@@ -171,6 +172,45 @@ class Runtime:
             return None
         return "local"
 
+    async def _probe_checkout(self, task: Task, operation: str) -> bool:
+        scope = task.ref.source.platform_id
+        probe = self.checkout_probes.get(scope)
+        if not task.agreement or task.agreement.type == "research" or task.ref.kind != TaskKind.WORK:
+            return True
+        if not probe and not task.waiting_for_checkout():
+            return True
+        error = reason = ""
+        try:
+            if not probe:
+                raise ValueError("Restore issue_capacity_command to check this waiting checkout")
+            reason = await probe(task, operation)
+        except (ValueError, RuntimeError, OSError) as exc:
+            error = f"Checkout capacity check failed: {str(exc) or type(exc).__name__}"
+        self.reduce()
+        if (self.stop.is_set() or self.draining or self.health[scope].get("identity")
+                or self.journal.get(task.ref).version != task.version):
+            return False
+        if not error and not reason and not task.waiting_for_checkout():
+            return True
+        if reason and task.intermediate and task.intermediate.get("message") == reason:
+            return False
+        self.internal(TaskEvent(task=task.ref, kind=EventKind.RECEIPT, at=now_ms(), id="capacity:" + operation,
+                                data={"action": "checkout_capacity", "version": task.version,
+                                      "contract": task.agreement.ref, "reason": reason, "error": error}))
+        self.reduce()
+        return False
+
+    async def _check_checkouts(self):
+        if self.draining or self.shadow:
+            return
+        for task in self.journal.list_tasks():
+            if self.draining or self.stop.is_set():
+                return
+            if (task.phase == Phase.WAITING_CONDITION and task.stopped and task.waiting_for_checkout()
+                    and task.agreement and task.observation and task.agreement == task.observation.agreement
+                    and not self.health[task.ref.source.platform_id].get("identity")):
+                await self._probe_checkout(task, uuid.uuid4().hex)
+
     async def _admit(self, scope):
         platform = self.registry.platforms[scope]
         for task in self.journal.ready_tasks(scope):
@@ -202,6 +242,8 @@ class Runtime:
             current = self.journal.get(task.ref)
             if (not any(e.task == task.ref for e in events) or current.phase != Phase.READY or not current.stopped
                     or self.draining or self.stop.is_set()):
+                continue
+            if not await self._probe_checkout(current, owner):
                 continue
             active = [t for t in self.journal.list_tasks(scope) if not t.stopped and not t.ref.kind.retired]
             host = self._eligible_host(platform, current, active)
@@ -327,9 +369,9 @@ class Runtime:
                                         data={"action": "condition", "id": ident, "contract": task.agreement.ref,
                                               "error": ready[ident]}))
 
-    async def _conditions(self):
+    async def _conditions(self, check):
         while not self.stop.is_set():
-            await self._check_conditions()
+            await check()
             try:
                 await asyncio.wait_for(self.stop.wait(), 15)
             except TimeoutError:
@@ -356,7 +398,9 @@ class Runtime:
                         if not task.ref.kind.retired and not task.stopped:
                             await self.executors[task.ref.source.platform_id].recover(task)
                     if self.condition_reader:
-                        jobs.append(group.create_task(self._conditions()))
+                        jobs.append(group.create_task(self._conditions(self._check_conditions)))
+                    if self.checkout_probes or any(t.waiting_for_checkout() for t in self.journal.list_tasks()):
+                        jobs.append(group.create_task(self._conditions(self._check_checkouts)))
                     jobs.extend(group.create_task(self.notifications.serve(name, self.stop))
                                 for name in self.notifications.routes)
                     jobs.extend(group.create_task(self._effects()) for _ in range(max(1, len(self.registry.platforms))))

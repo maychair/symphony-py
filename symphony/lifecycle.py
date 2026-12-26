@@ -208,7 +208,9 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
                                 and d.ref not in task.consumed and _decision(task, d, obs)):
                             task.consumed.append(d.ref)
                 wait = task.intermediate
-                if wait and wait.get("continue_after") == "adapter":
+                if task.waiting_for_checkout():
+                    task.intermediate = None
+                elif wait and wait.get("continue_after") == "adapter":
                     if amendment and task.owns_adapter_wait():
                         wait["resume_contract"] = new.ref
                     else:
@@ -475,7 +477,21 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             message=f"{failure.action}: {failure.reason}", failure=failure,
         )
     elif event.kind == EventKind.RECEIPT:
-        if data.get("action") == "condition":
+        if data.get("action") == "checkout_capacity":
+            if (task.ref.kind != TaskKind.WORK or not task.stopped or data["version"] != before.version
+                    or not task.agreement or task.agreement.ref != data["contract"] or not old
+                    or old.agreement != task.agreement or task.question or task.cancelled_ref
+                    or not (before.phase == Phase.READY or
+                            before.phase == Phase.WAITING_CONDITION and task.waiting_for_checkout())):
+                return None
+            task.intermediate = None
+            if data.get("error"):
+                task.incident = f"checkout_failed@{at}"
+                task.last_error = data["error"]
+            elif data.get("reason"):
+                task.intermediate = dict(continue_after="checkout", contract=data["contract"],
+                                         message=data["reason"], since=at)
+        elif data.get("action") == "condition":
             wait = task.intermediate
             if (not wait or wait.get("continue_after") != "adapter" or wait["id"] != data.get("id")
                     or not task.stopped or task.phase != Phase.WAITING_CONDITION or task.restrictions
@@ -518,6 +534,12 @@ def advance(before: Task, event: TaskEvent, policy: Policy) -> Transition | None
             if "tokens" in data:
                 attempt.attempt_token_counts = data.get("attempt_token_counts", attempt.attempt_token_counts)
                 attempt.tokens = {k: max(attempt.tokens.get(k, 0), int(v)) for k, v in data["tokens"].items()}
+        elif event.kind == EventKind.HANDOFF and data.get("kind") == "checkout":
+            if (task.phase != Phase.RUNNING or task.ref.kind != TaskKind.WORK or not task.agreement
+                    or task.agreement.ref != data["contract"] or attempt.allocation_intent):
+                return None
+            task.intermediate = dict(continue_after="checkout", contract=data["contract"],
+                                     message=data["message"], since=at)
         elif event.kind == EventKind.HANDOFF and data.get("kind") == "adapter":
             if (task.phase != Phase.RUNNING or task.ref.kind != TaskKind.WORK or not task.agreement
                     or task.agreement.ref != data.get("contract") or task.question or task.manifest):

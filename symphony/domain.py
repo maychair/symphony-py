@@ -407,6 +407,9 @@ class Task(Record):
                     restrictions[name] = {**row, "at": at * 1000}
         return {**data, "restrictions": restrictions}
 
+    def waiting_for_checkout(self) -> bool:
+        return bool(self.intermediate and self.intermediate.get("continue_after") == "checkout")
+
     def owns_adapter_wait(self) -> bool:
         wait = self.intermediate
         if not wait or wait.get("continue_after") != "adapter" or not self.attempt or not self.agreement:

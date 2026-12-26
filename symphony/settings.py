@@ -40,7 +40,7 @@ def build_info():
             "capabilities": {"task_lifecycle": 1, "task_workflow": 2,
                              "journal": 1, "review_marker": 1, "review_journal": 4,
                              "delegated_authority": 1, "coordination": 1, "issue_checkout": 1,
-                             "adapter_wait": 1, "contract_amend": 1}}
+                             "adapter_wait": 1, "contract_amend": 1, "checkout_wait": 1}}
 
 
 def expand(value, env):
@@ -198,6 +198,10 @@ class Service:
         if type(slots) is not int or slots < 0:
             raise ValueError("Worker capacity must be a nonnegative integer")
         ws = raw.get("workspace") or {}
+        if "issue_capacity_command" in ws and (
+                not isinstance(ws["issue_capacity_command"], str) or not ws["issue_capacity_command"].strip()
+                or not ws.get("issue_checkout_command") or not ws.get("issue_cleanup_command")):
+            raise ValueError("issue_capacity_command requires a command and paired checkout and cleanup hooks")
         worker = raw.get("worker") or {}
         hosts = worker.get("ssh_hosts") or []
         if ((worker.get("host") or "local") != "local"
@@ -297,6 +301,8 @@ class Service:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
                                      repo.environment, self.binding, repo.instructions)
             slots = (repo.raw.get("agent") or {}).get("max_concurrent_agents", 10)
+            if worker.capacity_command:
+                runtime.checkout_probes[repo.name] = worker.checkout_capacity
             runtime.register_platform(repo.platform, slots, worker,
                                       state_slots=(repo.raw.get("agent") or {}).get("max_concurrent_agents_by_state"))
         return runtime

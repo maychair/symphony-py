@@ -195,6 +195,8 @@ Codex 通知中心正忙时，待决策、阻塞和故障消息在 Symphony 等�
 
 工作区和执行器均在调度服务本机运行。普通开发任务通过 `hooks.after_create` 准备 Git 检出。需要复用外部工作区管理器时，改用成对的 `workspace.issue_checkout_command` 与 `workspace.issue_cleanup_command`。宿主以单个 `$1` JSON 参数传入工单、授权项目、领取标识和上次回执。前者返回含绝对 `path` 的 JSON 回执，后者按同一归属幂等释放。纯调研跳过开发检出。`agent.finalization_retries` 约束关闭和归还的重试次数，默认 1，设为 0 时只执行首次尝试。耗尽后核实失败原因，通过 `resume` 释放 `finalization`。启动前和结束后的附加钩子已退役。曾在 SSH worker 上运行的任务，确认停止后进入本机派工。升级前仍须停止远端在途执行并核对凭证。
 
+外部检出有容量上限时，可加配 `workspace.issue_capacity_command`。该命令接收与领取命令相同的工单信息，只读核对全部交付项目。首次预检中的领取标识是临时值，已有租约沿用登记标识。命令输出 `{"available":true}` 表示资源可用，输出 `{"wait_for_capacity":"原因和恢复条件"}` 表示等待（非空字符串，最多 512 个字符）。实际领取时若名额已被占用，领取命令也可以返回同一等待结果。归属异常、配置错误或其他故障应以非零状态退出。等待期间保留已有检出，释放执行名额，服务每 15 秒复查资源，重新领取时复核平台授权。
+
 由服务管理员在仓库外创建 JSON 文件，将其绝对路径设为服务环境变量 `SYMPHONY_EXECUTION_CONFIG`。单仓和多仓服务均在启动和预检时读取它。移除工作流中的 `agent.backend`，将命令、模型和审查模型迁入适配器的 `options`。更换适配器前暂停派工并等待现有执行停止，再重启服务。
 
 内置执行适配器为 `symphony.transports:CodexAdapter` 和 `symphony.cursor_native:CursorAdapter`。从 OMP 升级时，先在旧部署停止现有执行，再切换适配器。保留原 Python 状态目录以读取已写入 SQLite 的 OMP 执行历史。外部 Elixir 和 OMP 日志应单独留档。已有待答记录沿用普通通知流程。

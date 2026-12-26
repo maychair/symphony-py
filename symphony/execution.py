@@ -33,6 +33,18 @@ class AgreementChanged(ValueError):
     pass
 
 
+class CheckoutUnavailable(Exception):
+    pass
+
+
+def capacity_reason(result):
+    if isinstance(result, dict) and set(result) == {"wait_for_capacity"}:
+        reason = result["wait_for_capacity"]
+        if isinstance(reason, str) and reason.strip() and len(reason) <= 512:
+            return reason
+    return ""
+
+
 class ValidatorStopUnconfirmed(ProtocolError):
     pass
 
@@ -181,6 +193,7 @@ class WorkerExecution:
         workspace = raw.get("workspace") or {}
         self.pool = WorkspacePool(workspace.get("root", self.directory / "workspaces"), workspace.get("max_workspaces"))
         self.checkout_command = workspace.get("issue_checkout_command")
+        self.capacity_command = workspace.get("issue_capacity_command")
         self.cleanup_command = workspace.get("issue_cleanup_command")
         if self.checkout_command and (not self.cleanup_command or (raw.get("hooks") or {}).get("after_create")):
             raise ValueError("issue_checkout_command requires issue_cleanup_command and replaces after_create")
@@ -199,7 +212,7 @@ class WorkerExecution:
             projects = [item.get("project", hint["project"]) for item in outputs if item["kind"] == "mr"]
             hint.update(acquisition=lease["acquisition"], checkout=lease["checkout"], projects=projects)
         env = {**self._env(), **self.environment, "SYMPHONY_OPERATION_ID": operation,
-               "WORKSPACE_TASK_OWNER": task.attempt.owner}
+               "WORKSPACE_TASK_OWNER": task.attempt.owner if task.attempt else ""}
         proc = await asyncio.create_subprocess_exec("bash", "-c", command, name, canonical(hint),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env, start_new_session=True)
         try:
@@ -213,10 +226,30 @@ class WorkerExecution:
             raise RuntimeError(f"{name} exited {proc.returncode}: {os.fsdecode(stderr[-512:]).strip()}")
         return stdout
 
+    async def checkout_capacity(self, task, operation):
+        lease = read_record(self.pool.lease_path(task))
+        if not isinstance(lease, dict) or lease and lease.get("task") != task.ref.key:
+            raise ValueError("Workspace owner record mismatch")
+        if not lease or lease.get("returned"):
+            lease = {"acquisition": operation, "checkout": {}}
+        elif (not lease.get("acquisition") or not isinstance(lease.get("checkout"), dict)
+              or not task.attempt or lease.get("owner") != task.attempt.owner):
+            raise ValueError("Cannot probe an unrelated or unmanaged checkout")
+        raw = await self._workspace_hook(task, lease, self.capacity_command, "issue_capacity_command", operation)
+        result = json.loads(raw)
+        if isinstance(result, dict) and set(result) == {"available"} and result["available"] is True:
+            return ""
+        reason = capacity_reason(result)
+        if not reason:
+            raise ValueError("Expected available=true or a checkout capacity reason")
+        return reason
+
     async def _checkout(self, task):
         lease = read_record(self.pool.lease_path(task))
         result = await self._workspace_hook(task, lease, self.checkout_command, "issue_checkout_command", task.attempt.id)
         checkout = json.loads(result)
+        if self.capacity_command and (reason := capacity_reason(checkout)):
+            raise CheckoutUnavailable(reason)
         if not isinstance(checkout, dict) or not isinstance(checkout.get("path"), str):
             raise ValueError("Checkout hook must return a JSON object with a path")
         cwd = Path(checkout["path"])
@@ -778,6 +811,10 @@ class WorkerExecution:
                 raise TimeoutError("Execution exceeded its remaining budget")
             if command in done:
                 await command
+        except CheckoutUnavailable as busy:
+            stop_signal.set()
+            self.event(task, EventKind.HANDOFF, {"id": ident, "kind": "checkout",
+                       "message": str(busy), "contract": task.agreement.ref})
         except AgreementChanged:
             stop_signal.set()
         except Exception as exc:
