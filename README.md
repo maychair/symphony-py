@@ -201,6 +201,8 @@ Codex 通知中心正忙时，待决策、阻塞和故障消息在 Symphony 等�
 
 Codex 适配器默认以 bypass 模式启动和恢复会话，允许完整文件系统访问，并且不请求交互审批。部署可在 `options` 中显式设置 `thread_sandbox` 和 `approval_policy`，例如 `workspace-write` 和 `never`。
 
+执行配置的 `options.models` 可以登记可选模型：每个条目提供 `model` 和可选的 `effort`，例如 `{"fast": {"model": "provider/fast", "effort": "low"}}`。Work 任务在 Issue 上带有一个 `symphony:model:<key>` 标签时，`ExecutionBinding` 会把对应设置合并进这次会话的适配器选项，因此从 `self.options` 读取 `model` 和 `effort` 的适配器都可按标签选择模型。同一任务有多个模型标签或标签未登记时拒绝启动；未带标签时保持适配器自身的默认值，审查任务不按标签改写选项。`options.models` 在启动和预检时校验。
+
 以下是配置结构示例。将模块和类替换为服务 Python 环境中已安装的实现。
 
 ```json
