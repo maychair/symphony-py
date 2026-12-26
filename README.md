@@ -238,6 +238,8 @@ uv run --locked symphony ./SERVICE.md --preflight
 uv run --locked symphony ./SERVICE.md --state-dir ./service-state --port 8080 --json-log
 ```
 
+服务清单可通过 `claim_urls` 限制新领取的任务，按完整 URL 匹配。省略的类别照常派工，空列表暂停该类别。例如 `{"claim_urls":{"review":[],"work":["https://gitlab.example/team/repo/-/issues/7"]}}` 只允许这一单 Work 领取。移除 `work` 键可恢复全部 Work，继续暂停 Review。修改自动重载，不中止现有执行，不改变工单授权、审查要求和交付记录。
+
 `--shadow` 用独立日志观察事件。使用 `--drain-file PATH` 时，该文件存在期间服务继续接收事件，停止新派工，处理在途交付与收尾，并回读结果未知的写入。
 
 扩展平台时，实现 `TaskPlatform` 的 `listen`、`read`、`state_callbacks` 和 `readback`，并注册平台实例。状态机根据事件决定下一步。运行时把状态与待执行的回调一起写入 SQLite，重试时按操作 ID 核对上次结果。[平台接口](symphony/platform.py) · [任务状态机](symphony/lifecycle.py) · [运行时](symphony/runtime.py)

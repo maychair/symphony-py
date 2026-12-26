@@ -122,6 +122,26 @@ async def test_admission_checks_the_fresh_state_against_its_limit(tmp_path):
     assert runtime.journal.get(allowed).attempt is not None
 
 
+@pytest.mark.asyncio
+async def test_claim_urls_limit_work_and_hold_reviews_without_cancelling(tmp_path):
+    runtime, platform = scheduler(tmp_path)
+    first = issue(platform, key="1")
+    second = issue(platform, key="2")
+    first.url = "https://example.org/1"
+    second.url = "https://example.org/2"
+    a, b = seed(runtime, first), seed(runtime, second)
+    runtime.claim_urls = {"work": frozenset({first.url}), "review": frozenset()}
+    await runtime._admit(platform.platform_id)
+    assert runtime.journal.get(a).attempt is not None
+    assert runtime.journal.get(b).attempt is None
+    review = Task(ref=TaskRef(source=second.source, kind=TaskKind.REVIEW), observation=second)
+    assert runtime._eligible_host(platform, review, []) is None
+    del runtime.claim_urls["work"]
+    await runtime._admit(platform.platform_id)
+    assert runtime.journal.get(b).attempt is not None
+    assert runtime._eligible_host(platform, review, []) is None
+
+
 def test_legacy_omp_counters_stay_bound_to_attempt_after_resave(tmp_path):
     runtime, platform = scheduler(tmp_path)
     ref = seed(runtime, issue(platform, key="1"))
@@ -395,7 +415,7 @@ def checkout_runtime(tmp_path, platform):
     repo = Repository("repo", tmp_path, {"workspace": workspace, "agent": {"max_concurrent_agents": 1}},
                       "", env, platform)
     service = SimpleNamespace(binding=SimpleNamespace(adapter=None, identity="fixture"), state=tmp_path,
-                              repositories=[repo], channels={})
+                              repositories=[repo], channels={}, claim_urls={})
     return Service.make_runtime(service)
 
 

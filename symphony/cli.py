@@ -102,6 +102,7 @@ async def reconfigure(service, runtime):
                     if before.raw.get("agent", {}).get(key) != repo.raw.get("agent", {}).get(key):
                         raise ValueError("Changing execution ownership requires a restart")
                 updates.append((before, repo, runtime.executors[before.name]))
+            runtime.claim_urls = replacement.claim_urls
             for before, repo, worker in updates:
                 worker.prompt, worker.raw = repo.prompt, repo.raw
                 before.prompt, before.raw = repo.prompt, repo.raw

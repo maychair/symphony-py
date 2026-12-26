@@ -52,6 +52,7 @@ class Runtime:
         self.notifications = Notifications(journal, channels or {})
         self.registry = Registry()
         self.capacity: dict[str, int] = {}
+        self.claim_urls: dict[str, frozenset[str]] = {}
         self.state_slots: dict[str, dict[str, int]] = {}
         self.executors: dict[str, Execution] = {}
         self.health: dict[str, dict] = {}
@@ -146,6 +147,7 @@ class Runtime:
                     task = self.journal.get(task.ref)
             scope = task.ref.source.platform_id
             if (task.phase == Phase.READY and task.stopped and not self.shadow and not self.draining
+                    and self._eligible_host(self.registry.platforms[scope], task, []) is not None
                     and self.capacity[scope] > 0 and scope not in self.admissions
                     and self.health[scope].get("admission_retry_at", 0) <= at):
                 job = asyncio.create_task(self._admit(scope))
@@ -163,6 +165,9 @@ class Runtime:
         scope = platform.platform_id
         policy = platform.policy
         if len(active) >= self.capacity[scope]:
+            return None
+        allowed = self.claim_urls.get(task.ref.kind)
+        if allowed is not None and (not task.observation or task.observation.url not in allowed):
             return None
         state = self._worker_state(task)
         limit = self.state_slots[scope].get(state) if state else None

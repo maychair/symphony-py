@@ -140,6 +140,14 @@ class Service:
         self.raw = WorkflowLoader(self.path).load().config
         self.state = (state or Path(self.raw.get("state_dir") or self.path.parent / ".symphony")).expanduser().resolve()
         self.channels = channels(self.raw.get("notifications", {}))
+        allowed = self.raw.get("claim_urls", {})
+        if not isinstance(allowed, dict) or any(
+            kind not in ("work", "review") or not isinstance(urls, list)
+            or any(not isinstance(url, str) or not url.strip() for url in urls)
+            for kind, urls in allowed.items()
+        ):
+            raise ValueError("claim_urls must map work or review to a list of task URLs")
+        self.claim_urls = {kind: frozenset(urls) for kind, urls in allowed.items()}
         self.repositories: list[Repository] = []
         self.binding = binding
 
@@ -297,6 +305,7 @@ class Service:
         if not self.binding:
             raise ValueError("Execution configuration required for a scheduler")
         runtime = Runtime(Journal(self.state / "tasks.sqlite3"), shadow=shadow, channels=self.channels)
+        runtime.claim_urls = self.claim_urls
         runtime.condition_reader = getattr(self.binding.adapter, "ready_conditions", None)
         for repo in self.repositories:
             worker = WorkerExecution(runtime, repo.platform, repo.raw, repo.prompt, self.state / "runs" / repo.name,
