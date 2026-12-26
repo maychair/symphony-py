@@ -382,3 +382,113 @@ async def test_reopened_waiting_question_notifies_once(tmp_path, monkeypatch, pr
         assert len(notes) == (0 if prebound else 1)
     rows = runtime.journal.lookup("SELECT status FROM outbox WHERE json_extract(body,'$.name')='request_input'")
     assert [row["status"] for row in rows] == ([] if prebound else ["done"])
+
+
+def checkout_runtime(tmp_path, platform):
+    from symphony.settings import Repository, Service
+    platform.policy = Policy(backend="fixture")
+    platform.required_callbacks = lambda: []
+    workspace = {"root": str(tmp_path / "pool"), "issue_cleanup_command": "true",
+                 "issue_capacity_command": 'echo "$1" >> "$PROBES"; cat "$CONTROL"',
+                 "issue_checkout_command": 'cat "$CONTROL"'}
+    env = {"CONTROL": str(tmp_path / "capacity.json"), "PROBES": str(tmp_path / "probes")}
+    repo = Repository("repo", tmp_path, {"workspace": workspace, "agent": {"max_concurrent_agents": 1}},
+                      "", env, platform)
+    service = SimpleNamespace(binding=SimpleNamespace(adapter=None, identity="fixture"), state=tmp_path,
+                              repositories=[repo], channels={})
+    return Service.make_runtime(service)
+
+
+def request_checkout(runtime, platform, key="1", research=False):
+    obs = issue(platform, key=key)
+    obs.url = "https://example/group/lib/issues/" + key
+    obs.agreement = Agreement(ref="A", source_version="v1", authorizer="owner", acceptor="owner",
+        type="research" if research else "development", criteria=["works"],
+        deliverables=[{"id": "main", "kind": "report"} if research else {"id": "main", "kind": "mr", "project": "group/lib"}])
+    from symphony.platform import observation_event
+    ref = TaskRef(source=obs.source)
+    runtime.internal(observation_event(ref, obs, None, "initial"))
+    runtime.reduce()
+    return ref
+
+
+@pytest.mark.asyncio
+async def test_checkout_capacity_wait_before_claim_survives_restart_and_checks_fresh_authority(tmp_path):
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    control = tmp_path / "capacity.json"
+    control.write_text('{"wait_for_capacity":"lib: no free slots"}')
+    ref = request_checkout(runtime, platform)
+    await runtime._admit("repo")
+    waiting = runtime.journal.get(ref)
+    assert waiting.phase == Phase.WAITING_CONDITION and waiting.attempt is None
+    assert waiting.intermediate["continue_after"] == "checkout"
+    assert not waiting.charging and not runtime.journal.lookup("SELECT 1 FROM outbox")
+    assert json.loads((tmp_path / "probes").read_text())["projects"] == ["group/lib"]
+    assert not (tmp_path / "pool").exists()
+    runtime = checkout_runtime(tmp_path, platform)
+    await runtime._check_checkouts()
+    assert runtime.journal.get(ref).version == waiting.version
+    control.write_text('{"available":true}')
+    runtime.draining = True
+    await runtime._check_checkouts()
+    assert runtime.journal.get(ref).phase == Phase.WAITING_CONDITION
+    runtime.draining = False
+    await runtime._check_checkouts()
+    ready = runtime.journal.get(ref)
+    assert ready.phase == Phase.READY and not ready.intermediate and ready.used_ms == 0
+    platform.records["1"].routed = False
+    await runtime._admit("repo")
+    assert runtime.journal.get(ref).attempt is None
+
+
+@pytest.mark.asyncio
+async def test_waiting_checkout_does_not_block_research_or_take_a_slot(tmp_path):
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    (tmp_path / "capacity.json").write_text('{"wait_for_capacity":"no slots"}')
+    first = request_checkout(runtime, platform)
+    await runtime._admit("repo")
+    second = request_checkout(runtime, platform, "2", research=True)
+    await runtime._admit("repo")
+    assert runtime.journal.get(first).phase == Phase.WAITING_CONDITION
+    assert runtime.journal.get(second).phase == Phase.RUNNING
+    assert len((tmp_path / "probes").read_text().splitlines()) == 1
+
+
+@pytest.mark.asyncio
+async def test_checkout_race_parks_without_session_and_reuses_lease(tmp_path):
+    import asyncio
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    control = tmp_path / "capacity.json"
+    control.write_text('{"available":true}')
+    ref = request_checkout(runtime, platform)
+    await runtime._admit("repo")
+    task = runtime.journal.get(ref)
+    assert task.phase == Phase.RUNNING
+    control.write_text('{"wait_for_capacity":"last slot taken"}')
+    worker = runtime.executors["repo"]
+    await worker._work(task, asyncio.Event())
+    parked = runtime.journal.get(ref)
+    assert parked.phase == Phase.WAITING_CONDITION and parked.stopped and not parked.charging
+    assert not parked.incident and parked.attempt.stop_evidence
+    assert not parked.attempt.allocation_intent and not parked.attempt.thread
+    control.write_text('{"available":true}')
+    await runtime._check_checkouts()
+    await runtime._admit("repo")
+    assert runtime.journal.get(ref).generation == 2
+    probe = json.loads((tmp_path / "probes").read_text().splitlines()[-1])
+    assert probe["acquisition"] == task.attempt.id
+
+
+@pytest.mark.asyncio
+async def test_invalid_checkout_probe_is_not_a_capacity_wait(tmp_path):
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    (tmp_path / "capacity.json").write_text('{"available":"false"}')
+    ref = request_checkout(runtime, platform)
+    await runtime._admit("repo")
+    task = runtime.journal.get(ref)
+    assert task.phase == Phase.FAILED and "capacity" in task.last_error
+    assert not task.intermediate and not task.attempt
