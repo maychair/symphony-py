@@ -236,8 +236,10 @@ class WorkerExecution:
         if not lease or lease.get("returned"):
             lease = {"acquisition": operation, "checkout": {}}
         elif (not lease.get("acquisition") or not isinstance(lease.get("checkout"), dict)
-              or not task.attempt or lease.get("owner") != task.attempt.owner):
+              or not task.attempt or not lease.get("owner")):
             raise ValueError("Cannot probe an unrelated or unmanaged checkout")
+        elif lease["owner"] != task.attempt.owner and not self._previous(task).get("stop"):
+            raise ValueError("Checkout is reserved by an unconfirmed execution")
         raw = await self._workspace_hook(task, lease, self.capacity_command, "issue_capacity_command", operation)
         result = json.loads(raw)
         if isinstance(result, dict) and set(result) == {"available"} and result["available"] is True:

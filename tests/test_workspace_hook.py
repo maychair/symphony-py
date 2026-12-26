@@ -56,6 +56,8 @@ async def test_managed_checkout_is_revalidated_on_resume_and_released_only_after
     worker.runtime.draining = True
     await worker._work(task, asyncio.Event())
     worker.runtime.draining = False
+    worker.capacity_command = 'echo \'{"available":true}\''
+    assert await worker.checkout_capacity(task, "probe") == ""
     task.generation = 3
     task.attempt = task.attempt.model_copy(update={"owner": "three", "id": "third", "generation": 3})
     await worker._work(task, asyncio.Event())
