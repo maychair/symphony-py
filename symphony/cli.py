@@ -108,6 +108,7 @@ async def reconfigure(service, runtime):
                 runtime.capacity[repo.name] = repo.raw.get("agent", {}).get("max_concurrent_agents", 10)
                 before.platform.policy.budget_ms = repo.platform.policy.budget_ms
                 before.platform.policy.finalization_retries = repo.platform.policy.finalization_retries
+                before.platform.policy.review_notice_retries = repo.platform.policy.review_notice_retries
                 if hasattr(before.platform, "interval"):
                     before.platform.interval = repo.platform.interval
         except Exception as exc:
