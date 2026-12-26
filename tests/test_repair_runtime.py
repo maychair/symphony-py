@@ -550,3 +550,22 @@ async def test_broken_lease_blocks_only_its_own_checkout(tmp_path):
     second = request_checkout(runtime, platform, "2")
     await runtime._admit("repo")
     assert runtime.journal.get(second).phase == Phase.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_closed_issue_drops_checkout_wait_without_claiming_it(tmp_path):
+    from symphony.platform import observation_event
+    platform = Platform()
+    runtime = checkout_runtime(tmp_path, platform)
+    ref = request_checkout(runtime, platform)
+    (tmp_path / "capacity.json").write_text('{"wait_for_capacity":"no slots"}')
+    await runtime._admit("repo")
+    waiting = runtime.journal.get(ref)
+    assert waiting.waiting_for_checkout()
+    closed = waiting.observation.model_copy(update={"closed_at": "now", "native_state": "closed"})
+    runtime.internal(observation_event(ref, closed, waiting.observation, "closed"))
+    runtime.reduce()
+    await runtime._check_checkouts()
+    task = runtime.journal.get(ref)
+    assert task.phase == Phase.CANCELLED and not task.attempt and not task.intermediate
+    assert len((tmp_path / "probes").read_text().splitlines()) == 1

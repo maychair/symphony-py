@@ -272,6 +272,8 @@ def _issue_observed(task: Task, obs: Observation, old: Observation | None, polic
             task.accepted_ref = task.acceptance_source = ""
         _hold(task, "cancel_source", "decision", task.cancelled_ref, time_us,
               when=bool(task.cancelled_ref) and task.cancelled_ref not in refs)
+    if task.waiting_for_checkout() and (obs.native_state == "closed" or task.cancelled_ref):
+        task.intermediate = None
     if task.intermediate:
         url = task.intermediate.get("url")
         if (task.intermediate.get("continue_after") == "merged" and url in obs.delivered
