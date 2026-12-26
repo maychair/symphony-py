@@ -19,7 +19,7 @@ from symphony.journal import Journal
 from symphony.lifecycle import advance
 from symphony.logging_ import get_logger
 from symphony.notifications import Channel, Notifications
-from symphony.platform import ObsoleteReviewNotice, Registry, TaskPlatform, now_ms
+from symphony.platform import ObsoleteReviewNotice, Registry, ReviewNoticeReadError, TaskPlatform, now_ms
 
 log = get_logger(__name__)
 
@@ -349,7 +349,7 @@ class Runtime:
             log.error("callback.failed", repository=task.ref.source.platform_id, key=task.ref.source.key,
                       operation=call.id, callback=call.name, error=str(error))
             retry_at = max(getattr(error, "retry_at", 0), now_ms() + 3000)
-            self._defer(call, str(error), retry_at, uncertain=sending,
+            self._defer(call, str(error), retry_at, uncertain=sending and not isinstance(error, ReviewNoticeReadError),
                         invalid_evidence=isinstance(error, InvalidReviewEvidence))
 
     async def _effects(self) -> None:

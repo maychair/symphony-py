@@ -185,3 +185,50 @@ async def test_unconfirmed_write_only_reads_back_until_the_limit(reviews):
     assert saved.phase == Phase.FAILED
     assert reviews.platform.add_note.await_count == 1
     assert reviews.restart().journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+async def test_transient_review_read_before_write_retries_only_until_confirmed(reviews):
+    task = reviews.waiting("Provide the test result")
+    read = reviews.platform.read_tasks
+    read.side_effect = [OSError("temporary outage"), read.return_value]
+    await dispatch(reviews.runtime)
+    row = reviews.runtime.journal.callback_for_target(task.ref, task.question["id"])
+    assert row["status"] == "pending" and not reviews.notes
+    saved = await dispatch(reviews.restart())
+    assert read.await_count == 2 and len(reviews.notes) == 1
+    assert saved.question["notice_ref"] == reviews.notes[0]["url"]
+    assert reviews.restart().journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+async def test_policy_change_before_notice_reports_failure_on_same_assignment(reviews):
+    reviews.platform.policy = reviews.platform.policy.model_copy(update={"managed_delivery": True})
+    task = reviews.waiting("Provide the test result")
+    changed = task.observation.model_copy(update={"review_revision": "new-policy"})
+    reviews.platform.read_tasks.return_value = [(task.ref, changed)]
+    rt = reviews.runtime
+    await dispatch(rt)
+    rt.internal(observation_event(task.ref, changed, task.observation, "refreshed"))
+    rt.reduce()
+    saved = rt.journal.get(task.ref)
+    assert saved.phase == Phase.FAILED and "policy" in saved.last_error and not saved.question
+    row = rt.journal.callback_for_target(task.ref, task.question["id"])
+    assert row["status"] == "blocked" and not reviews.notes
+    assert reviews.restart().journal.next_call(10**15) is None
+
+
+@pytest.mark.asyncio
+async def test_new_revision_supersedes_notice_and_allows_review_of_new_code(reviews):
+    reviews.platform.policy = reviews.platform.policy.model_copy(update={"managed_delivery": True})
+    task = reviews.waiting("Provide the test result")
+    changed = task.observation.model_copy(update={"review_revision": "new-head", "review_inputs": {"head": "new"}})
+    reviews.platform.read_tasks.return_value = [(task.ref, changed)]
+    rt = reviews.runtime
+    await dispatch(rt)
+    rt.internal(observation_event(task.ref, changed, task.observation, "refreshed"))
+    rt.reduce()
+    saved = rt.journal.get(task.ref)
+    assert saved.phase == Phase.READY and not saved.last_error and not saved.question
+    row = rt.journal.callback_for_target(task.ref, task.question["id"])
+    assert row["status"] == "obsolete" and not reviews.notes

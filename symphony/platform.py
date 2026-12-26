@@ -25,6 +25,14 @@ class ObsoleteReviewNotice(ValueError):
     pass
 
 
+class ReviewNoticeReadError(RuntimeError):
+    """A source check failed before the first possible write."""
+
+    def __init__(self, error: Exception):
+        super().__init__(str(error))
+        self.retry_at = getattr(error, "retry_at", 0)
+
+
 def now_ms() -> int:
     return time.time_ns() // 1_000_000
 

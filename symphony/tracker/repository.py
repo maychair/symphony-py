@@ -16,7 +16,7 @@ from symphony.domain import (
     canonical, digest, required_changes, validate_review_evidence,
 )
 from symphony.platform import (
-    ObservationCursor, ObsoleteReviewNotice, StateCallback, TaskPlatform, allows_close, confirm_closure,
+    ObservationCursor, ObsoleteReviewNotice, ReviewNoticeReadError, StateCallback, TaskPlatform, allows_close, confirm_closure,
     confirm_issue_publication, needs_notice, now_ms, owns_review,
 )
 from symphony.tracker.decisions import MARKER, draft_contract, issue_decisions, note_ref, parse_block, timestamp_us, trailer
@@ -887,10 +887,17 @@ class RepositoryPlatform(TaskPlatform):
                     raise ValueError("Review already delivered or final marker missing")
         elif task.ref.kind == TaskKind.REVIEW:
             from symphony.execution import workspace_failure
-            fresh = dict(await self.read_tasks(ref))[task.ref]
+            try:
+                fresh = dict(await self.read_tasks(ref))[task.ref]
+            except Exception as error:
+                raise ReviewNoticeReadError(error) from error
             if (fresh.native_state not in {"open", "opened"} or fresh.marked_comments
-                    or not owns_review(fresh, task.attempt.input_version)):
+                    or not fresh.assigned_review or fresh.prior_review):
                 raise ObsoleteReviewNotice("Review evidence request no longer applies")
+            if fresh.review_revision != task.attempt.input_version:
+                if self.policy.managed_delivery and task.attempt.review_inputs == fresh.review_inputs:
+                    raise InvalidReviewEvidence("Review policy changed. Verify the new policy before reassigning the review.")
+                raise ObsoleteReviewNotice("Review revision changed before evidence delivery")
             if not self.policy.publish_results or not task.stopped or workspace_failure(task.review_result or {}):
                 raise InvalidReviewEvidence("Verify review permissions and workspace before requesting evidence.")
         await self.add_note(ref, self._text(call), call.name != "publish_artifact" and task.ref.kind == TaskKind.REVIEW)
