@@ -14,7 +14,7 @@ from typing import Protocol
 
 from pydantic import JsonValue
 
-from symphony.domain import Task, digest
+from symphony.domain import Task, TaskKind, digest
 
 
 class ProtocolError(RuntimeError):
@@ -22,6 +22,52 @@ class ProtocolError(RuntimeError):
 
 
 HostTool = Callable[[str, dict], Awaitable[JsonValue]]
+
+MODEL_LABEL = "symphony:model:"
+
+
+def validate_model_options(options):
+    models = options.get("models", {})
+    if not isinstance(models, dict):
+        raise ValueError("Deployment options.models must map label names to model settings")
+    for name, setting in models.items():
+        if (not isinstance(name, str) or not name or not isinstance(setting, dict)
+                or not isinstance(setting.get("model"), str) or not setting["model"]
+                or not (setting.get("effort") is None or isinstance(setting["effort"], str))):
+            raise ValueError(f"Invalid model settings for symphony:model:{name}")
+
+
+def task_model_options(options, task):
+    """Return the model and effort selected by a task's symphony:model label."""
+    if task.ref.kind == TaskKind.REVIEW:
+        return {}
+    observation = task.observation
+    source_data = observation.source_data if observation is not None else {}
+    labels = source_data.get("labels", []) if isinstance(source_data, dict) else []
+    names = sorted({
+        label[len(MODEL_LABEL):]
+        for label in labels
+        if isinstance(label, str) and label.startswith(MODEL_LABEL)
+    })
+    if len(names) > 1:
+        raise ValueError("Only one symphony:model label may be set: " + ", ".join(names))
+    if not names:
+        return {}
+    key = names[0]
+    if not key:
+        raise ValueError("symphony:model label requires a name")
+    choices = options.get("models")
+    choice = choices.get(key) if isinstance(choices, dict) else None
+    if not isinstance(choice, dict):
+        raise ValueError(f"Unknown symphony:model label: {key}")
+    model = choice.get("model")
+    effort = choice.get("effort")
+    if not isinstance(model, str) or not model or not (effort is None or isinstance(effort, str)):
+        raise ValueError(f"Invalid model settings for symphony:model:{key}")
+    override = {"model": model}
+    if effort is not None:
+        override["effort"] = effort
+    return override
 
 
 class _SessionLifecycle(Protocol):
@@ -152,8 +198,15 @@ class ExecutionBinding:
         if (not isinstance(options, dict) or type(timeout) is not int or timeout <= 0
                 or not isinstance(keys, list) or not all(isinstance(k, str) and k.isidentifier() for k in keys)):
             raise ValueError("Invalid execution options, timeout or environment list")
+        validate_model_options(options)
         return cls(digest([target, options, keys]), factory(options), timeout, tuple(keys))
 
     def session(self, request: SessionRequest) -> SessionView:
         request.env.update({k: os.environ[k] for k in self.pass_env if k in os.environ})
+        override = task_model_options(self.adapter.options, request.task)
+        if override:
+            # Give this session a merged view of the options without mutating the
+            # deployment adapter shared by other tasks.
+            adapter = type(self.adapter)({**self.adapter.options, **override})
+            return adapter.session(request)
         return self.adapter.session(request)

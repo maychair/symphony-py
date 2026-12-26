@@ -5,9 +5,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from symphony.domain import EventKind
+from symphony.domain import EventKind, Observation, SourceRef, Task, TaskKind, TaskRef
 from symphony.execution import WorkerExecution
-from symphony.execution_adapter import ExecutionBinding
+from symphony.execution_adapter import ExecutionAdapter, ExecutionBinding, task_model_options
 from symphony.settings import Service
 from symphony.transports import CodexNative
 
@@ -40,7 +40,7 @@ async def test_service_injects_external_adapter(tmp_path, monkeypatch):
         runtime = service.make_runtime()
         worker = runtime.executors[repo["id"]]
         assert worker.binding.identity == repo["backend"]
-        request = SimpleNamespace(env={})
+        request = SimpleNamespace(env={}, task=task_with_labels())
         session = worker.binding.session(request)
         assert request.env == {"EXAMPLE_WORKER_ENV": "passed"}
         assert (session.model, session.effort, session.pid, session.can_halt) == ("selected", "passed", None, True)
@@ -107,3 +107,92 @@ async def test_preflight_rejects_nonlocal_worker(tmp_path, worker):
     binding = SimpleNamespace(identity="fixture")
     with pytest.raises(ValueError, match="Worker host must be local"):
         await Service(workflow, tmp_path / "state", binding=binding).load()
+
+
+class EchoAdapter(ExecutionAdapter):
+    def session(self, request):
+        return SimpleNamespace(model=self.options.get("model"), effort=self.options.get("effort"))
+
+
+def task_with_labels(*labels, kind=TaskKind.WORK):
+    source = SourceRef(platform_id="example", scope="1", kind="issue", key="1")
+    return Task(
+        ref=TaskRef(source=source, kind=kind),
+        observation=Observation(source=source, source_data={"labels": list(labels)}),
+    )
+
+
+def test_task_model_label_selects_model_and_effort():
+    options = {
+        "model": "provider/default",
+        "effort": "medium",
+        "models": {
+            "fast": {"model": "provider/fast", "effort": "low"},
+            "default-effort": {"model": "provider/default-effort"},
+        },
+    }
+
+    assert task_model_options(options, task_with_labels("symphony:ready")) == {}
+    assert task_model_options(options, task_with_labels("symphony:model:fast")) == {
+        "model": "provider/fast",
+        "effort": "low",
+    }
+    assert task_model_options(options, task_with_labels("symphony:model:default-effort")) == {
+        "model": "provider/default-effort",
+    }
+
+
+def test_execution_binding_applies_task_model_label():
+    options = {
+        "model": "provider/default",
+        "effort": "medium",
+        "models": {"fast": {"model": "provider/fast", "effort": "low"}},
+    }
+    binding = ExecutionBinding("identity", EchoAdapter(options), 3600000, ())
+    request = SimpleNamespace(task=task_with_labels("symphony:model:fast"), env={})
+
+    selected = binding.session(request)
+    default = binding.session(SimpleNamespace(task=task_with_labels("symphony:ready"), env={}))
+
+    assert (selected.model, selected.effort) == ("provider/fast", "low")
+    assert (default.model, default.effort) == ("provider/default", "medium")
+
+
+def test_task_model_label_rejects_conflicts_and_unknown_names():
+    options = {"model": "provider/default", "models": {"fast": {"model": "provider/fast"}}}
+
+    with pytest.raises(ValueError, match="Only one symphony:model label"):
+        task_model_options(
+            options,
+            task_with_labels("symphony:model:fast", "symphony:model:slow"),
+        )
+    with pytest.raises(ValueError, match="Unknown symphony:model label: missing"):
+        task_model_options(options, task_with_labels("symphony:model:missing"))
+    with pytest.raises(ValueError, match="symphony:model label requires a name"):
+        task_model_options(options, task_with_labels("symphony:model:"))
+
+
+def test_task_model_label_does_not_override_review_options():
+    options = {
+        "model": "provider/default",
+        "effort": "medium",
+        "review": {"model": "provider/review", "effort": "high"},
+        "models": {"fast": {"model": "provider/fast", "effort": "low"}},
+    }
+    review = task_with_labels("symphony:model:fast", kind=TaskKind.REVIEW)
+    binding = ExecutionBinding("identity", EchoAdapter(options), 3600000, ())
+
+    assert task_model_options(options, review) == {}
+    selected = binding.session(SimpleNamespace(task=review, env={}))
+    assert selected.model == "provider/default"
+
+
+def test_execution_config_rejects_invalid_model_settings(tmp_path):
+    config = tmp_path / "execution.json"
+    config.write_text(json.dumps({
+        "adapter": "symphony.transports:CodexAdapter",
+        "options": {"command": "codex app-server", "models": {"bad": {"model": ""}}},
+    }))
+
+    with pytest.raises(ValueError, match="Invalid model settings for symphony:model:bad"):
+        ExecutionBinding.load(str(config))
