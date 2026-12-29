@@ -252,3 +252,60 @@ async def test_only_owner_can_request_another_review_at_a_fixed_version(github):
     done = await read("second")
     assert done.phase == Phase.COMPLETED and done.review_url == notes[-1]["html_url"]
     assert len(runtime.journal.list_tasks("lib")) == 1
+
+
+@pytest.mark.asyncio
+async def test_owner_retries_current_evidence_notice_once(github):
+    service, _, lib, _, pr, _, change, comments = github
+    runtime = service.make_runtime()
+    ref = TaskRef(source=pr, kind=TaskKind.REVIEW)
+    change["requested_reviewers"] = [{"id": 42, "login": "owner"}]
+
+    async def read(serial):
+        await runtime.accept(lib, await lib.read_events(pr, serial), None)
+        runtime.reduce()
+        return runtime.journal.get(ref)
+
+    ready = await read("assigned")
+    runtime.internal(TaskEvent(task=ref, kind=EventKind.CLAIM, id="claim", owner="reviewer", attempt_id="one",
+                               source_version=ready.observation.review_revision, data={"version": ready.version}, at=1))
+    runtime.reduce()
+    task = runtime.journal.get(ref)
+    worker = runtime.executors["lib"]
+    worker.event(task, EventKind.SUBMITTED, {"status": "needs_input", "missing": ["Check parent"]})
+    worker.event(task, EventKind.STOPPED, evidence="exit")
+    waiting = runtime.journal.get(ref)
+    notice = SimpleNamespace(transition=SimpleNamespace(after=waiting), name="request_input")
+    await lib.add_note(pr, lib._text(notice), False)
+    notes = comments["/issues/9/comments"]
+    url = notes[-1]["html_url"]
+    worker.event(waiting, EventKind.RECEIPT, {"action": "request_input", "question": "one",
+                                               "posted_at": 2, "native_id": 1}, evidence=url)
+    waiting = runtime.journal.get(ref)
+    await lib.add_note(pr, "Evidence provided", False)
+    assert (await read("ordinary")).phase == Phase.WAITING_INPUT
+    args = (service, [waiting], lib.url(pr), "rereview", {})
+    preview = await decide(*args, None)
+    assert preview["data"]["previous"] == url
+    notes[0]["user"] = {"id": 10}
+    with pytest.raises(ValueError):
+        await decide(*args, preview["fingerprint"])
+    notes[0]["user"] = {"id": 42}
+    change["head"]["sha"] = "d" * 40
+    with pytest.raises(ValueError):
+        await decide(*args, preview["fingerprint"])
+    change["head"]["sha"] = "b" * 40
+    await lib.add_note(pr, trailer("workflow", {"action": "rereview", "data": preview["data"]}), False)
+    notes[-1]["user"] = {"id": 10}
+    assert (await read("unauthorized")).phase == Phase.WAITING_INPUT
+    notes.pop()
+    await decide(*args, preview["fingerprint"])
+    with pytest.raises(ValueError):
+        await decide(*args, preview["fingerprint"])
+    retry = await read("retry")
+    assert retry.phase == Phase.READY and not retry.question
+    assert retry.observation.review_marker != ready.observation.review_marker
+    context = await lib.review_context(retry)
+    assert [n["body"] for n in context["untrusted_evidence"]] == [notes[0]["body"], "Evidence provided"]
+    await lib.add_note(pr, "Passed\n\n" + retry.observation.review_marker, False)
+    assert (await read("result")).phase == Phase.COMPLETED

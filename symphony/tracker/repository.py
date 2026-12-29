@@ -505,32 +505,59 @@ class RepositoryPlatform(TaskPlatform):
         marker = self.review_marker(work)
         marked = {}
         request = pending = None
+        notice = None
         for note in sorted(notes, key=lambda n: n["id"]):
             if note.get("system") or note.get("state") or not note.get("url"):
                 continue
             body = (note.get("body") or "").rstrip()
             actor = str((note.get("author") or {}).get("id") or "")
             if not self.review_publisher or actor == self.review_publisher:
+                if _STATUS_NOTE.search(body):
+                    notice = note["url"]
+                    continue
                 if pending and body.endswith("\n\n" + pending[0]):
                     marker, request = pending
                     marked, pending = {}, None
                 if body.endswith("\n\n" + marker):
+                    notice = None
                     marked[note["url"]] = body
                     continue
             created = timestamp_us(note.get("created_at"))
-            if (not marked or not self.review_publisher or actor != self.policy.assignee
+            if (not self.review_publisher or actor != self.policy.assignee
                     or not created or created != timestamp_us(note.get("updated_at"))):
                 continue
             _, payload = parse_block(body, {"workflow"}, final=True) or ("", {})
             data = payload.get("data")
             if (payload.get("action") == "rereview" and isinstance(data, dict)
-                    and isinstance(data.get("previous"), str) and data["previous"] in marked
+                    and isinstance(data.get("previous"), str)
+                    and (data["previous"] in marked or data["previous"] == notice)
                     and isinstance(data.get("revision"), dict)):
                 decision = Decision(action="rereview", actor=actor, at=created, ref=note_ref(note), data=data)
+                if data["previous"] == notice:
+                    task = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
+                    if not task or (decision.ref not in task.consumed and
+                                    (data["revision"] != fixed or self.evidence_notice(task, notes, fixed) != notice)):
+                        continue
+                notice = None
                 pending = self.review_marker({**work, "request": decision.ref}), decision
         if pending and pending[1].data["revision"] == fixed:
             return pending[0], {}, pending[1]
         return marker, marked, request
+
+    def evidence_notice(self, task, notes, fixed):
+        if not (task and task.phase == Phase.WAITING_INPUT and task.stopped and task.attempt
+                and task.attempt.review_inputs == fixed and task.question and task.question.get("kind") == "evidence"):
+            return ""
+        url = task.question.get("notice_ref")
+        if not url:
+            return ""
+        expected = self._review_notice(task)
+        for note in notes:
+            if (note.get("url") == url and not note.get("system") and not note.get("state")
+                    and str((note.get("author") or {}).get("id")) == self.review_publisher
+                    and (note.get("body") or "").rstrip() == expected):
+                return url
+        return ""
 
     async def review_context(self, task):
         """Read the pinned native diff with the repository's verified tracker identity."""
@@ -571,7 +598,21 @@ class RepositoryPlatform(TaskPlatform):
         fixed = snapshot.review_inputs
         record = {"base": fixed["base"], "head": fixed["head"], "target_branch": fixed["target"],
                   "policy_sha": self.instructions, "round": task.generation, "work": snapshot.source_data["work"]}
-        return {"url": snapshot.url, "revision": fixed, "record": record, "files": result, "marker": snapshot.review_marker}
+        context = {"url": snapshot.url, "revision": fixed, "record": record, "files": result, "marker": snapshot.review_marker}
+        if snapshot.decisions:
+            request = snapshot.decisions[-1]
+            notes = sorted(await self.notes(ref), key=lambda n: n["id"])
+            evidence = []
+            for note in notes:
+                if note.get("system") or note.get("state") or note.get("internal") or note.get("confidential"):
+                    continue
+                if note_ref(note) == request.ref:
+                    break
+                if note.get("url") == request.data["previous"] or evidence:
+                    evidence.append({"url": note["url"], "body": note["body"]})
+            if evidence and _STATUS_NOTE.search(evidence[0]["body"].rstrip()):
+                context["untrusted_evidence"] = evidence
+        return context
 
     async def listen(self, cursor: dict, emit) -> None:
         observed = ObservationCursor(cursor, self.previous, prefix="poll:")
@@ -629,11 +670,17 @@ class RepositoryPlatform(TaskPlatform):
                         or not system and actor and str(actor) != obj["author"]
                         and (body or state in {"CHANGES_REQUESTED", "COMMENTED"})):
                     prior = True
+            source_data = {"reviewer_login": obj.get("reviewer_login", ""), "work": work}
+            if assigned and not marked:
+                previous = self.previous(TaskRef(source=ref, kind=TaskKind.REVIEW))
+                notice = self.evidence_notice(previous, notes, fixed)
+                if notice and (not request or request.data["previous"] != notice):
+                    source_data["evidence_notice"] = notice
             return Observation(**common, assigned_review=assigned, prior_review=prior and not requested,
                                decisions=[request] if request else [],
                                marked_comments=marked, review_marker=marker, review_inputs=fixed,
                                review_revision=digest([fixed, self.instructions]),
-                               source_data={"reviewer_login": obj.get("reviewer_login", ""), "work": work})
+                               source_data=source_data)
         archived = None
         previous = self.previous(TaskRef(source=ref)) if obj["state"] == "closed" else None
         historical_agreement = previous.agreement if previous else None
@@ -820,17 +867,22 @@ class RepositoryPlatform(TaskPlatform):
                     "请核对后确认这个版本的约定。\n\n" + trailer("candidate", payload))
         q = task.question
         if task.ref.kind == TaskKind.REVIEW:
-            login = task.observation.source_data.get("reviewer_login", "")
-            mention = f"@{login} " if re.fullmatch(r"[A-Za-z0-9_][\w.-]*", login) else ""
-            gaps = q.get("missing") or []
-            findings = q.get("confirmed") or []
-            validate_review_evidence(gaps, findings)
-            marker = digest([task.observation.source_data["work"], task.generation, sorted(g.lower() for g in gaps)])
-            return (f"{mention}Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
-                    + "\n".join("- " + line for line in (*findings, *gaps)) +
-                    "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
+            return self._review_notice(task)
         message = markdown(q)
         return message + f"\n\n<!-- symphony-question:{call.id} -->\n" + MARKER
+
+    @staticmethod
+    def _review_notice(task):
+        q = task.question
+        login = task.observation.source_data.get("reviewer_login", "")
+        mention = f"@{login} " if re.fullmatch(r"[A-Za-z0-9_][\w.-]*", login) else ""
+        gaps = q.get("missing") or []
+        findings = q.get("confirmed") or []
+        validate_review_evidence(gaps, findings)
+        marker = digest([task.observation.source_data["work"], task.generation, sorted(g.lower() for g in gaps)])
+        return (f"{mention}Symphony 自动审查需要补充证据（第 {task.generation} 轮）。\n\n"
+                + "\n".join("- " + line for line in (*findings, *gaps)) +
+                "\n\n请补齐上述证据后重新发起审查。\n\n" + f"<!-- symphony-review-wait:{marker} -->\n" + MARKER)
 
     async def readback(self, call: Invocation) -> Readback:
         task, name = call.transition.after, call.name

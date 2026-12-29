@@ -217,11 +217,11 @@ async def decide(service: Service, tasks: list[Task], url: str, action: str, dat
     obs = (await platform.read_tasks(ref))[0][1]
     if review:
         owner = platform.policy.assignee
+        previous = obs.source_data.get("evidence_notice") or next(iter(obs.marked_comments), "")
         if (data != {} or not owner.isdecimal() or not platform.review_publisher
-                or not platform.policy.publish_results or not obs.marked_comments
+                or not platform.policy.publish_results or not previous
                 or obs.native_state != platform.open_state or task and not task.stopped):
-            raise ValueError("Rereview requires an open change, a published result and a configured owner")
-        previous = next(iter(obs.marked_comments))
+            raise ValueError("Rereview requires an open change, a published result or current evidence notice, and a configured owner")
         decision = {"action": action, "data": {"previous": previous, "revision": obs.review_inputs}}
     else:
         restriction = task.restrictions.get("finalization") if task else None
