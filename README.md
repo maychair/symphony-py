@@ -99,7 +99,7 @@ Webhook URL 需要使用平台可访问的服务地址。Symphony 核对密钥�
 
 Work 提交清单并停止后，Symphony 按清单中的仓库、PR/MR 和提交启动 Review。也可以在平台上手动指派 reviewer。两个入口共用同一个 Review，谁先触发都只自动审查一次。推送新提交、重新指派和重新提交清单都保留已发布的结论。最终评论被改动或删除时，任务等待核实。
 
-只有负责人明确要求时才追加审查。以 PR/MR 完整 URL 作为 `--issue` 的参数，预览 `--decide rereview`。决定绑定上一条审查评论和本次审查版本。执行前版本变化，需要重新预览。原评论保留在 PR/MR 中。
+只有负责人明确要求时才追加审查。以 PR/MR 完整 URL 作为 `--issue` 的参数，预览 `--decide rereview`。决定绑定上一条审查评论和本次审查版本。执行前版本变化，需要重新预览。原评论保留在 PR/MR 中。补证后，负责人可用相同命令引用本轮已回读的补证通知，重新审查同一版本。普通评论不触发执行，通知和随后公开回复只作为证据。
 
 ### 查询状态和发布决定
 
@@ -124,7 +124,7 @@ printf '%s\n' '{}' | symphony SERVICE.md --state-dir ./state --issue "$ISSUE_URL
 | `budget` | `{"add_ms":3600000}`，把当前约定的累计用时预警阈值提高一小时。只接受正整数毫秒数，截止时间不变 |
 | `rework` | `{"criteria":["原验收项"],"reason":"证据与预期"}` |
 | `cancel` | `{"reason":"取消原因"}` |
-| `rereview` | `{}`，对已发布结论的开放 PR/MR 追加一次审查 |
+| `rereview` | `{}`，对已发布结论或当前等待补证的开放 PR/MR 追加一次审查 |
 
 中途改约先预览 `--decide amend`。核对旧约定 `previous_contract`、新约定 `data`、是否写入正文 `description_changed` 和将补齐的路由标签 `add_labels`。获得授权后用相同输入追加 `--apply <fingerprint>`。两步都会检查交付仓、执行能力和前置工单。已生效且路由正常的约定无需重签。正文或授权发生变化时重新预览。
 

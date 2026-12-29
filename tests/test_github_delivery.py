@@ -295,11 +295,17 @@ async def test_owner_retries_current_evidence_notice_once(github):
     with pytest.raises(ValueError):
         await decide(*args, preview["fingerprint"])
     change["head"]["sha"] = "b" * 40
+    await lib.add_note(pr, trailer("workflow", {"action": "rereview", "data": preview["data"]}), False)
+    notes[-1]["user"] = {"id": 10}
+    assert (await read("unauthorized")).phase == Phase.WAITING_INPUT
+    notes.pop()
     await decide(*args, preview["fingerprint"])
     with pytest.raises(ValueError):
         await decide(*args, preview["fingerprint"])
     retry = await read("retry")
     assert retry.phase == Phase.READY and not retry.question
     assert retry.observation.review_marker != ready.observation.review_marker
+    context = await lib.review_context(retry)
+    assert [n["body"] for n in context["untrusted_evidence"]] == [notes[0]["body"], "Evidence provided"]
     await lib.add_note(pr, "Passed\n\n" + retry.observation.review_marker, False)
     assert (await read("result")).phase == Phase.COMPLETED
